@@ -2,7 +2,7 @@
 name: patterns-reviewer
 description: "CONDITIONAL. Checks whether ONE change - a GitHub PR or the uncommitted working tree - follows the touched subprojects' AGENTS.md cookbooks: declared patterns, file maps, Code Path Parity, known pitfalls. Runs only when a touched subproject has a non-empty `cookbooks/*.md` fragment. On request (`--with patterns`) or profile `full`. Dry-run; never publishes."
 model: claude-haiku-5-5
-effort: medium
+effort: high
 tools: Read, Write, Bash, PowerShell, Glob, Grep, mcp__context7__resolve-library-id, mcp__context7__query-docs, mcp__claude_ai_Context7__resolve-library-id, mcp__claude_ai_Context7__query-docs, WebSearch, WebFetch
 ---
 

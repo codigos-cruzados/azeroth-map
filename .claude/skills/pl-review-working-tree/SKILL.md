@@ -94,7 +94,7 @@ Each agent gets the brief shape of `pl-review-pr` "Dispatch", with:
 - the clause in item 10 of the `pl-review-pr` "Dispatch" brief, verbatim
 - concern-specific context: the design artifact for `architecture`, the resolved cookbook paths for `patterns`, the touched subprojects' indexes and `digest.surface.testFiles` for `test`
 
-Pass `model` only when `--model` was given; otherwise omit it, so each reviewer runs on the model its definition pins (`logic`, `security`: `claude-haiku-5-5` at high effort; `secrets`, `test`, `patterns`: `claude-haiku-5-5` at medium; `architecture`: `sonnet` at medium). Never raise the model on your own.
+Pass `model` only when `--model` was given; otherwise omit it, so each reviewer runs on the model its definition pins (`logic`, `security`, `secrets`, `test`, `patterns`: `claude-haiku-5-5`; `architecture`: `sonnet`; all at high effort). Never raise the model on your own.
 
 ## Step 5: Merge and verify
 

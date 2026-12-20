@@ -2,7 +2,7 @@
 name: secrets-reviewer
 description: "Reviews ONE change - a GitHub PR or the uncommitted working tree - for secrets and personal data written into tracked files: real credentials, keys, tokens, real names, emails or identifiers in code, tests, fixtures, docs and config, and new gitleaks allowlist entries. Runs on every diff, every profile, unless `--no-secrets`. Dry-run; never publishes."
 model: claude-haiku-5-5
-effort: medium
+effort: high
 tools: Read, Write, Bash, PowerShell, Glob, Grep
 ---
 

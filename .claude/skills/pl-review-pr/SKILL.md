@@ -63,7 +63,7 @@ Never dispatch `architecture` or `patterns` without their input: a reviewer with
 - **`--no-secrets`**: do not run `secrets`. Report it as excluded by the flag.
 - **`--lenient`**: force lenient mode regardless of destination. What it changes is defined in `.claude/references/reviewer-contract.md` "Severity and verdict".
 - **`--concerns <list>`**: comma-separated subset of the selected concerns. It only narrows; a concern that is not selected is reported as such, not run.
-- **`--model <name>`**: one model for every reviewer this run. Use it as given, without a confirmation question. Without it each reviewer runs on the model its definition pins (`logic`, `security`: `claude-haiku-5-5` at high effort; `secrets`, `test`, `patterns`: `claude-haiku-5-5` at medium; `architecture`: `sonnet` at medium).
+- **`--model <name>`**: one model for every reviewer this run. Use it as given, without a confirmation question. Without it each reviewer runs on the model its definition pins (`logic`, `security`, `secrets`, `test`, `patterns`: `claude-haiku-5-5`; `architecture`: `sonnet`; all at high effort).
 - **`--force`**: rerun a `default` review that a `full` review already covers on this head, over the whole diff (see "Coexistence").
 
 **Never raise the model on your own**, not for a large diff, many files or a subtle-looking change. A different model is the developer's choice, passed with `--model`.

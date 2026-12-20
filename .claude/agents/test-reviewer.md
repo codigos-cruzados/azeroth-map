@@ -2,7 +2,7 @@
 name: test-reviewer
 description: "Reviews ONE change - a GitHub PR or the uncommitted working tree - for the tests it adds or changes: behavior coverage of what the change does, tests that lock in internals, anti-patterns, and synthetic test data, per the project's test rules. Runs whenever a test file changes, every profile. Dry-run; never publishes."
 model: claude-haiku-5-5
-effort: medium
+effort: high
 tools: Read, Write, Bash, PowerShell, Glob, Grep
 ---
 
