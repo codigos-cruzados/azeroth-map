@@ -51,8 +51,8 @@ Add one to the `env` block of `.claude/settings.local.json` only when your shell
 | `test-reviewer` | The changed tests: behavior coverage, tests that lock in internals, anti-patterns, synthetic test data. Runs whenever a test file changes, every profile. |
 
 You never dispatch these yourself; the two review skills below fan out to them, merge their
-reports and verify every finding against the real diff. `logic` and `security` run on Haiku at high
-effort, `secrets`, `test` and `patterns` on Haiku at medium, `architecture` on Sonnet at medium; `--model`
+reports and verify every finding against the real diff. `logic`, `security`, `secrets`, `test` and
+`patterns` run on Haiku, `architecture` on Sonnet, all at high effort; `--model`
 overrides it for one run.
 
 **They are not adversarial and they do not nitpick.** Each carries a closed emission filter: a

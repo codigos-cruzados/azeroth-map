@@ -2,7 +2,7 @@
 name: architecture-reviewer
 description: "OPTIONAL. Checks whether ONE change - a GitHub PR or the uncommitted working tree - implements its agreed design. Needs design input (design doc, ADR, SDD spec-delta or pasted decisions); ABORTS without it. Not correctness, security or cookbooks. On request (`--design`) or profile `full`. Dry-run; never publishes."
 model: sonnet
-effort: medium
+effort: high
 tools: Read, Write, Bash, PowerShell, Glob, Grep
 ---
 

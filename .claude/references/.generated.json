@@ -1,11 +1,11 @@
 {
-  ".claude/agents/architecture-reviewer.md": "sha256:2012f64cf76b28aa43cbd3d9e3a56067a9e310bef638d99c277cca65e4093841",
+  ".claude/agents/architecture-reviewer.md": "sha256:c613536e580302dd2ff4833d09f24213e14b0e5f16df78b15ed9b747ef96b13c",
   ".claude/agents/issue-implementer.md": "sha256:9e17a9c0768be6df564dbe0f04c64fb4b59dd9da4f0dd8dc5e0ff715ba1e4639",
   ".claude/agents/logic-reviewer.md": "sha256:eebe694b2c5b6030dbb9a31701d45bdb10ab4654500f4ba7932a32a512071866",
-  ".claude/agents/patterns-reviewer.md": "sha256:2b2d00eed78b80e2586051c7045b1047e96169892cc213f81a34c07db64b4431",
-  ".claude/agents/secrets-reviewer.md": "sha256:0feef3884a2f920c8d455a8c031c3ee95645ef13c277e0ed096f6c67d02ce55a",
+  ".claude/agents/patterns-reviewer.md": "sha256:eb55ef1cb8dd56097b5a7f61490f95c004fe6b574c4daaa3c672ad276086ee0a",
+  ".claude/agents/secrets-reviewer.md": "sha256:51e4ff6f0457b9653a58e40f1a19ebbd119fdffcc1a31fd0fb1621df45fd89b6",
   ".claude/agents/security-reviewer.md": "sha256:2e06331d5c13d9a2b4008c6ae0ad20f0ed45cc771bf5e5176ce1124900aa047b",
-  ".claude/agents/test-reviewer.md": "sha256:a80a80fc7aa7020335e8ff93f28ce88e189000394337b29af66dd0f47eb4c492",
+  ".claude/agents/test-reviewer.md": "sha256:50aedef4b5b4aa063fe1e9b216b6c428ae5daf8b6e134d9810281cbf7c157c4e",
   ".claude/hooks/block-dangerous-commands.mjs": "sha256:b7afa17819c2011114c3cac7df9c8ba0b7a0203f4c284334f70250fadb2dded2",
   ".claude/hooks/block-protected-paths.mjs": "sha256:9d79b8b51e6c9d20ca3e9fca2ae6c55d30ebd8c4ecb51f8e776862311ae71dd6",
   ".claude/hooks/lint-changed-file.mjs": "sha256:fc766249f395dc229393bcfccdb2927cf9d19b80a0742732cd453af300f2ce62",
@@ -28,7 +28,7 @@
   ".claude/skills/pl-address-review/scripts/threads.mjs": "sha256:0a13df2f3b135bc2ba7fd50fd51532b34bde47b8358f61912ddf758288a8a2d0",
   ".claude/skills/pl-attach-evidence/SKILL.md": "sha256:5756c525be8298adfd0730c98cd9e9a9c7b797aeb78bcfb7c6b5a13fe60fe2da",
   ".claude/skills/pl-draft-lesson/SKILL.md": "sha256:6e97fd57cadc4c40b9018f276b052447972610dd5e65471870f16336f4c3a9ec",
-  ".claude/skills/pl-review-pr/SKILL.md": "sha256:c564e911e59ad2cef910f7a6c9362fc5bfcdd84aaf796b9805ef726d1f756d6d",
+  ".claude/skills/pl-review-pr/SKILL.md": "sha256:3550b3ab191fab8f8abe14cff54207c8de089f66845ef36dc9169e0d0a048490",
   ".claude/skills/pl-review-pr/scripts/auth-probe.mjs": "sha256:2ace2e02a5e570e05ea33f605e3199de278f41226a4e2870a7dde9b2742763db",
   ".claude/skills/pl-review-pr/scripts/build-working-input.mjs": "sha256:baa269f81f90266d890c9d493d6a49bf8edc03ebf8e10194c2cbb4cfba2dc11f",
   ".claude/skills/pl-review-pr/scripts/digest.mjs": "sha256:9f683a6a7211806b5e98e00423eadabcbfa60de62bca46cc4bea34c5ecc5370a",
@@ -44,6 +44,6 @@
   ".claude/skills/pl-review-pr/scripts/post-comments.mjs": "sha256:1b3c0e618239bda53b22a83e117fdf82868c49a23184005133bb11f70b1b5bdd",
   ".claude/skills/pl-review-pr/scripts/rereview-delta.mjs": "sha256:89c06c15f6c0f720fce7a5fcf4440b86dd18f60f3faca03515db184b5a94bc21",
   ".claude/skills/pl-review-pr/scripts/verify-report.mjs": "sha256:908d8c3cd5da241dc0367aa99d49345616185b610347e63420af1ff25b4cacfb",
-  ".claude/skills/pl-review-working-tree/SKILL.md": "sha256:03433ccea95b3ad07118e353a927360e47bd5d8bc51bed25f14412fb1412d651",
+  ".claude/skills/pl-review-working-tree/SKILL.md": "sha256:4f2ce0a8951d5f87fc9491996f3462d7adad0842386ed6dfb8c4f586653d862f",
   ".claude/skills/pl-validate-agent-docs/SKILL.md": "sha256:62f10dfacb29ed2a966b4088e2019f9bba74a49cee0b67e998fcd5663d5fa0de"
 }
