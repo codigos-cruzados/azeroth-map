@@ -515,7 +515,6 @@
       "Bash(gh api repos/* -F *)",
       "Bash(gh api repos/* -X *)",
       "Bash(gh api repos/* -f *)",
-      "Bash(gh pr merge*)",
       "PowerShell(docker compose -f docker-compose.yml down*)",
       "PowerShell(docker compose -f docker-compose.yml exec*)",
       "PowerShell(docker compose -f docker-compose.yml run --rm*)",
@@ -532,8 +531,7 @@
       "PowerShell(gh api repos/* --raw-field *)",
       "PowerShell(gh api repos/* -F *)",
       "PowerShell(gh api repos/* -X *)",
-      "PowerShell(gh api repos/* -f *)",
-      "PowerShell(gh pr merge*)"
+      "PowerShell(gh api repos/* -f *)"
     ]
   },
   "hooks": {

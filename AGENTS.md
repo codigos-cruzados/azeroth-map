@@ -92,7 +92,7 @@ Read `docs/` before changing architecture or public interfaces, and keep documen
 - **Branch in place**: `git pull --ff-only` on `main`, then `git switch -c <prefix>/<slug>`. Use a dedicated worktree only on request.
 - **Work goes through a branch and a PR by default.** The PR body says `Closes #N` for the issue it resolves; every commit carries `Refs: #N`. When the developer asks for a direct commit to `main`, make it and name it in the final report.
 - **On a `feature/` or `bugfix/` branch, commit, push and open the PR without asking** once the gates pass (tests, lint and format where configured, and the review step): `gh pr create` into `main`, then report the commit hash and the PR URL. A failing gate stops everything: no commit, push, PR or issue write. The developer opts out in words or with `--no-push`. On `main`, commit or push only on the developer's word. Never `--force` a shared branch, never rewrite shared history.
-- **Merging is the owner's.** Agents never merge on their own initiative; `gh pr merge` prompts.
+- **Merging is manual by default, with local opt-in.** Do not run `gh pr merge` on your own initiative unless the developer asks or pre-authorizes `gh pr merge` in gitignored `.claude/settings.local.json` (`permissions.allow`). When pre-authorized there (overriding `/pl-address-issue` Step 11's manual-merge default), wait for required CI checks to pass, run `gh pr merge <n> --squash --delete-branch` into `main`, switch back to `main`, and fast-forward pull.
 - Opening, reviewing and closing PRs: see "Scope constraint".
 
 ## Triage vs implementation mode
@@ -125,14 +125,12 @@ When invoked on a specific issue (or a described task), all actions target only 
 
 ## Blocked actions
 
-<!-- AGENTIC-SETUP:AUTOGEN:blocked-actions START -->
 **What is blocked.** Only the `PreToolUse` hooks in `.claude/hooks/` and the `deny` list in `.claude/settings.json` block a call. Every other rule in this file is a default the agent follows and reports on when the developer chooses otherwise.
 
 - **Shell commands** (`block-dangerous-commands` hook, Bash and PowerShell): `git push --force`, `-f` or a `+refspec` (also denied in settings); `git push --force-with-lease` except to a named `feature/` or `bugfix/` branch (`git push --force-with-lease origin <branch>`); `git reset --hard`; `git branch -D` / `--delete --force`; skipping git hooks (`--no-verify`, `--skip-pre-commit`, `git commit -n`, `git -c core.hooksPath=...`); a recursive delete of `.git`, `/`, a drive root, `~`/`$HOME` or `.` (the repo root); `git add` / `git stage` of a real `.env*` file or a `secrets/` path (env templates such as `.example.env`, `.prod.example.env`, legacy `.env.example` are allowed); a repo-wide `eslint` or `prettier --write` run (no path, `.`, `*`, `**/`); `--break-system-packages`; shells nested too deep to inspect.
 - **File edits** (`block-protected-paths` hook): `.env*` (env templates allowed), `secrets/`, lockfiles (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`), `.deploy/**/*.env`, `configs.production.json`, the leak-gate configs `lefthook.yml` and `.gitleaks.toml`, and the repo-specific patterns in the hook; focused tests (`.only`, `fdescribe`, `fit`) in any test file.
-- **Denied in settings**: every GitHub delete (`gh repo delete`, `gh issue delete`, `gh release delete`, `gh project delete`, `gh project item-delete`, `gh run delete`, `gh label delete`, `gh cache delete`, `gh secret delete`, `gh variable delete`, `gh api` with `-X DELETE` / `--method DELETE`). `gh pr merge` (under the `manual` merge policy) and `gh api repos/...` calls that send a method or fields prompt for confirmation; `gh pr close` and other unlisted writes prompt too.
+- **Denied in settings**: every GitHub delete (`gh repo delete`, `gh issue delete`, `gh release delete`, `gh project delete`, `gh project item-delete`, `gh run delete`, `gh label delete`, `gh cache delete`, `gh secret delete`, `gh variable delete`, `gh api` with `-X DELETE` / `--method DELETE`). `gh api repos/...` calls that send a method or fields prompt for confirmation; `gh pr merge` (unless allowlisted locally in `.claude/settings.local.json`), `gh pr close` and other unlisted writes prompt too.
 - **Blocked actions go to the developer as one script.** When a task needs one or more actions that a `deny` rule or a hook blocks, do not retry them or look for another route. Write them, in order, into a single Bash script `.me/<task>/run-blocked.sh` (starting with `set -e`), show it with one line per action and why, and ask the developer to run `! bash .me/<task>/run-blocked.sh`. The `!` prefix runs Bash, also on Windows, so the script is never PowerShell. Continue once the developer confirms it ran.
-<!-- AGENTIC-SETUP:AUTOGEN:blocked-actions END -->
 
 ## Verification before push
 
