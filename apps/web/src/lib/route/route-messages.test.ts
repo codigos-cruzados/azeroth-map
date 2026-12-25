@@ -464,10 +464,64 @@ describe("errorMessage", () => {
       details: [],
     });
     expect(errorMessage(missingDetails)).toEqual({
-      message: { key: "route.error.unreachable", params: { from: "?", to: "?", yd: "?" } },
+      message: { key: "route.error.unreachable_no_approach", params: { from: "?", to: "?" } },
       stops: [],
       retryable: false,
     });
+
+    const unreachableNullGap = new ApiError({
+      status: 422,
+      code: "unreachable",
+      method: "POST",
+      path: "/api/route",
+      traceId: "trace-3b",
+      message: "unreachable",
+      details: [{ segment: 0, gapYd: null }],
+    });
+    const mappedNullGap = errorMessage(unreachableNullGap);
+    expect(mappedNullGap).toEqual({
+      message: { key: "route.error.unreachable_no_approach", params: { from: "A", to: "B" } },
+      stops: [],
+      retryable: false,
+    });
+    expectKeyInBothCatalogs(mappedNullGap.message.key);
+    expect(TEST_CTX.tr(mappedNullGap.message.key, mappedNullGap.message.params)).toBe("No route from A to B.");
+    expect(routeEs[mappedNullGap.message.key]).not.toContain("lo más cerca");
+    expect(routeEn[mappedNullGap.message.key]).not.toContain("closest approach");
+
+    const unreachableNonFiniteGap = new ApiError({
+      status: 422,
+      code: "unreachable",
+      method: "POST",
+      path: "/api/route",
+      traceId: "trace-3c",
+      message: "unreachable",
+      details: [{ segment: 1, gapYd: Number.POSITIVE_INFINITY }],
+    });
+    expect(errorMessage(unreachableNonFiniteGap)).toEqual({
+      message: { key: "route.error.unreachable_no_approach", params: { from: "B", to: "C" } },
+      stops: [],
+      retryable: false,
+    });
+
+    const unreachableNumericGap = new ApiError({
+      status: 422,
+      code: "unreachable",
+      method: "POST",
+      path: "/api/route",
+      traceId: "trace-3d",
+      message: "unreachable",
+      details: [{ segment: 0, gapYd: 42.5 }],
+    });
+    const mappedNumericGap = errorMessage(unreachableNumericGap);
+    expect(mappedNumericGap).toEqual({
+      message: { key: "route.error.unreachable", params: { from: "A", to: "B", yd: 42.5 } },
+      stops: [],
+      retryable: false,
+    });
+    expect(TEST_CTX.tr(mappedNumericGap.message.key, mappedNumericGap.message.params)).toBe(
+      "No route from A to B; closest approach 42.5 yd.",
+    );
 
     const netErr = new NetworkError({ method: "POST", path: "/api/route", traceId: "trace-4" });
     expect(errorMessage(netErr)).toEqual({

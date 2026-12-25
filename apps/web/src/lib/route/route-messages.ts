@@ -351,9 +351,15 @@ export function errorMessage(error: unknown, mapName?: (mapId: number) => string
           : null;
       const from = segment !== null ? stopLetter(segment) : "?";
       const to = segment !== null ? stopLetter(segment + 1) : "?";
-      const yd = firstDetail !== null && isFiniteNumber(firstDetail.gapYd) ? firstDetail.gapYd : "?";
+      if (firstDetail === null || !isFiniteNumber(firstDetail.gapYd)) {
+        return {
+          message: { key: "route.error.unreachable_no_approach", params: { from, to } },
+          stops: [],
+          retryable: false,
+        };
+      }
       return {
-        message: { key: "route.error.unreachable", params: { from, to, yd } },
+        message: { key: "route.error.unreachable", params: { from, to, yd: firstDetail.gapYd } },
         stops: [],
         retryable: false,
       };

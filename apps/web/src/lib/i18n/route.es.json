@@ -82,6 +82,7 @@
   "route.error.stop_unwalkable": "La parada {stop} está a {yd} yd de suelo transitable.",
   "route.error.stop_unwalkable_far": "La parada {stop} no tiene suelo transitable cerca.",
   "route.error.unreachable": "No hay ruta de {from} a {to}; lo más cerca es a {yd} yd.",
+  "route.error.unreachable_no_approach": "No hay ruta de {from} a {to}.",
   "route.error.map_not_baked": "Parada {stop}: {map} aún no tiene datos de navegación.",
   "route.error.route_too_large": "La ruta es demasiado grande. Agrega paradas intermedias.",
   "route.error.navmesh_unavailable": "Los datos de navegación se están cargando o no se pueden leer.",
