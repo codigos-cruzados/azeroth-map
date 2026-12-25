@@ -11,8 +11,10 @@
 use navmesh_rs::detour::MeshTile;
 
 use crate::area::SurfaceArea;
-use crate::bake::{AdtBakeOutcome, BakeLimits, BakedLink, bake_adt, classify_slope};
-use crate::dnav::{DnavTile, parse_dnav};
+use crate::bake::{
+    AdtBakeOutcome, BakeLimits, BakedLink, bake_adt, classify_slope, polygon_centre,
+};
+use crate::dnav::{DnavDetailMesh, DnavHeader, DnavPoly, DnavTile, parse_dnav};
 use crate::error::NavError;
 use crate::frame::WorldPoint;
 use crate::settings::NavSettings;
@@ -254,8 +256,8 @@ fn tall_scene(settings: &NavSettings, top: f32) -> Scene {
 #[test]
 fn g17_a_column_over_the_height_grid_fails_before_any_triangle_is_fetched() {
     let settings = testkit::settings(1);
-    let tall = tall_scene(&settings, 1700.0);
-    let source = Counting::new(&tall);
+    let huge = tall_scene(&settings, 3500.0);
+    let source = Counting::new(&huge);
     let result = bake_adt(
         &source,
         None,
@@ -267,7 +269,7 @@ fn g17_a_column_over_the_height_grid_fails_before_any_triangle_is_fetched() {
     match result {
         Err(NavError::VerticalSpan { sub, span_yd }) => {
             assert_eq!(sub, testkit::sub(0, 0));
-            assert!(span_yd > 1700.0, "{span_yd}");
+            assert!(span_yd > 3500.0, "{span_yd}");
         }
         other => panic!("expected a VerticalSpan, got {}", brief(&other)),
     }
@@ -276,6 +278,97 @@ fn g17_a_column_over_the_height_grid_fails_before_any_triangle_is_fetched() {
     let allowed = tall_scene(&settings, 1000.0);
     let outcome = testkit::bake(&allowed, &settings).unwrap();
     assert!(matches!(outcome, AdtBakeOutcome::Baked(_)));
+}
+
+#[test]
+fn adaptive_ch_bakes_tall_subtile_without_changing_settings_hash() {
+    let settings = testkit::settings(1);
+    let hash_before = settings.settings_hash();
+    for top in [1700.0_f32, 2030.0_f32] {
+        let tall = tall_scene(&settings, top);
+        let outcome = testkit::bake(&tall, &settings).unwrap();
+        let AdtBakeOutcome::Baked(bake) = outcome else {
+            panic!("expected baked outcome for height {top}");
+        };
+        let tile = testkit::tile_of(&bake, 0, 0);
+        assert!(
+            (tile.header.walkable_climb - 0.75).abs() < 1e-4,
+            "walkable_climb={}",
+            tile.header.walkable_climb
+        );
+        assert!(
+            (tile.header.walkable_height - 2.0).abs() < 1e-4,
+            "walkable_height={}",
+            tile.header.walkable_height
+        );
+    }
+    assert_eq!(settings.settings_hash(), hash_before);
+}
+
+#[test]
+fn polygon_centre_falls_back_to_own_verts_when_detail_tris_empty() {
+    let make_tile = |vert_count: u8, tri_base: u32| DnavTile {
+        header: DnavHeader {
+            x: 0,
+            y: 0,
+            layer: 0,
+            user_id: 0,
+            poly_count: 1,
+            vert_count: 3,
+            max_link_count: 0,
+            detail_mesh_count: 1,
+            detail_vert_count: 0,
+            detail_tri_count: 0,
+            bv_node_count: 0,
+            off_mesh_con_count: 0,
+            off_mesh_base: 1,
+            walkable_height: 2.0,
+            walkable_radius: 0.3,
+            walkable_climb: 0.8,
+            bmin: [0.0; 3],
+            bmax: [10.0; 3],
+            bv_quant_factor: 1.0,
+        },
+        verts: vec![[3.0, 10.2, 6.0], [6.0, 10.2, 6.0], [3.0, 10.2, 9.0]],
+        polys: vec![DnavPoly {
+            first_link: 0,
+            verts: [0, 1, 2, 0, 0, 0],
+            neis: [0; 6],
+            flags: 0x0101,
+            vert_count,
+            area: 8,
+            kind: 0,
+        }],
+        detail_meshes: vec![DnavDetailMesh {
+            vert_base: 0,
+            tri_base,
+            vert_count: 0,
+            tri_count: 0,
+        }],
+        detail_verts: Vec::new(),
+        detail_tris: Vec::new(),
+        off_mesh_cons: Vec::new(),
+    };
+
+    // Valid ground polygon with zero detail triangles uses the mean of its own vertices, minus bias.
+    let tile = make_tile(3, 0);
+    let centre = polygon_centre(&tile, 0, 0.2).unwrap();
+    // Recast [x, y, z] = [4.0, 10.2 - 0.2, 7.0] -> frame F [z, x, y] = [7.0, 4.0, 10.0].
+    assert!((centre.x - 7.0).abs() < 1e-5, "{centre:?}");
+    assert!((centre.y - 4.0).abs() < 1e-5, "{centre:?}");
+    assert!((centre.z - 10.0).abs() < 1e-5, "{centre:?}");
+
+    // Zero own vertices still fails as an inconsistent detail mesh.
+    assert!(matches!(
+        polygon_centre(&make_tile(0, 0), 0, 0.2),
+        Err(NavError::Library { op: "dnav", .. })
+    ));
+
+    // Out-of-bounds tri_base still fails as an inconsistent detail mesh.
+    assert!(matches!(
+        polygon_centre(&make_tile(3, 1), 0, 0.2),
+        Err(NavError::Library { op: "dnav", .. })
+    ));
 }
 
 #[test]

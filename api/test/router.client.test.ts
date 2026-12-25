@@ -213,7 +213,7 @@ describe("router client timeouts", () => {
   }
 
   it("gives up on a route call that hangs after about routeTimeoutMs ms", async () => {
-    expect(ROUTER_TIMEOUT_MS).toBe(35_000);
+    expect(ROUTER_TIMEOUT_MS).toBe(10_000);
     const { fetch: fake } = hangingFetch();
     const timeoutMs = 500;
     const client = createRouterClient({

@@ -350,7 +350,7 @@ endpoints.
   `requestId` in the response and in every error body it can parse it for.
 - Status and body of the router's answer pass through the API unchanged, for 200 and for every router error. The API
   adds only `invalid_request` (public body or overrides), `unsupported_version`, `profile_not_found`,
-  `payload_too_large`, `router_unavailable`, `route_timeout` (its own 35,000 ms fetch timeout) and `internal_error`.
+  `payload_too_large`, `router_unavailable`, `route_timeout` (its own 10,000 ms fetch timeout) and `internal_error`.
 - The router never sees `profileId`, `overrides` or a database id other than `npcId` (informational) and the taxi
   node ids.
 

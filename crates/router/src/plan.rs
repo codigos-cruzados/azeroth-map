@@ -36,13 +36,28 @@ pub const SNAP_RADIUS_YD: f64 = 40.0;
 pub const STUB_MIN_YD: f64 = 0.5;
 
 /// Headroom in milliseconds reserved after secondary variants for `build_legs` and `densify`.
-const LEGS_RESERVE_MS: u64 = 1_500;
+const LEGS_RESERVE_MS: u64 = 500;
 
 /// Maximum milliseconds allocated to the optional `safer` variant search.
-const SAFER_MAX_MS: u64 = 5_000;
+const SAFER_MAX_MS: u64 = 1_500;
 
 /// Maximum walk-edge evaluations allocated to the optional `safer` variant search.
 const SAFER_MAX_EDGE_EVALS: u32 = 16;
+
+/// Returns true when every segment is uncapped, has zero fare, and uses only ground/elevator walk edges.
+///
+/// When true, `fastest` is already optimal for both `cheapest` (minimum possible fare is 0, and
+/// `fastest` minimizes duration) and `groundOnly` (no flight, ride, or hearthstone edges are used).
+fn is_free_ground_route(segments: &[SegmentRoute]) -> bool {
+    segments.iter().all(|seg| {
+        !seg.capped
+            && seg.fare_copper == 0
+            && seg
+                .edges
+                .iter()
+                .all(|edge| matches!(edge, RouteEdge::Walk { .. }))
+    })
+}
 
 /// Computes a bounded deadline for secondary variants (`cheapest`, `groundOnly`, `safer`).
 fn secondary_deadline(
@@ -640,26 +655,33 @@ pub fn plan_request(
     let fastest_exposed = fastest_segments
         .iter()
         .any(|seg| seg.danger_s > 0.0 || seg.danger_stops > 0);
+    let fastest_is_free_ground = is_free_ground_route(&fastest_segments);
 
     let cheapest_outcome = if options.variants.contains(&VariantKind::Cheapest) {
-        let cheapest_ctx = search_ctx_with_deadline(
-            &search_ctx,
-            secondary_deadline(inputs.clock, inputs.deadline, None),
-        );
-        match plan_variant(
-            VariantKind::Cheapest,
-            &snapped_stops,
-            snapped_bind.as_ref(),
-            &cheapest_ctx,
-            oracles,
-            &mut budget,
-            &mut stats,
-        ) {
-            VariantPlanResult::Planned(segments) => VariantOutcome::Planned(segments),
-            VariantPlanResult::Unreachable(_, _)
-            | VariantPlanResult::HardError(_, SegmentFailure::Timeout) => VariantOutcome::NoRoute,
-            VariantPlanResult::HardError(seg, err) => {
-                return Err(err.into_plan_error(Some(req_id.clone()), seg));
+        if fastest_is_free_ground {
+            VariantOutcome::Planned(fastest_segments.clone())
+        } else {
+            let cheapest_ctx = search_ctx_with_deadline(
+                &search_ctx,
+                secondary_deadline(inputs.clock, inputs.deadline, None),
+            );
+            match plan_variant(
+                VariantKind::Cheapest,
+                &snapped_stops,
+                snapped_bind.as_ref(),
+                &cheapest_ctx,
+                oracles,
+                &mut budget,
+                &mut stats,
+            ) {
+                VariantPlanResult::Planned(segments) => VariantOutcome::Planned(segments),
+                VariantPlanResult::Unreachable(_, _)
+                | VariantPlanResult::HardError(_, SegmentFailure::Timeout) => {
+                    VariantOutcome::NoRoute
+                }
+                VariantPlanResult::HardError(seg, err) => {
+                    return Err(err.into_plan_error(Some(req_id.clone()), seg));
+                }
             }
         }
     } else {
@@ -667,24 +689,30 @@ pub fn plan_request(
     };
 
     let ground_outcome = if options.variants.contains(&VariantKind::GroundOnly) {
-        let ground_ctx = search_ctx_with_deadline(
-            &search_ctx,
-            secondary_deadline(inputs.clock, inputs.deadline, None),
-        );
-        match plan_variant(
-            VariantKind::GroundOnly,
-            &snapped_stops,
-            None,
-            &ground_ctx,
-            oracles,
-            &mut budget,
-            &mut stats,
-        ) {
-            VariantPlanResult::Planned(segments) => VariantOutcome::Planned(segments),
-            VariantPlanResult::Unreachable(_, _)
-            | VariantPlanResult::HardError(_, SegmentFailure::Timeout) => VariantOutcome::NoRoute,
-            VariantPlanResult::HardError(seg, err) => {
-                return Err(err.into_plan_error(Some(req_id.clone()), seg));
+        if fastest_is_free_ground {
+            VariantOutcome::Planned(fastest_segments.clone())
+        } else {
+            let ground_ctx = search_ctx_with_deadline(
+                &search_ctx,
+                secondary_deadline(inputs.clock, inputs.deadline, None),
+            );
+            match plan_variant(
+                VariantKind::GroundOnly,
+                &snapped_stops,
+                None,
+                &ground_ctx,
+                oracles,
+                &mut budget,
+                &mut stats,
+            ) {
+                VariantPlanResult::Planned(segments) => VariantOutcome::Planned(segments),
+                VariantPlanResult::Unreachable(_, _)
+                | VariantPlanResult::HardError(_, SegmentFailure::Timeout) => {
+                    VariantOutcome::NoRoute
+                }
+                VariantPlanResult::HardError(seg, err) => {
+                    return Err(err.into_plan_error(Some(req_id.clone()), seg));
+                }
             }
         }
     } else {
