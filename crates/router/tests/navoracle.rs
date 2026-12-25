@@ -19,8 +19,8 @@ use router::oracle::{
 use router::tilecache::{AdtFile, AdtLoader, LoadError, RouterConfig, TileCache};
 
 use support::world::{
-    BuiltWorld, coarse_settings, flat_floor_2x2, pillar_corridor_3x1, two_floors_world,
-    two_islands_world,
+    BuiltWorld, SyntheticScene, build_world, coarse_settings, flat_floor_2x2, pillar_corridor_3x1,
+    two_floors_world, two_islands_world,
 };
 use support::{ManualClock, default_constants};
 
@@ -398,6 +398,54 @@ fn escalation_small_to_large() {
     let mut oracles =
         NavOracles::new(&cache, &model, &clock, Deadline::after(&clock, 5_000)).with_pools(8, 4096);
 
+    // Keep distance <= 800 yd so walk starts on small_pool (8) and escalates to large_pool (4096).
+    let a = snap_must(
+        &mut oracles,
+        &model,
+        -225.0,
+        -40.0,
+        None,
+        SnapRule::UserStop,
+    );
+    let b = snap_must(
+        &mut oracles,
+        &model,
+        -225.0,
+        -740.0,
+        None,
+        SnapRule::UserStop,
+    );
+
+    let outcome = oracles
+        .oracle(0)
+        .expect("map 0")
+        .walk(&a, &b, model.cost_profile(), None)
+        .expect("escalated walk");
+
+    match outcome {
+        WalkOutcome::Found(edge) => {
+            assert!(edge.approximate.is_none());
+            assert!(edge.length_yd >= 650.0);
+        }
+        other => panic!("expected Found after escalation, got {other:?}"),
+    }
+    let stats = oracles.stats();
+    assert!(
+        stats.searches_escalated >= 1,
+        "expected escalation from small=8 to large=4096, stats={stats:?}"
+    );
+    assert_eq!(stats.chained_fallbacks, 0);
+}
+
+#[test]
+fn long_walk_over_800_yd_starts_directly_on_large_pool() {
+    let world = shared_corridor_3x1();
+    let cache = stage_all_resident(world);
+    let clock = ManualClock::new(0);
+    let model = cost_model();
+    let mut oracles =
+        NavOracles::new(&cache, &model, &clock, Deadline::after(&clock, 5_000)).with_pools(8, 4096);
+
     let a = snap_must(
         &mut oracles,
         &model,
@@ -415,24 +463,26 @@ fn escalation_small_to_large() {
         SnapRule::UserStop,
     );
 
+    let before_queries = oracles.stats().queries_created;
     let outcome = oracles
         .oracle(0)
         .expect("map 0")
         .walk(&a, &b, model.cost_profile(), None)
-        .expect("escalated walk");
+        .expect("long walk directly on large pool");
 
     match outcome {
         WalkOutcome::Found(edge) => {
             assert!(edge.approximate.is_none());
             assert!(edge.length_yd >= 1450.0);
         }
-        other => panic!("expected Found after escalation, got {other:?}"),
+        other => panic!("expected Found directly on large pool, got {other:?}"),
     }
     let stats = oracles.stats();
-    assert!(
-        stats.searches_escalated >= 1,
-        "expected escalation from small=8 to large=4096, stats={stats:?}"
+    assert_eq!(
+        stats.searches_escalated, 0,
+        "walk > 800 yd must start directly on large_pool, stats={stats:?}"
     );
+    assert_eq!(stats.queries_created - before_queries, 1);
     assert_eq!(stats.chained_fallbacks, 0);
 }
 
@@ -477,7 +527,8 @@ fn chained_fallback_found_sets_approximate_gap_ratio() {
         .expect("chained fallback must set approximate gapRatio");
     assert!(gap_ratio >= 1.0, "gap_ratio={gap_ratio}");
     let stats = oracles.stats();
-    assert!(stats.searches_escalated >= 1);
+    // Distance is 1500 yd (> 800 yd), so walk started directly on large_pool (64) without escalating.
+    assert_eq!(stats.searches_escalated, 0);
     assert!(stats.chained_fallbacks >= 1);
 
     // Densifying a chained fallback edge must still preserve every corner bit-for-bit in order.
@@ -1115,4 +1166,109 @@ fn lazy_chained_fallback_releases_prior_link_pins_under_tight_cap() {
     };
     assert!(edge.approximate.is_some());
     assert!(req.stats().chained_fallbacks >= 1);
+}
+
+#[test]
+fn disconnected_islands_skip_band_preload_in_lazy_mode() {
+    let adts = [
+        AdtKey { ax: 32, ay: 32 },
+        AdtKey { ax: 33, ay: 32 },
+        AdtKey { ax: 34, ay: 32 },
+    ];
+    let mut scene = SyntheticScene::new();
+    // Island A inside (32, 32), Island M inside (33, 32), Island B inside (34, 32) separated by gaps.
+    scene.floor(-400.0, -400.0, -100.0, -100.0, 0.0);
+    scene.floor(-400.0, -900.0, -100.0, -600.0, 0.0);
+    scene.floor(-400.0, -1450.0, -100.0, -1150.0, 0.0);
+    let world = build_world(0, Generation(42), &adts, &scene);
+
+    let cache = TileCache::new(
+        RouterConfig {
+            tile_budget_bytes: 128 * 1024 * 1024,
+        },
+        Arc::new(world.loader()),
+    );
+    // Do not call set_residency -> Lazy mode with generous budget so band_preload would load (33, 32).
+    let (slot, report) = cache.build_slot(world.to_generation()).expect("build lazy");
+    assert_eq!(report.adts_loaded, 0);
+    cache.swap(slot);
+
+    let clock = ManualClock::new(0);
+    let model = cost_model();
+
+    // Case 1: Cached handles in the same scope (fast-path skips locking and band_preload).
+    let mut oracles = NavOracles::new(&cache, &model, &clock, Deadline::after(&clock, 5_000));
+    let a = snap_must(
+        &mut oracles,
+        &model,
+        -250.0,
+        -250.0,
+        None,
+        SnapRule::UserStop,
+    );
+    let b = snap_must(
+        &mut oracles,
+        &model,
+        -250.0,
+        -1300.0,
+        None,
+        SnapRule::UserStop,
+    );
+    let loaded_before_walk = oracles.stats().adts_loaded;
+    let outcome = oracles
+        .oracle(0)
+        .expect("map 0")
+        .walk(&a, &b, model.cost_profile(), None)
+        .expect("walk between disconnected islands");
+    assert!(matches!(outcome, WalkOutcome::Absent { .. }));
+    assert_eq!(
+        oracles.stats().adts_loaded,
+        loaded_before_walk,
+        "cached-handle island mismatch must not load middle ADT"
+    );
+
+    // Case 2: Foreign handles in a fresh scope (resolves endpoints, checks WISL, skips band_preload).
+    let mut fresh = NavOracles::new(&cache, &model, &clock, Deadline::after(&clock, 5_000));
+    let outcome2 = fresh
+        .oracle(0)
+        .expect("map 0")
+        .walk(&a, &b, model.cost_profile(), None)
+        .expect("foreign-handle walk between disconnected islands");
+    assert!(matches!(outcome2, WalkOutcome::Absent { .. }));
+    assert_eq!(
+        fresh.stats().adts_loaded,
+        0,
+        "foreign-handle island mismatch must not run band_preload for middle ADT"
+    );
+
+    let slot_0 = cache.slot(0).expect("slot");
+    assert!(slot_0.adt_file(AdtKey { ax: 33, ay: 32 }).is_some());
+    // Also verify a fresh lazy cache with only endpoints preloaded leaves (33, 32) unloaded via Router health.
+    let router_cache = TileCache::new(
+        RouterConfig {
+            tile_budget_bytes: 128 * 1024 * 1024,
+        },
+        Arc::new(world.loader()),
+    );
+    let (slot2, _) = router_cache
+        .build_slot(world.to_generation())
+        .expect("build lazy 2");
+    router_cache.swap(slot2);
+    let mut scope2 = NavOracles::new(
+        &router_cache,
+        &model,
+        &clock,
+        Deadline::after(&clock, 5_000),
+    );
+    let outcome3 = scope2
+        .oracle(0)
+        .expect("map 0")
+        .walk(&a, &b, model.cost_profile(), None)
+        .expect("fresh cache walk between disconnected islands");
+    assert!(matches!(outcome3, WalkOutcome::Absent { .. }));
+    assert_eq!(
+        scope2.stats().adts_loaded,
+        2,
+        "only the 2 endpoint ADTs should load, never middle ADT (33, 32)"
+    );
 }

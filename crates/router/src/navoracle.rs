@@ -47,6 +47,10 @@ const CHAIN_SNAP_XY_YD: f32 = 1.0;
 /// Vertical half extent in yards used when snapping the last corner of a chained fallback link.
 const CHAIN_SNAP_Z_YD: f32 = 2.0;
 
+/// Horizontal distance in yards above which `walk` starts directly on `large_pool`
+/// (`QUERY_NODES_LARGE` = 65,535 nodes) instead of failing `small_pool` first.
+const LARGE_POOL_DISTANCE_YD: f64 = 800.0;
+
 /// Counters collected across one [`NavOracles`] request scope for metrics and lead checks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OracleStats {
@@ -415,14 +419,20 @@ impl<'a> NavMeshOracle<'a> {
         (loadable, saw_unloadable)
     }
 
-    /// Runs the band preload (section 3.2) when `from` and `to` are more than one ADT apart in lazy mode.
-    fn band_preload(&self, from: WorldPoint, to: WorldPoint) -> Result<(), OracleError> {
+    /// Collects non-resident, loadable ADTs along the band between `from` and `to` when they are
+    /// more than one ADT apart in lazy mode.
+    fn collect_band_preload_adts(
+        &self,
+        world: &navmesh::NavWorld,
+        from: WorldPoint,
+        to: WorldPoint,
+    ) -> Vec<AdtKey> {
         if self.cache.residency() != Residency::Lazy {
-            return Ok(());
+            return Vec::new();
         }
         let dist = distance_2d(from, to);
         if dist <= TILE_YD {
-            return Ok(());
+            return Vec::new();
         }
         #[allow(
             clippy::cast_possible_truncation,
@@ -432,34 +442,27 @@ impl<'a> NavMeshOracle<'a> {
         let steps = (dist / TILE_YD).ceil().max(1.0) as usize;
         let mut seen = BTreeSet::new();
         let mut to_preload = Vec::new();
-        {
-            let world = self.slot.read_world();
-            for i in 0..=steps {
-                #[allow(
-                    clippy::cast_precision_loss,
-                    reason = "steps is at most ~90 on a 64x64 ADT map"
-                )]
-                let t = (i as f64) / (steps as f64);
-                let cx = f64::from(from.x) + (f64::from(to.x) - f64::from(from.x)) * t;
-                let cy = f64::from(from.y) + (f64::from(to.y) - f64::from(from.y)) * t;
-                let box_band = BakeBox {
-                    min_x: cx - TILE_YD,
-                    min_y: cy - TILE_YD,
-                    max_x: cx + TILE_YD,
-                    max_y: cy + TILE_YD,
-                };
-                for adt in world.adts_in_box(&box_band) {
-                    if !world.is_resident(adt) && !self.slot.is_unloadable(adt) && seen.insert(adt)
-                    {
-                        to_preload.push(adt);
-                    }
+        for i in 0..=steps {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "steps is at most ~90 on a 64x64 ADT map"
+            )]
+            let t = (i as f64) / (steps as f64);
+            let cx = f64::from(from.x) + (f64::from(to.x) - f64::from(from.x)) * t;
+            let cy = f64::from(from.y) + (f64::from(to.y) - f64::from(from.y)) * t;
+            let box_band = BakeBox {
+                min_x: cx - TILE_YD,
+                min_y: cy - TILE_YD,
+                max_x: cx + TILE_YD,
+                max_y: cy + TILE_YD,
+            };
+            for adt in world.adts_in_box(&box_band) {
+                if !world.is_resident(adt) && !self.slot.is_unloadable(adt) && seen.insert(adt) {
+                    to_preload.push(adt);
                 }
             }
         }
-        if !to_preload.is_empty() {
-            self.load_adts(&to_preload, true)?;
-        }
-        Ok(())
+        to_preload
     }
 
     /// Builds a [`WalkEdge`] from `corners`, stores its corridor(s) for `densify`, and returns
@@ -752,6 +755,25 @@ fn missing_loadable_adts_near(
         .collect()
 }
 
+/// Returns resident ADTs intersecting `a +- RESNAP_XY_YD` or `b +- RESNAP_XY_YD`.
+fn resident_adts_near_pair(world: &navmesh::NavWorld, a: WorldPoint, b: WorldPoint) -> Vec<AdtKey> {
+    let mut set = BTreeSet::new();
+    for pt in [a, b] {
+        let box_small = BakeBox {
+            min_x: f64::from(pt.x) - f64::from(RESNAP_XY_YD),
+            min_y: f64::from(pt.y) - f64::from(RESNAP_XY_YD),
+            max_x: f64::from(pt.x) + f64::from(RESNAP_XY_YD),
+            max_y: f64::from(pt.y) + f64::from(RESNAP_XY_YD),
+        };
+        for adt in world.adts_in_box(&box_small) {
+            if world.is_resident(adt) {
+                set.insert(adt);
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
 /// Resolves a [`SnappedPoint`] to its `navmesh::Snap` under an active `query`, or reports missing
 /// ADTs that must be loaded before re-snapping a foreign or evicted handle.
 fn resolve_snap_in_query(
@@ -986,10 +1008,21 @@ impl NavOracle for NavMeshOracle<'_> {
     ) -> Result<WalkOutcome, OracleError> {
         let _pin_guard = TransientPinGuard(Rc::clone(&self.scope));
         self.check_deadline()?;
-        self.band_preload(from.point, to.point)?;
 
-        let mut use_large = false;
+        // Check cached WISL island ids before locking or preloading any tiles.
+        if let (Some(from_snap), Some(to_snap)) =
+            (self.handles.get(&from.handle), self.handles.get(&to.handle))
+        {
+            if from_snap.island != to_snap.island {
+                return Ok(WalkOutcome::Absent {
+                    closest: Some(from_snap.point),
+                });
+            }
+        }
+
+        let mut use_large = distance_2d(from.point, to.point) > LARGE_POOL_DISTANCE_YD;
         let mut tiles_missing = false;
+        let mut band_preloaded = self.cache.residency() != Residency::Lazy;
 
         loop {
             self.check_deadline()?;
@@ -1046,6 +1079,30 @@ impl NavOracle for NavMeshOracle<'_> {
                         return Ok(WalkOutcome::Absent { closest: None });
                     }
                 };
+
+                // Check WISL island compatibility on freshly resolved foreign handles BEFORE
+                // band_preload loads intermediate tiles for disconnected endpoints.
+                if from_snap.island != to_snap.island {
+                    return Ok(WalkOutcome::Absent {
+                        closest: Some(from_snap.point),
+                    });
+                }
+
+                if !band_preloaded {
+                    let to_preload =
+                        self.collect_band_preload_adts(&world, from_snap.point, to_snap.point);
+                    band_preloaded = true;
+                    if !to_preload.is_empty() {
+                        let endpoint_adts =
+                            resident_adts_near_pair(&world, from_snap.point, to_snap.point);
+                        drop(query);
+                        drop(world);
+                        // Protect endpoint ADTs from eviction during unpinned preload when within pin cap.
+                        let _ = self.pin_resident(&endpoint_adts);
+                        self.load_adts(&to_preload, true)?;
+                        continue;
+                    }
+                }
 
                 match query.path(&from_snap, &to_snap, cost, region)? {
                     PathOutcome::Complete {

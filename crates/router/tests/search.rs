@@ -66,16 +66,19 @@ fn reference_dijkstra(
             return Some(cost);
         }
 
-        // Walk transitions
-        let walk_transfer = if mode == 0 { 0.0 } else { alight_s };
-        for v in 0..node_count {
-            if v == u {
-                continue;
-            }
-            if let Some(&dur) = walk_times.get(&(u, v)) {
-                let next_cost = cost + walk_transfer + dur;
-                if !best.contains_key(&(v, 0)) {
-                    heap.push(Reverse(Entry(next_cost, v, 0)));
+        // Walk transitions (skip Walk -> terminal -> Walk, matching Fastest/Cheapest/Safer).
+        let skip_terminal_walk = mode == 0 && u >= 2;
+        if !skip_terminal_walk {
+            let walk_transfer = if mode == 0 { 0.0 } else { alight_s };
+            for v in 0..node_count {
+                if v == u {
+                    continue;
+                }
+                if let Some(&dur) = walk_times.get(&(u, v)) {
+                    let next_cost = cost + walk_transfer + dur;
+                    if !best.contains_key(&(v, 0)) {
+                        heap.push(Reverse(Entry(next_cost, v, 0)));
+                    }
                 }
             }
         }
@@ -1139,4 +1142,897 @@ fn disconnected_cross_map_segment_fails_fast_without_walk_evals() {
         }
     );
     assert_eq!(stats.edge_evals, 0);
+}
+
+#[test]
+fn fastest_skips_walk_terminal_walk_even_when_triangle_inequality_fails() {
+    let constants = default_constants();
+    let data = RouteDataBuilder::new()
+        .constants(constants.clone())
+        .taxi_node(1, 0, 50.0, 0.0, 0.0, 0x1)
+        .taxi_node(2, 0, 200.0, 0.0, 0.0, 0x1)
+        .taxi_path(1, 1, 2, 10, 1500.0, 0.0) // slow flight
+        .build();
+    let profile = default_profile();
+    let model = CostModel::new(&profile, &default_options(), &constants, &[]).unwrap();
+    let mut term_oracle = FakeOracle::new(0);
+    let (table, _) = TerminalTable::build(&data, 0, &mut term_oracle, &model).unwrap();
+    let mut terminals = BTreeMap::new();
+    terminals.insert(0, table.clone());
+    let t1 = table.get(&TerminalId::TaxiNode(1)).unwrap().at.clone();
+    let start = snapped(0, 0.0, 0.0, 0.0, 1);
+    let end = snapped(0, 100.0, 0.0, 0.0, 2);
+
+    // Non-metric synthetic durations: start->t1 (8s) + t1->end (8s) = 16s < direct start->end (30s).
+    let mut oracle = FakeOracle::new(0);
+    oracle.set_walk(
+        start.handle,
+        t1.handle,
+        WalkOutcome::Found(simple_walk_edge(start.point, t1.point, 8.0)),
+    );
+    oracle.set_walk(
+        t1.handle,
+        end.handle,
+        WalkOutcome::Found(simple_walk_edge(t1.point, end.point, 8.0)),
+    );
+    oracle.set_walk(
+        start.handle,
+        end.handle,
+        WalkOutcome::Found(simple_walk_edge(start.point, end.point, 30.0)),
+    );
+
+    let mut oracles = FakeOracleSet::default();
+    oracles.insert(oracle);
+    let mut nav_gens = BTreeMap::new();
+    nav_gens.insert(0, Generation(1));
+    let edge_cache = EdgeCache::new();
+    let request_edges = RefCell::new(RequestEdges::new());
+    let clock = ManualClock::new(0);
+    let exposure = ZeroExposure;
+    let ctx = SearchContext {
+        data: &data,
+        terminals: &terminals,
+        nav_generations: &nav_gens,
+        profile: &profile,
+        cost: &model,
+        safer_regions: None,
+        exposure: &exposure,
+        edge_cache: &edge_cache,
+        request_edges: &request_edges,
+        clock: &clock,
+        deadline: Deadline::after(&clock, 5_000),
+    };
+    let mut budget = EvalBudget::default();
+    let mut stats = PlanStats::default();
+    let route = search_segment(
+        &ctx,
+        &mut oracles,
+        &mut budget,
+        &mut stats,
+        &SegmentRequest {
+            index: 0,
+            from: &start,
+            to: &end,
+            hearth: None,
+            objective: VariantKind::Fastest,
+        },
+    )
+    .expect("fastest route");
+
+    assert!((route.duration_s - 30.0).abs() < 1e-6);
+    assert_eq!(route.edges.len(), 1);
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "verifies 1500 yd terminal walk cap, cross-map port preservation and direct end preservation"
+)]
+fn terminal_walk_pruning_enforces_radius_and_preserves_end_and_cross_map_ports() {
+    let constants = default_constants();
+    // Map 0:
+    //   start (0, 0) -> flight t1(10, 0) -> t2(1000, 0) (arrived by Flight)
+    //   t_far_non_port (2800, 0): 1800 yd from t2 (> 1500 yd), has same-map flight to end-ish t_dest (3000, 0)
+    //   t_port (3200, 0): 2200 yd from t2 (> 1500 yd), HAS cross-map boat to map 1 -> MUST be preserved!
+    //   t_near (1900, 0): 900 yd from t2 (<= 1500 yd), has same-map flight -> MUST be allowed!
+    let data = RouteDataBuilder::new()
+        .constants(constants.clone())
+        .taxi_node(1, 0, 10.0, 0.0, 0.0, 0x1)
+        .taxi_node(2, 0, 1000.0, 0.0, 0.0, 0x1)
+        .taxi_node(3, 0, 1900.0, 0.0, 0.0, 0x1)
+        .taxi_node(4, 0, 2800.0, 0.0, 0.0, 0x1)
+        .taxi_node(5, 0, 3000.0, 0.0, 0.0, 0x1)
+        .taxi_path(10, 1, 2, 0, 300.0, 0.0) // 10s
+        .taxi_path(11, 3, 5, 0, 100.0, 0.0) // 3.3s
+        .taxi_path(12, 4, 5, 0, 30.0, 0.0) // 1s
+        .transport_route(
+            "ferry",
+            RouteKind::Boat,
+            RouteFaction::Neutral,
+            0,
+            None,
+            vec![
+                make_stop("m0", 0, 3200.0, 0.0, 0.0, 20.0),
+                make_stop("m1", 1, 10.0, 0.0, 0.0, 20.0),
+            ],
+            vec![make_hop("m0", "m1", 0.0, 5.0)],
+        )
+        .build();
+
+    let profile = default_profile();
+    let model = CostModel::new(&profile, &default_options(), &constants, &[]).unwrap();
+    let mut term_o0 = FakeOracle::new(0);
+    let (table0, _) = TerminalTable::build(&data, 0, &mut term_o0, &model).unwrap();
+    let mut term_o1 = FakeOracle::new(1);
+    let (table1, _) = TerminalTable::build(&data, 1, &mut term_o1, &model).unwrap();
+    let mut terminals = BTreeMap::new();
+    terminals.insert(0, table0.clone());
+    terminals.insert(1, table1.clone());
+
+    let t1 = table0.get(&TerminalId::TaxiNode(1)).unwrap().at.clone();
+    let t2 = table0.get(&TerminalId::TaxiNode(2)).unwrap().at.clone();
+    let t3 = table0.get(&TerminalId::TaxiNode(3)).unwrap().at.clone();
+    let t4 = table0.get(&TerminalId::TaxiNode(4)).unwrap().at.clone();
+    let t5 = table0.get(&TerminalId::TaxiNode(5)).unwrap().at.clone();
+    let pm0 = table0
+        .get(&TerminalId::RouteStop {
+            route_key: "ferry".to_owned(),
+            stop_key: "m0".to_owned(),
+        })
+        .unwrap()
+        .at
+        .clone();
+    let pm1 = table1
+        .get(&TerminalId::RouteStop {
+            route_key: "ferry".to_owned(),
+            stop_key: "m1".to_owned(),
+        })
+        .unwrap()
+        .at
+        .clone();
+
+    let start = snapped(0, 0.0, 0.0, 0.0, 1);
+    let end_same_map = snapped(0, 3010.0, 0.0, 0.0, 2);
+    let end_cross_map = snapped(1, 20.0, 0.0, 0.0, 3);
+
+    // Case 1: t2 -> t4 (1800 yd, non-port) is pruned even though it is the only route via t4.
+    {
+        let mut o0 = FakeOracle::new(0);
+        o0.set_walk(
+            start.handle,
+            t1.handle,
+            WalkOutcome::Found(simple_walk_edge(start.point, t1.point, 2.0)),
+        );
+        o0.set_walk(
+            t2.handle,
+            t4.handle,
+            WalkOutcome::Found(simple_walk_edge(t2.point, t4.point, 260.0)),
+        );
+        o0.set_walk(
+            t5.handle,
+            end_same_map.handle,
+            WalkOutcome::Found(simple_walk_edge(t5.point, end_same_map.point, 2.0)),
+        );
+        let mut oracles = FakeOracleSet::default();
+        oracles.insert(o0);
+        oracles.insert(FakeOracle::new(1));
+        let mut nav_gens = BTreeMap::new();
+        nav_gens.insert(0, Generation(1));
+        nav_gens.insert(1, Generation(1));
+        let edge_cache = EdgeCache::new();
+        let request_edges = RefCell::new(RequestEdges::new());
+        let clock = ManualClock::new(0);
+        let exposure = ZeroExposure;
+        let ctx = SearchContext {
+            data: &data,
+            terminals: &terminals,
+            nav_generations: &nav_gens,
+            profile: &profile,
+            cost: &model,
+            safer_regions: None,
+            exposure: &exposure,
+            edge_cache: &edge_cache,
+            request_edges: &request_edges,
+            clock: &clock,
+            deadline: Deadline::after(&clock, 5_000),
+        };
+        let mut budget = EvalBudget::default();
+        let mut stats = PlanStats::default();
+        let err = search_segment(
+            &ctx,
+            &mut oracles,
+            &mut budget,
+            &mut stats,
+            &SegmentRequest {
+                index: 0,
+                from: &start,
+                to: &end_same_map,
+                hearth: None,
+                objective: VariantKind::Fastest,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, SegmentFailure::Unreachable { .. }));
+    }
+
+    // Case 2: t2 -> t3 (900 yd <= 1500) IS allowed and reaches end_same_map via t3->t5.
+    {
+        let mut o0 = FakeOracle::new(0);
+        o0.set_walk(
+            start.handle,
+            t1.handle,
+            WalkOutcome::Found(simple_walk_edge(start.point, t1.point, 2.0)),
+        );
+        o0.set_walk(
+            t2.handle,
+            t3.handle,
+            WalkOutcome::Found(simple_walk_edge(t2.point, t3.point, 130.0)),
+        );
+        o0.set_walk(
+            t5.handle,
+            end_same_map.handle,
+            WalkOutcome::Found(simple_walk_edge(t5.point, end_same_map.point, 2.0)),
+        );
+        let mut oracles = FakeOracleSet::default();
+        oracles.insert(o0);
+        oracles.insert(FakeOracle::new(1));
+        let mut nav_gens = BTreeMap::new();
+        nav_gens.insert(0, Generation(1));
+        nav_gens.insert(1, Generation(1));
+        let edge_cache = EdgeCache::new();
+        let request_edges = RefCell::new(RequestEdges::new());
+        let clock = ManualClock::new(0);
+        let exposure = ZeroExposure;
+        let ctx = SearchContext {
+            data: &data,
+            terminals: &terminals,
+            nav_generations: &nav_gens,
+            profile: &profile,
+            cost: &model,
+            safer_regions: None,
+            exposure: &exposure,
+            edge_cache: &edge_cache,
+            request_edges: &request_edges,
+            clock: &clock,
+            deadline: Deadline::after(&clock, 5_000),
+        };
+        let mut budget = EvalBudget::default();
+        let mut stats = PlanStats::default();
+        let route = search_segment(
+            &ctx,
+            &mut oracles,
+            &mut budget,
+            &mut stats,
+            &SegmentRequest {
+                index: 0,
+                from: &start,
+                to: &end_same_map,
+                hearth: None,
+                objective: VariantKind::Fastest,
+            },
+        )
+        .expect("route via nearby terminal t3");
+        assert_eq!(route.edges.len(), 5);
+    }
+
+    // Case 3: t2 -> end_same_map (2010 yd > 1500) direct edge to `end` IS preserved.
+    {
+        let mut o0 = FakeOracle::new(0);
+        o0.set_walk(
+            start.handle,
+            t1.handle,
+            WalkOutcome::Found(simple_walk_edge(start.point, t1.point, 2.0)),
+        );
+        o0.set_walk(
+            t2.handle,
+            end_same_map.handle,
+            WalkOutcome::Found(simple_walk_edge(t2.point, end_same_map.point, 290.0)),
+        );
+        let mut oracles = FakeOracleSet::default();
+        oracles.insert(o0);
+        oracles.insert(FakeOracle::new(1));
+        let mut nav_gens = BTreeMap::new();
+        nav_gens.insert(0, Generation(1));
+        nav_gens.insert(1, Generation(1));
+        let edge_cache = EdgeCache::new();
+        let request_edges = RefCell::new(RequestEdges::new());
+        let clock = ManualClock::new(0);
+        let exposure = ZeroExposure;
+        let ctx = SearchContext {
+            data: &data,
+            terminals: &terminals,
+            nav_generations: &nav_gens,
+            profile: &profile,
+            cost: &model,
+            safer_regions: None,
+            exposure: &exposure,
+            edge_cache: &edge_cache,
+            request_edges: &request_edges,
+            clock: &clock,
+            deadline: Deadline::after(&clock, 5_000),
+        };
+        let mut budget = EvalBudget::default();
+        let mut stats = PlanStats::default();
+        let route = search_segment(
+            &ctx,
+            &mut oracles,
+            &mut budget,
+            &mut stats,
+            &SegmentRequest {
+                index: 0,
+                from: &start,
+                to: &end_same_map,
+                hearth: None,
+                objective: VariantKind::Fastest,
+            },
+        )
+        .expect("direct walk from terminal t2 to end must be preserved");
+        assert_eq!(route.edges.len(), 3);
+    }
+
+    // Case 4: t2 -> ferry m0 (2200 yd > 1500, cross-map port that already has t5 within 200 yd)
+    // IS pruned on terminal-to-terminal walks, while start -> ferry m0 and ferry m0 -> end stay preserved.
+    {
+        let mut o0 = FakeOracle::new(0);
+        o0.set_walk(
+            start.handle,
+            t1.handle,
+            WalkOutcome::Found(simple_walk_edge(start.point, t1.point, 2.0)),
+        );
+        o0.set_walk(
+            t2.handle,
+            pm0.handle,
+            WalkOutcome::Found(simple_walk_edge(t2.point, pm0.point, 320.0)),
+        );
+        let mut o1 = FakeOracle::new(1);
+        o1.set_walk(
+            pm1.handle,
+            end_cross_map.handle,
+            WalkOutcome::Found(simple_walk_edge(pm1.point, end_cross_map.point, 2.0)),
+        );
+        let mut oracles = FakeOracleSet::default();
+        oracles.insert(o0);
+        oracles.insert(o1);
+        let mut nav_gens = BTreeMap::new();
+        nav_gens.insert(0, Generation(1));
+        nav_gens.insert(1, Generation(1));
+        let edge_cache = EdgeCache::new();
+        let request_edges = RefCell::new(RequestEdges::new());
+        let clock = ManualClock::new(0);
+        let exposure = ZeroExposure;
+        let ctx = SearchContext {
+            data: &data,
+            terminals: &terminals,
+            nav_generations: &nav_gens,
+            profile: &profile,
+            cost: &model,
+            safer_regions: None,
+            exposure: &exposure,
+            edge_cache: &edge_cache,
+            request_edges: &request_edges,
+            clock: &clock,
+            deadline: Deadline::after(&clock, 5_000),
+        };
+        let mut budget = EvalBudget::default();
+        let mut stats = PlanStats::default();
+        let err = search_segment(
+            &ctx,
+            &mut oracles,
+            &mut budget,
+            &mut stats,
+            &SegmentRequest {
+                index: 0,
+                from: &start,
+                to: &end_cross_map,
+                hearth: None,
+                objective: VariantKind::Fastest,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, SegmentFailure::Unreachable { .. }),
+            "long terminal->cross_map_port (> 1500 yd) must be pruned when port has a near taxi"
+        );
+        assert_eq!(edge_cache.len(), 0);
+    }
+
+    // Case 5: direct start -> ferry m0 (3200 yd > 1500) and ferry m1 -> end stay preserved,
+    // and t5 -> ferry m0 (200 yd <= 1500) stays preserved and persists in EdgeCache.
+    {
+        let mut o0 = FakeOracle::new(0);
+        o0.set_walk(
+            start.handle,
+            pm0.handle,
+            WalkOutcome::Found(simple_walk_edge(start.point, pm0.point, 460.0)),
+        );
+        let mut o1 = FakeOracle::new(1);
+        o1.set_walk(
+            pm1.handle,
+            end_cross_map.handle,
+            WalkOutcome::Found(simple_walk_edge(pm1.point, end_cross_map.point, 2.0)),
+        );
+        let mut oracles = FakeOracleSet::default();
+        oracles.insert(o0);
+        oracles.insert(o1);
+        let mut nav_gens = BTreeMap::new();
+        nav_gens.insert(0, Generation(1));
+        nav_gens.insert(1, Generation(1));
+        let edge_cache = EdgeCache::new();
+        let request_edges = RefCell::new(RequestEdges::new());
+        let clock = ManualClock::new(0);
+        let exposure = ZeroExposure;
+        let ctx = SearchContext {
+            data: &data,
+            terminals: &terminals,
+            nav_generations: &nav_gens,
+            profile: &profile,
+            cost: &model,
+            safer_regions: None,
+            exposure: &exposure,
+            edge_cache: &edge_cache,
+            request_edges: &request_edges,
+            clock: &clock,
+            deadline: Deadline::after(&clock, 5_000),
+        };
+        let mut budget = EvalBudget::default();
+        let mut stats = PlanStats::default();
+        let route = search_segment(
+            &ctx,
+            &mut oracles,
+            &mut budget,
+            &mut stats,
+            &SegmentRequest {
+                index: 0,
+                from: &start,
+                to: &end_cross_map,
+                hearth: None,
+                objective: VariantKind::Fastest,
+            },
+        )
+        .expect("direct start -> cross_map_port and port -> end must stay preserved");
+        assert_eq!(route.edges.len(), 3);
+    }
+
+    // Case 6: remote cross-map port with zero taxis within 1500 yd preserves its single nearest
+    // taxi within 2500 yd (2000 yd), while pruning a farther taxi (2400 yd).
+    {
+        let remote_data = RouteDataBuilder::new()
+            .constants(constants.clone())
+            .taxi_node(1, 0, 0.0, 0.0, 0.0, 0x1)
+            .taxi_node(2, 0, 2_000.0, 0.0, 0.0, 0x1)
+            .taxi_node(3, 0, 1_600.0, 0.0, 0.0, 0x1)
+            .taxi_path(1, 1, 2, 0, 200.0, 0.0)
+            .taxi_path(2, 1, 3, 0, 200.0, 0.0)
+            .transport_route(
+                "remote-ferry",
+                RouteKind::Boat,
+                RouteFaction::Neutral,
+                0,
+                None,
+                vec![
+                    make_stop("m0", 0, 4_000.0, 0.0, 0.0, 20.0),
+                    make_stop("m1", 1, 0.0, 0.0, 0.0, 20.0),
+                ],
+                vec![make_hop("m0", "m1", 0.0, 5.0)],
+            )
+            .build();
+        let mut o0_t = FakeOracle::new(0);
+        let (rt0, _) = TerminalTable::build(&remote_data, 0, &mut o0_t, &model).unwrap();
+        let mut o1_t = FakeOracle::new(1);
+        let (rt1, _) = TerminalTable::build(&remote_data, 1, &mut o1_t, &model).unwrap();
+        let mut r_terms = BTreeMap::new();
+        r_terms.insert(0, rt0.clone());
+        r_terms.insert(1, rt1.clone());
+        let rt_n1 = rt0.get(&TerminalId::TaxiNode(1)).unwrap().at.clone();
+        let rt_n2 = rt0.get(&TerminalId::TaxiNode(2)).unwrap().at.clone();
+        let rt_n3 = rt0.get(&TerminalId::TaxiNode(3)).unwrap().at.clone();
+        let rm0 = rt0
+            .get(&TerminalId::RouteStop {
+                route_key: "remote-ferry".to_owned(),
+                stop_key: "m0".to_owned(),
+            })
+            .unwrap()
+            .at
+            .clone();
+        let rm1 = rt1
+            .get(&TerminalId::RouteStop {
+                route_key: "remote-ferry".to_owned(),
+                stop_key: "m1".to_owned(),
+            })
+            .unwrap()
+            .at
+            .clone();
+        let r_start = snapped(0, -10.0, 0.0, 0.0, 10);
+        let r_end = snapped(1, 10.0, 0.0, 0.0, 11);
+
+        let mut o0 = FakeOracle::new(0);
+        o0.set_walk(
+            r_start.handle,
+            rt_n1.handle,
+            WalkOutcome::Found(simple_walk_edge(r_start.point, rt_n1.point, 2.0)),
+        );
+        // Nearest taxi (t2, 2000 yd from port) is preserved; farther taxi (t3, 2400 yd) is pruned.
+        o0.set_walk(
+            rt_n2.handle,
+            rm0.handle,
+            WalkOutcome::Found(simple_walk_edge(rt_n2.point, rm0.point, 290.0)),
+        );
+        o0.set_walk(
+            rt_n3.handle,
+            rm0.handle,
+            WalkOutcome::Found(simple_walk_edge(rt_n3.point, rm0.point, 1.0)),
+        );
+        let mut o1 = FakeOracle::new(1);
+        o1.set_walk(
+            rm1.handle,
+            r_end.handle,
+            WalkOutcome::Found(simple_walk_edge(rm1.point, r_end.point, 2.0)),
+        );
+        let mut oracles = FakeOracleSet::default();
+        oracles.insert(o0);
+        oracles.insert(o1);
+        let mut nav_gens = BTreeMap::new();
+        nav_gens.insert(0, Generation(1));
+        nav_gens.insert(1, Generation(1));
+        let edge_cache = EdgeCache::new();
+        let request_edges = RefCell::new(RequestEdges::new());
+        let clock = ManualClock::new(0);
+        let exposure = ZeroExposure;
+        let ctx = SearchContext {
+            data: &remote_data,
+            terminals: &r_terms,
+            nav_generations: &nav_gens,
+            profile: &profile,
+            cost: &model,
+            safer_regions: None,
+            exposure: &exposure,
+            edge_cache: &edge_cache,
+            request_edges: &request_edges,
+            clock: &clock,
+            deadline: Deadline::after(&clock, 5_000),
+        };
+        let mut budget = EvalBudget::default();
+        let mut stats = PlanStats::default();
+        let route = search_segment(
+            &ctx,
+            &mut oracles,
+            &mut budget,
+            &mut stats,
+            &SegmentRequest {
+                index: 0,
+                from: &r_start,
+                to: &r_end,
+                hearth: None,
+                objective: VariantKind::Fastest,
+            },
+        )
+        .expect("single nearest taxi fallback within 2500 yd must connect remote port");
+        assert!(matches!(route.edges[1], RouteEdge::Flight { path_id: 1 }));
+        assert_eq!(route.edges.len(), 5);
+    }
+    let _ = pm1;
+}
+
+#[test]
+fn cheapest_does_not_thrash_distant_cross_map_ports() {
+    let constants = default_constants();
+    // Map 0: start (0,0) -> paid flight t1(10,0)->t2(200,0) (100c) -> end(210,0)
+    //        plus distant free cross-map port p0_a(5000,0) -> map 1 p1_a(0,0)
+    //        and distant free cross-map port p0_b(10000,0) -> map 1 p1_b(5000,0)
+    let data = RouteDataBuilder::new()
+        .constants(constants.clone())
+        .taxi_node(1, 0, 10.0, 0.0, 0.0, 0x1)
+        .taxi_node(2, 0, 200.0, 0.0, 0.0, 0x1)
+        .taxi_path(1, 1, 2, 100, 190.0, 0.0)
+        .transport_route(
+            "zep-a",
+            RouteKind::Zeppelin,
+            RouteFaction::Neutral,
+            0,
+            None,
+            vec![
+                make_stop("m0", 0, 5_000.0, 0.0, 0.0, 20.0),
+                make_stop("m1", 1, 0.0, 0.0, 0.0, 20.0),
+            ],
+            vec![make_hop("m0", "m1", 0.0, 5.0)],
+        )
+        .transport_route(
+            "zep-b",
+            RouteKind::Zeppelin,
+            RouteFaction::Neutral,
+            0,
+            None,
+            vec![
+                make_stop("m1", 1, 5_000.0, 0.0, 0.0, 20.0),
+                make_stop("m0", 0, 10_000.0, 0.0, 0.0, 20.0),
+            ],
+            vec![make_hop("m1", "m0", 0.0, 5.0)],
+        )
+        .build();
+    let profile = default_profile();
+    let model = CostModel::new(&profile, &default_options(), &constants, &[]).unwrap();
+    let mut o0_t = FakeOracle::new(0);
+    let (t0, _) = TerminalTable::build(&data, 0, &mut o0_t, &model).unwrap();
+    let mut o1_t = FakeOracle::new(1);
+    let (t1_tbl, _) = TerminalTable::build(&data, 1, &mut o1_t, &model).unwrap();
+    let mut terminals = BTreeMap::new();
+    terminals.insert(0, t0.clone());
+    terminals.insert(1, t1_tbl.clone());
+    let n1 = t0.get(&TerminalId::TaxiNode(1)).unwrap().at.clone();
+    let n2 = t0.get(&TerminalId::TaxiNode(2)).unwrap().at.clone();
+    let start = snapped(0, 0.0, 0.0, 0.0, 1);
+    let end = snapped(0, 210.0, 0.0, 0.0, 2);
+
+    let mut o0 = FakeOracle::new(0);
+    o0.set_walk(
+        start.handle,
+        n1.handle,
+        WalkOutcome::Found(simple_walk_edge(start.point, n1.point, 2.0)),
+    );
+    o0.set_walk(
+        n2.handle,
+        end.handle,
+        WalkOutcome::Found(simple_walk_edge(n2.point, end.point, 2.0)),
+    );
+    // start->end is Absent so cheapest must fall back to the paid flight without walking to zep-a/zep-b.
+    let mut oracles = FakeOracleSet::default();
+    oracles.insert(o0);
+    oracles.insert(FakeOracle::new(1));
+    let mut nav_gens = BTreeMap::new();
+    nav_gens.insert(0, Generation(1));
+    nav_gens.insert(1, Generation(1));
+    let edge_cache = EdgeCache::new();
+    let request_edges = RefCell::new(RequestEdges::new());
+    let clock = ManualClock::new(0);
+    let exposure = ZeroExposure;
+    let ctx = SearchContext {
+        data: &data,
+        terminals: &terminals,
+        nav_generations: &nav_gens,
+        profile: &profile,
+        cost: &model,
+        safer_regions: None,
+        exposure: &exposure,
+        edge_cache: &edge_cache,
+        request_edges: &request_edges,
+        clock: &clock,
+        deadline: Deadline::after(&clock, 5_000),
+    };
+    let mut budget = EvalBudget::default();
+    let mut stats = PlanStats::default();
+    let route = search_segment(
+        &ctx,
+        &mut oracles,
+        &mut budget,
+        &mut stats,
+        &SegmentRequest {
+            index: 0,
+            from: &start,
+            to: &end,
+            hearth: None,
+            objective: VariantKind::Cheapest,
+        },
+    )
+    .expect("cheapest must settle via paid flight");
+    assert_eq!(route.fare_copper, 100);
+    assert!(
+        stats.edge_evals <= 4,
+        "cheapest must not thrash distant cross-map ports, evals={}",
+        stats.edge_evals
+    );
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "seeded 100-graph metric optimality equivalence test against reference Dijkstra"
+)]
+fn astar_matches_unconstrained_dijkstra_on_metric_graphs() {
+    let constants = default_constants();
+    let profile = default_profile();
+    let options = default_options();
+    let model = CostModel::new(&profile, &options, &constants, &[]).unwrap();
+
+    for seed in 1_u64..=100 {
+        let mut rng = SplitMix64::new(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let num_terminals = 3 + rng.next_usize(4);
+        let mut builder = RouteDataBuilder::new();
+        let mut positions: Vec<WorldPoint> = Vec::with_capacity(2 + num_terminals);
+        for _ in 0..(2 + num_terminals) {
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "bounded synthetic coordinates fit in f32"
+            )]
+            positions.push(WorldPoint {
+                x: (rng.next_f64() * 800.0) as f32,
+                y: (rng.next_f64() * 800.0) as f32,
+                z: 0.0,
+            });
+        }
+        for i in 0..num_terminals {
+            let pt = positions[2 + i];
+            let id = u32::try_from(i + 1).unwrap();
+            builder = builder.taxi_node(id, 0, f64::from(pt.x), f64::from(pt.y), 0.0, 0x1);
+        }
+        let mut ref_flights = Vec::new();
+        let mut path_id = 1_u32;
+        for i in 0..num_terminals {
+            for j in 0..num_terminals {
+                if i != j && rng.next_f64() < 0.3 {
+                    let dx = f64::from(positions[2 + j].x) - f64::from(positions[2 + i].x);
+                    let dy = f64::from(positions[2 + j].y) - f64::from(positions[2 + i].y);
+                    let length_yd = dx.hypot(dy);
+                    builder = builder.taxi_path(
+                        path_id,
+                        u32::try_from(i + 1).unwrap(),
+                        u32::try_from(j + 1).unwrap(),
+                        0,
+                        length_yd,
+                        1.0,
+                    );
+                    ref_flights.push((
+                        2 + i,
+                        2 + j,
+                        length_yd / constants.flight_speed_yd_s.value + 1.0,
+                    ));
+                    path_id += 1;
+                }
+            }
+        }
+        let data = builder.build();
+        let mut oracle = FakeOracle::new(0);
+        let (table, _) = TerminalTable::build(&data, 0, &mut oracle, &model).unwrap();
+        let start = snapped(0, positions[0].x, positions[0].y, 0.0, 1);
+        let end = snapped(0, positions[1].x, positions[1].y, 0.0, 2);
+        let mut handles = vec![start.handle, end.handle];
+        for i in 0..num_terminals {
+            handles.push(
+                table
+                    .get(&TerminalId::TaxiNode(u32::try_from(i + 1).unwrap()))
+                    .unwrap()
+                    .at
+                    .handle,
+            );
+        }
+        // Complete metric walk graph (constant factor >= 1.0 obeys triangle inequality).
+        let mut ref_walks = HashMap::new();
+        for u in 0..positions.len() {
+            for v in 0..positions.len() {
+                if u == v {
+                    continue;
+                }
+                let dur = model.lower_bound_s(positions[u], positions[v]) * 1.25;
+                oracle.set_walk(
+                    handles[u],
+                    handles[v],
+                    WalkOutcome::Found(simple_walk_edge(positions[u], positions[v], dur)),
+                );
+                ref_walks.insert((u, v), dur);
+            }
+        }
+
+        let expected = reference_dijkstra(
+            positions.len(),
+            &ref_walks,
+            &ref_flights,
+            constants.board_s.value,
+            constants.alight_s.value,
+            constants.flight_connect_s.value,
+        )
+        .expect("complete metric graph is always reachable");
+
+        let mut oracles = FakeOracleSet::default();
+        oracles.insert(oracle);
+        let mut terminals = BTreeMap::new();
+        terminals.insert(0, table);
+        let mut nav_gens = BTreeMap::new();
+        nav_gens.insert(0, Generation(1));
+        let edge_cache = EdgeCache::new();
+        let request_edges = RefCell::new(RequestEdges::new());
+        let clock = ManualClock::new(0);
+        let exposure = ZeroExposure;
+        let ctx = SearchContext {
+            data: &data,
+            terminals: &terminals,
+            nav_generations: &nav_gens,
+            profile: &profile,
+            cost: &model,
+            safer_regions: None,
+            exposure: &exposure,
+            edge_cache: &edge_cache,
+            request_edges: &request_edges,
+            clock: &clock,
+            deadline: Deadline::after(&clock, 5_000),
+        };
+        let mut budget = EvalBudget::new(10_000);
+        let mut stats = PlanStats::default();
+        let route = search_segment(
+            &ctx,
+            &mut oracles,
+            &mut budget,
+            &mut stats,
+            &SegmentRequest {
+                index: 0,
+                from: &start,
+                to: &end,
+                hearth: None,
+                objective: VariantKind::Fastest,
+            },
+        )
+        .expect("optimal metric route");
+        assert!(
+            (route.duration_s - expected).abs() < 1e-6,
+            "seed {seed}: astar={} ref={expected}",
+            route.duration_s
+        );
+    }
+}
+
+#[test]
+fn astar_heuristic_guides_search_away_from_decoy_terminals() {
+    let constants = default_constants();
+    // start (0,0), end (600,0), 5 decoy terminals in negative X (-100..-500) that Dijkstra
+    // would evaluate before start->end because they are closer to start than end is!
+    let mut builder = RouteDataBuilder::new().constants(constants.clone());
+    for i in 1_u32..=5 {
+        builder = builder.taxi_node(i, 0, -f64::from(i) * 100.0, 0.0, 0.0, 0x1);
+    }
+    let data = builder.build();
+    let profile = default_profile();
+    let model = CostModel::new(&profile, &default_options(), &constants, &[]).unwrap();
+    let mut term_oracle = FakeOracle::new(0);
+    let (table, _) = TerminalTable::build(&data, 0, &mut term_oracle, &model).unwrap();
+    let mut terminals = BTreeMap::new();
+    terminals.insert(0, table);
+
+    let start = snapped(0, 0.0, 0.0, 0.0, 1);
+    let end = snapped(0, 600.0, 0.0, 0.0, 2);
+    let mut oracle = FakeOracle::new(0);
+    oracle.set_walk(
+        start.handle,
+        end.handle,
+        WalkOutcome::Found(simple_walk_edge(start.point, end.point, 600.0 / 7.0)),
+    );
+    let mut oracles = FakeOracleSet::default();
+    oracles.insert(oracle);
+    let mut nav_gens = BTreeMap::new();
+    nav_gens.insert(0, Generation(1));
+    let edge_cache = EdgeCache::new();
+    let request_edges = RefCell::new(RequestEdges::new());
+    let clock = ManualClock::new(0);
+    let exposure = ZeroExposure;
+    let ctx = SearchContext {
+        data: &data,
+        terminals: &terminals,
+        nav_generations: &nav_gens,
+        profile: &profile,
+        cost: &model,
+        safer_regions: None,
+        exposure: &exposure,
+        edge_cache: &edge_cache,
+        request_edges: &request_edges,
+        clock: &clock,
+        deadline: Deadline::after(&clock, 5_000),
+    };
+    let mut budget = EvalBudget::default();
+    let mut stats = PlanStats::default();
+    let route = search_segment(
+        &ctx,
+        &mut oracles,
+        &mut budget,
+        &mut stats,
+        &SegmentRequest {
+            index: 0,
+            from: &start,
+            to: &end,
+            hearth: None,
+            objective: VariantKind::Fastest,
+        },
+    )
+    .expect("direct route");
+    assert!((route.duration_s - 600.0 / 7.0).abs() < 1e-6);
+    assert_eq!(
+        stats.edge_evals, 1,
+        "goal-directed A* must evaluate only start->end without probing behind-start decoys"
+    );
 }

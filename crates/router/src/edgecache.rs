@@ -4,12 +4,18 @@ use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::Mutex;
 
-use navmesh::Generation;
+use navmesh::{Generation, WorldPoint};
 
 use crate::budget::{EDGE_CACHE_MAX_BYTES, EDGE_CACHE_MAX_ENTRIES};
-use crate::cost::CostKey;
+use crate::clock::{Clock, Deadline};
+use crate::cost::{CostKey, CostModel, RegionKey};
 use crate::model::TerminalId;
-use crate::oracle::{Corner, WalkEdge, WalkOutcome};
+use crate::oracle::{Corner, NavOracle, OracleError, WalkEdge, WalkOutcome};
+use crate::terminals::TerminalTable;
+
+/// Maximum horizontal distance in yards for persisting and warming terminal-to-terminal walk edges
+/// in [`EdgeCache`]. Longer terminal-to-terminal edges stay request-scoped in [`RequestEdges`].
+pub const SHORT_TERMINAL_WALK_MAX_YD: f64 = 1_500.0;
 
 /// Cache key of a terminal-to-terminal walk edge across requests.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -280,6 +286,16 @@ impl EdgeCache {
         guard.retain(|key| key.route_data_generation == keep);
     }
 
+    /// Returns true when `key` is present in the cache without promoting or cloning it.
+    #[must_use]
+    pub fn contains(&self, key: &EdgeCacheKey) -> bool {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.index.contains_key(key)
+    }
+
     /// Returns the number of cached entries.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -340,7 +356,8 @@ pub struct RequestEdgeKey {
     pub cost_key: CostKey,
 }
 
-/// Request-scoped cache for walk edges that touch a stop or hearthstone bind point.
+/// Request-scoped cache for walk edges that touch a stop or hearthstone bind point, as well as
+/// long (`> SHORT_TERMINAL_WALK_MAX_YD`) or non-`Found` terminal-to-terminal walk outcomes.
 ///
 /// These edges are never inserted into the cross-request [`EdgeCache`]; they live only for one request so
 /// variants that share a [`CostKey`] (`fastest`, `cheapest`, `groundOnly`) reuse them without re-evaluating.
@@ -378,4 +395,90 @@ impl RequestEdges {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
+
+/// Computes the horizontal Euclidean distance in yards between two world points.
+fn horizontal_distance(a: WorldPoint, b: WorldPoint) -> f64 {
+    let dx = f64::from(b.x) - f64::from(a.x);
+    let dy = f64::from(b.y) - f64::from(a.y);
+    dx.hypot(dy)
+}
+
+/// Pre-warms short (`<= SHORT_TERMINAL_WALK_MAX_YD`) terminal-to-terminal walk edges on one map
+/// into `edge_cache`, keyed by `(map_id, nav_generation, route_data_generation, from, to, cost_key)`.
+///
+/// Candidate pairs are evaluated in ascending horizontal-distance order, skipping pairs already
+/// present in `edge_cache`. Stops cleanly when `max_pairs` evaluations have been run or `deadline`
+/// has elapsed. Only `WalkOutcome::Found` edges are inserted. Pure (no I/O, no threads, no logging).
+///
+/// # Errors
+/// [`OracleError`] if an underlying [`NavOracle::walk`] call fails with a hard error (note that
+/// deadline expiration before a pair stops warming cleanly and returns the count warmed so far).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure warming helper explicitly takes cache, generation keys, oracle, cost model, cap and clock"
+)]
+pub fn warm_short_terminal_edges(
+    edge_cache: &EdgeCache,
+    map_id: u32,
+    nav_generation: Generation,
+    route_data_generation: &str,
+    terminals: &TerminalTable,
+    oracle: &mut dyn NavOracle,
+    cost: &CostModel,
+    max_pairs: usize,
+    clock: &dyn Clock,
+    deadline: Deadline,
+) -> Result<usize, OracleError> {
+    if max_pairs == 0 {
+        return Ok(0);
+    }
+    let cost_key = cost.key(RegionKey::None);
+    let all = terminals.all();
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for (i, from) in all.iter().enumerate() {
+        for (j, to) in all.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let dist = horizontal_distance(from.at.point, to.at.point);
+            if dist <= SHORT_TERMINAL_WALK_MAX_YD {
+                pairs.push((dist, i, j));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| all[a.1].id.cmp(&all[b.1].id))
+            .then_with(|| all[a.2].id.cmp(&all[b.2].id))
+    });
+
+    let mut warmed = 0_usize;
+    let mut attempted = 0_usize;
+    for (_, i, j) in pairs {
+        if attempted >= max_pairs || deadline.passed(clock) {
+            break;
+        }
+        let from = &all[i];
+        let to = &all[j];
+        let key = EdgeCacheKey {
+            map_id,
+            nav_generation,
+            route_data_generation: route_data_generation.to_owned(),
+            from: from.id.clone(),
+            to: to.id.clone(),
+            cost_key,
+        };
+        if edge_cache.contains(&key) {
+            continue;
+        }
+        attempted += 1;
+        if let WalkOutcome::Found(edge) =
+            oracle.walk(&from.at, &to.at, cost.cost_profile(), None)?
+        {
+            edge_cache.insert(key, edge);
+            warmed += 1;
+        }
+    }
+    Ok(warmed)
 }

@@ -59,7 +59,7 @@ services:
       ROUTER_PORT: "3103"
       NAV_DIR: /tiles/nav/v1
       ROUTE_DATA_DIR: /tiles/route/v1
-      ROUTER_TILE_BUDGET_MIB: ${ROUTER_TILE_BUDGET_MIB:-768}
+      ROUTER_TILE_BUDGET_MIB: ${ROUTER_TILE_BUDGET_MIB:-2048}
       MALLOC_ARENA_MAX: "2"
       MALLOC_MMAP_THRESHOLD_: "65536"
       MALLOC_TRIM_THRESHOLD_: "65536"
@@ -73,7 +73,7 @@ services:
         read_only: true
     ports:
       - "127.0.0.1:3103:3103"
-    mem_limit: 2g
+    mem_limit: 4g
     healthcheck:
       test: ["CMD", "routerd", "health"]
       interval: 5s
