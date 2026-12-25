@@ -1,8 +1,8 @@
 scripts:
   setup: |
-    pnpm install --frozen-lockfile
-    uv sync --project importer --frozen
-    node -e "['.me/logs','.me/traces','data/routing'].forEach(d=>require('node:fs').mkdirSync(d,{recursive:true}))"
+    mise exec -- pnpm install --frozen-lockfile
+    mise exec -- uv sync --project importer --frozen
+    mise exec -- node -e "['.me/logs','.me/traces','data/routing'].forEach(d=>require('node:fs').mkdirSync(d,{recursive:true}))"
 
 setupAgentStartupPolicy: wait-for-setup
 
