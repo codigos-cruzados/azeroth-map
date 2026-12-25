@@ -315,6 +315,7 @@ export interface CatalogInnkeeperDto {
   mapId: number;
   x: number;
   y: number;
+  areaName?: string | null;
 }
 /** Data the profile editor needs for one faction, from the current database generation. */
 export interface RouteCatalogDto {

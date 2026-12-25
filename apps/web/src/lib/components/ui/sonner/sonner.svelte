@@ -7,7 +7,8 @@
 <!-- Toasts animate transform and opacity only (spec U20). Reduced motion is handled by app.css. -->
 <Sonner
   theme="dark"
-  position="bottom-center"
+  position="top-right"
+  offset={{ top: 56, right: 12 }}
   richColors
   class="toaster group"
   toastOptions={{

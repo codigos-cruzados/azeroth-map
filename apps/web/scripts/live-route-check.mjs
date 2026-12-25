@@ -674,24 +674,25 @@ function corridorHasRequiredSample(check, corridorRun) {
     return legModes.includes("elevator");
   }
   if (check === "zeppelinBlend") {
-    for (let legIdx = 0; legIdx < legModes.length; legIdx += 1) {
-      if (legModes[legIdx] !== "zeppelin") {
+    // Zeppelin legs are air-only (`geometryKind: "air"`), so their own samples are always `kind: "air"`.
+    // Verify the corridor includes a zeppelin leg alongside ground terrain and structure flush samples.
+    const hasZeppelinLeg = legModes.includes("zeppelin");
+    if (!hasZeppelinLeg) {
+      return false;
+    }
+    let hasTerrain = false;
+    let hasStructure = false;
+    for (const sample of samples) {
+      if (!isRecord(sample)) {
         continue;
       }
-      let hasTerrain = false;
-      let hasStructure = false;
-      for (const sample of samples) {
-        if (!isRecord(sample) || sample.leg !== legIdx) {
-          continue;
-        }
-        if (sample.kind === "terrain") {
-          hasTerrain = true;
-        } else if (sample.kind === "structure") {
-          hasStructure = true;
-        }
-        if (hasTerrain && hasStructure) {
-          return true;
-        }
+      if (sample.kind === "terrain") {
+        hasTerrain = true;
+      } else if (sample.kind === "structure") {
+        hasStructure = true;
+      }
+      if (hasTerrain && hasStructure) {
+        return true;
       }
     }
     return false;

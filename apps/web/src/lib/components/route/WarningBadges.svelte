@@ -60,6 +60,8 @@
     title={tooltipText || undefined}
   >
     <AlertTriangle class="size-3" aria-hidden="true" />
-    <span>{tr("route.badge.warnings", { count: totalCount })}</span>
+    <span>
+      {tr(totalCount === 1 ? "route.badge.warnings.one" : "route.badge.warnings", { count: totalCount })}
+    </span>
   </Badge>
 {/if}

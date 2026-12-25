@@ -49,7 +49,7 @@ export interface MapOptions {
   /** Show the FPS badge. */
   fps: boolean;
   /**
-   * Show the loading-chunks overlay (spec O2). On at every launch in every build. It is not read from or written to
+   * Show the loading-chunks overlay (spec O2). Off at every launch in every build. It is not read from or written to
    * storage, so a session change never carries over to the next launch.
    */
   loadingChunks: boolean;
@@ -100,7 +100,7 @@ export function defaultOptions(): MapOptions {
     grid: false,
     walkability: false,
     fps: false,
-    loadingChunks: true,
+    loadingChunks: false,
     reducedMotion: null,
   };
 }

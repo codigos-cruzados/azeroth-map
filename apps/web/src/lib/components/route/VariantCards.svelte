@@ -37,13 +37,17 @@
             ? 'border-primary bg-primary/10'
             : 'border-border bg-card hover:bg-accent/50'}"
         >
-          <div class="flex items-start justify-between gap-1">
-            <span class="text-xs font-semibold text-foreground">{card.title}</span>
-            <span class="font-mono text-xs font-medium text-foreground">{card.durationText}</span>
+          <div class="flex items-start justify-between gap-1.5">
+            <span class="min-w-0 text-xs leading-tight font-semibold text-foreground">{card.title}</span>
+            <span class="shrink-0 whitespace-nowrap font-mono text-xs font-medium text-foreground">
+              {card.durationText}
+            </span>
           </div>
 
           <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
-            <span>{card.distanceText}</span>
+            {#if card.summary.distanceYd > 0}
+              <span>{card.distanceText}</span>
+            {/if}
             <span>{card.fareText}</span>
           </div>
 
@@ -85,7 +89,7 @@
           aria-disabled="true"
           class="gap-1 border-dashed bg-muted/40 p-2.5 text-muted-foreground opacity-70 shadow-none"
         >
-          <span class="text-xs font-semibold">{card.title}</span>
+          <span class="text-xs leading-tight font-semibold">{card.title}</span>
           <p class="text-[11px]">{tr(card.reason.key, card.reason.params)}</p>
         </Card.Root>
       {/if}

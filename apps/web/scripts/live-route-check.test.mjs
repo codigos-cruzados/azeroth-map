@@ -129,7 +129,7 @@ function makePassingRun() {
           air: 10,
           samples: [
             {
-              leg: 1,
+              leg: 0,
               index: 0,
               kind: "terrain",
               sourceKind: "none",
@@ -139,7 +139,7 @@ function makePassingRun() {
               excessYd: 0.01,
             },
             {
-              leg: 1,
+              leg: 0,
               index: 1,
               kind: "structure",
               sourceKind: "wmo",
@@ -149,7 +149,7 @@ function makePassingRun() {
               excessYd: 0.08,
             },
             {
-              leg: 1,
+              leg: 0,
               index: 2,
               kind: "structure",
               sourceKind: "wmo",

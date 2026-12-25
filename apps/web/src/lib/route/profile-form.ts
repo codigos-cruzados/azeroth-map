@@ -413,16 +413,51 @@ export function groupTaxiNodes(
 }
 
 /**
- * Filter catalog innkeepers case-insensitively on their name and sort alphabetically.
+ * Format an innkeeper display label with zone and map context when available.
+ *
+ * @param inn - Innkeeper entry from `RouteCatalogDto.innkeepers`.
+ * @param mapName - Resolver turning a `mapId` into its localized display name.
+ * @returns `"Name - Zone (Map)"` when `areaName` is present, otherwise `"Name (Map)"`.
+ */
+export function formatInnkeeperLabel(inn: CatalogInnkeeperDto, mapName: (mapId: number) => string): string {
+  const map = mapName(inn.mapId);
+  const zone = typeof inn.areaName === "string" ? inn.areaName.trim() : "";
+  if (zone.length > 0) {
+    return `${inn.name} - ${zone} (${map})`;
+  }
+  return `${inn.name} (${map})`;
+}
+
+/**
+ * Filter catalog innkeepers case-insensitively on their name, zone (`areaName`), and map name, and sort
+ * alphabetically by name.
  *
  * @param innkeepers - Innkeepers from `RouteCatalogDto.innkeepers`.
- * @param filter - Case-insensitive substring filter on innkeeper name.
+ * @param filter - Case-insensitive substring filter.
+ * @param mapName - Optional resolver turning a `mapId` into its localized display name for map-name filtering.
  * @returns Matching innkeepers sorted by name.
  */
-export function filterInnkeepers(innkeepers: readonly CatalogInnkeeperDto[], filter: string): CatalogInnkeeperDto[] {
+export function filterInnkeepers(
+  innkeepers: readonly CatalogInnkeeperDto[],
+  filter: string,
+  mapName?: (mapId: number) => string,
+): CatalogInnkeeperDto[] {
   const query = filter.trim().toLowerCase();
   const matched =
-    query.length === 0 ? [...innkeepers] : innkeepers.filter((inn) => inn.name.toLowerCase().includes(query));
+    query.length === 0
+      ? [...innkeepers]
+      : innkeepers.filter((inn) => {
+          if (inn.name.toLowerCase().includes(query)) {
+            return true;
+          }
+          if (typeof inn.areaName === "string" && inn.areaName.toLowerCase().includes(query)) {
+            return true;
+          }
+          if (mapName !== undefined && mapName(inn.mapId).toLowerCase().includes(query)) {
+            return true;
+          }
+          return false;
+        });
   matched.sort((a, b) => a.name.localeCompare(b.name));
   return matched;
 }

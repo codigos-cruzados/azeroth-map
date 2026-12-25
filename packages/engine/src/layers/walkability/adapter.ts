@@ -500,7 +500,7 @@ export class WalkabilityGpu {
         vertex: { module, entryPoint: "vs_surface", buffers: surfaceVertexBuffers },
         fragment: { module, entryPoint: "fs_surface_debug", targets: debugTargets },
         primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
-        depthStencil: { format: ctx.depthFormat, depthWriteEnabled: false, depthCompare: "greater-equal" },
+        depthStencil: { format: ctx.depthFormat, depthWriteEnabled: true, depthCompare: "greater-equal" },
       });
       this.surface2dDebugPipeline = gpu.createRenderPipeline({
         label: "walkability-surface-2d-debug",

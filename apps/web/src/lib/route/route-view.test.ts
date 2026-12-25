@@ -74,7 +74,7 @@ describe("route-view: buildVariantCards", () => {
     }
 
     expect(fastest.dangerMessage).toEqual({
-      key: "route.variant.danger",
+      key: "route.variant.danger.one",
       params: { seconds: 36, stops: 1 },
     });
     expect(fastest.warningCodes).toEqual(["high_level_zone", "enemy_hub"]);
@@ -190,7 +190,7 @@ describe("route-view: buildSteps", () => {
     expect(groups[0]?.steps).toHaveLength(2);
     expect(groups[0]?.steps[0]?.movedBadge).toEqual({ key: "route.badge.moved", params: { yd: 1.7 } });
     expect(groups[0]?.steps[1]?.movedBadge).toBeNull();
-    expect(groups[0]?.steps[1]?.stepText).toEqual({ key: "route.step.towards", params: { target: "Example Lift" } });
+    expect(groups[0]?.steps[1]?.stepText).toEqual({ key: "route.step.elevator", params: { target: "Example Lift" } });
   });
 
   it("sets hearthstone guessed badge, alternatives count, innkeeper name fallback, and unknown mode fallback", () => {

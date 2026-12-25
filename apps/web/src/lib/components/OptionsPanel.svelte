@@ -57,6 +57,37 @@
   ];
 
   /**
+   * Build CSS background declarations mirroring a walkability overlay pattern so legend swatches are distinct at a
+   * glance.
+   *
+   * @param colour - Base hex colour from `WALK_LEGEND`.
+   * @param pattern - Pattern name from `WALK_LEGEND`.
+   * @returns Inline CSS style string for the swatch element.
+   */
+  function walkSwatchStyle(colour: string, pattern: string): string {
+    switch (pattern) {
+      case "diagonalHatch":
+        return `background: repeating-linear-gradient(-45deg, ${colour} 0 2px, transparent 2px 5px), color-mix(in srgb, ${colour} 25%, transparent)`;
+      case "hatch45":
+        return `background: repeating-linear-gradient(45deg, ${colour} 0 2px, transparent 2px 5px), color-mix(in srgb, ${colour} 25%, transparent)`;
+      case "crossHatch":
+        return `background: repeating-linear-gradient(45deg, ${colour} 0 1.5px, transparent 1.5px 5px), repeating-linear-gradient(-45deg, ${colour} 0 1.5px, transparent 1.5px 5px), color-mix(in srgb, ${colour} 22%, transparent)`;
+      case "dots":
+        return `background: radial-gradient(circle, ${colour} 1.5px, transparent 1.6px) 0 0 / 5px 5px, color-mix(in srgb, ${colour} 22%, transparent)`;
+      case "waveHatch":
+        return `background: repeating-linear-gradient(0deg, ${colour} 0 2px, transparent 2px 4px), color-mix(in srgb, ${colour} 25%, transparent)`;
+      case "outlineHatch":
+        return `background: linear-gradient(90deg, ${colour} 1.5px, transparent 1.5px) 0 0 / 6px 6px, linear-gradient(0deg, ${colour} 1.5px, transparent 1.5px) 0 0 / 6px 6px, color-mix(in srgb, ${colour} 22%, transparent)`;
+      case "arcDiscs":
+        return `background: radial-gradient(circle at 25% 50%, ${colour} 2px, transparent 2.2px), radial-gradient(circle at 75% 50%, ${colour} 2px, transparent 2.2px), linear-gradient(0deg, transparent calc(50% - 1px), ${colour} calc(50% - 1px) calc(50% + 1px), transparent calc(50% + 1px))`;
+      case "noDataHatch":
+        return `background: repeating-linear-gradient(45deg, ${colour} 0 2px, transparent 2px 6px)`;
+      default:
+        return `background-color: ${colour}`;
+    }
+  }
+
+  /**
    * Set a boolean option. The engine follows through the App's effects.
    *
    * @param key - The option to set.
@@ -110,8 +141,9 @@
                 {#if labelKey}
                   <li class="flex items-center gap-2">
                     <span
-                      class="inline-block size-3 shrink-0 rounded-xs border border-border/80"
-                      style="background-color: {entry.colour}"
+                      class="inline-block h-3 w-4 shrink-0 rounded-xs border border-border/80"
+                      style={walkSwatchStyle(entry.colour, entry.pattern)}
+                      data-walk-pattern={entry.pattern}
                       aria-hidden="true"
                     ></span>
                     <span>{t(labelKey)}</span>

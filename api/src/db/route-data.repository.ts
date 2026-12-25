@@ -79,6 +79,7 @@ interface InnkeeperRow {
   map_id: number;
   x_yd: number;
   y_yd: number;
+  area_name?: string | null;
 }
 
 /**
@@ -88,7 +89,18 @@ interface InnkeeperRow {
  * @returns The DTO.
  */
 function toInnkeeper(row: InnkeeperRow): CatalogInnkeeperDto {
-  return { npcId: row.npc_id, name: row.name, faction: row.faction, mapId: row.map_id, x: row.x_yd, y: row.y_yd };
+  const dto: CatalogInnkeeperDto = {
+    npcId: row.npc_id,
+    name: row.name,
+    faction: row.faction,
+    mapId: row.map_id,
+    x: row.x_yd,
+    y: row.y_yd,
+  };
+  if (typeof row.area_name === "string" && row.area_name.length > 0) {
+    dto.areaName = row.area_name;
+  }
+  return dto;
 }
 
 /**
@@ -131,7 +143,24 @@ export function createRouteDataRepository(pool: pg.Pool): RouteDataRepository {
 
     async innkeeper(npcId) {
       const result = await pool.query<InnkeeperRow>(
-        `SELECT npc_id, name, faction, map_id, x_yd, y_yd FROM route_innkeepers WHERE npc_id = $1`,
+        `SELECT ri.npc_id, ri.name, ri.faction, ri.map_id, ri.x_yd, ri.y_yd, a.name AS area_name
+           FROM route_innkeepers ri
+           LEFT JOIN LATERAL (
+             SELECT mp.meta->>'zone_id' AS zone_id_text
+               FROM map_points mp
+              WHERE mp.layer = 'services'
+                AND mp.npc_id = ri.npc_id
+                AND mp.map_id = ri.map_id
+                AND mp.meta ? 'zone_id'
+              ORDER BY mp.id
+              LIMIT 1
+           ) mp_zone ON true
+           LEFT JOIN areas a
+             ON a.id = CASE
+                         WHEN mp_zone.zone_id_text ~ '^[0-9]+$' THEN mp_zone.zone_id_text::int
+                         ELSE NULL
+                       END
+          WHERE ri.npc_id = $1`,
         [npcId],
       );
       const row = result.rows[0];
@@ -160,10 +189,25 @@ export function createRouteDataRepository(pool: pg.Pool): RouteDataRepository {
 
     async catalogInnkeepers(faction) {
       const result = await pool.query<InnkeeperRow>(
-        `SELECT npc_id, name, faction, map_id, x_yd, y_yd
-           FROM route_innkeepers
-          WHERE faction IN ($1, 'neutral')
-          ORDER BY npc_id`,
+        `SELECT ri.npc_id, ri.name, ri.faction, ri.map_id, ri.x_yd, ri.y_yd, a.name AS area_name
+           FROM route_innkeepers ri
+           LEFT JOIN LATERAL (
+             SELECT mp.meta->>'zone_id' AS zone_id_text
+               FROM map_points mp
+              WHERE mp.layer = 'services'
+                AND mp.npc_id = ri.npc_id
+                AND mp.map_id = ri.map_id
+                AND mp.meta ? 'zone_id'
+              ORDER BY mp.id
+              LIMIT 1
+           ) mp_zone ON true
+           LEFT JOIN areas a
+             ON a.id = CASE
+                         WHEN mp_zone.zone_id_text ~ '^[0-9]+$' THEN mp_zone.zone_id_text::int
+                         ELSE NULL
+                       END
+          WHERE ri.faction IN ($1, 'neutral')
+          ORDER BY ri.npc_id`,
         [faction],
       );
       return result.rows.map(toInnkeeper);

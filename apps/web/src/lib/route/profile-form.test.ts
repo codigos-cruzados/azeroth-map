@@ -13,6 +13,7 @@ import {
   emptyForm,
   fieldProblems,
   filterInnkeepers,
+  formatInnkeeperLabel,
   formFromProfile,
   groupTaxiNodes,
   lockedTaxiNodeProblems,
@@ -315,8 +316,9 @@ describe("groupTaxiNodes and filterInnkeepers", () => {
   ];
 
   const innkeepers: readonly CatalogInnkeeperDto[] = [
-    { npcId: 202, name: "Innkeeper Zeta", faction: "alliance", mapId: 9002, x: 0, y: 0 },
-    { npcId: 201, name: "Innkeeper Alpha", faction: "neutral", mapId: 9001, x: 0, y: 0 },
+    { npcId: 202, name: "Innkeeper Zeta", faction: "alliance", mapId: 9002, x: 0, y: 0, areaName: "Storm Peaks" },
+    { npcId: 201, name: "Innkeeper Alpha", faction: "neutral", mapId: 9001, x: 0, y: 0, areaName: "Tirisfal Glades" },
+    { npcId: 203, name: "Innkeeper Gamma", faction: "neutral", mapId: 9002, x: 0, y: 0 },
   ];
 
   it("groups taxi nodes by mapId ascending, sorts by name, filters case-insensitively, and keeps onGrid: false", () => {
@@ -335,10 +337,20 @@ describe("groupTaxiNodes and filterInnkeepers", () => {
     expect(groupTaxiNodes([], "", mapName)).toEqual([]);
   });
 
-  it("filters innkeepers case-insensitively and handles an empty catalog", () => {
-    expect(filterInnkeepers(innkeepers, "").map((inn) => inn.npcId)).toEqual([201, 202]);
+  it("filters innkeepers case-insensitively by name, areaName, and map name and formats labels", () => {
+    const mapName = (mapId: number): string => (mapId === 9001 ? "Eastern Kingdoms" : "Kalimdor");
+    expect(filterInnkeepers(innkeepers, "").map((inn) => inn.npcId)).toEqual([201, 203, 202]);
     expect(filterInnkeepers(innkeepers, "zeta").map((inn) => inn.npcId)).toEqual([202]);
+    expect(filterInnkeepers(innkeepers, "tirisfal").map((inn) => inn.npcId)).toEqual([201]);
+    expect(filterInnkeepers(innkeepers, "kalimdor", mapName).map((inn) => inn.npcId)).toEqual([203, 202]);
     expect(filterInnkeepers([], "alpha")).toEqual([]);
+    const alpha = innkeepers[1];
+    const gamma = innkeepers[2];
+    if (alpha === undefined || gamma === undefined) {
+      throw new Error("expected synthetic innkeepers");
+    }
+    expect(formatInnkeeperLabel(alpha, mapName)).toBe("Innkeeper Alpha - Tirisfal Glades (Eastern Kingdoms)");
+    expect(formatInnkeeperLabel(gamma, mapName)).toBe("Innkeeper Gamma (Kalimdor)");
   });
 });
 

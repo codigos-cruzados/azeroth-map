@@ -31,7 +31,17 @@ const FAKE_CATALOG: RouteCatalogDto = {
     { id: 10, name: "Example Ridge", mapId: 9001, x: 0, y: 0, z: 0, factionMask: 1, onGrid: true },
     { id: 20, name: "Example Harbor", mapId: 9002, x: 0, y: 0, z: 0, factionMask: 1, onGrid: false },
   ],
-  innkeepers: [{ npcId: 501, name: "Example Innkeeper", faction: "alliance", mapId: 9001, x: 0, y: 0 }],
+  innkeepers: [
+    {
+      npcId: 501,
+      name: "Example Innkeeper",
+      faction: "alliance",
+      mapId: 9001,
+      x: 0,
+      y: 0,
+      areaName: "Example Glades",
+    },
+  ],
 };
 
 /**
@@ -162,6 +172,7 @@ describe("ProfileEditor server rendering", () => {
     expect(body).toContain('data-profile-form-errors="true"');
     expect(body).toContain(trEn("route.profile.problem.required"));
     expect(body).toContain(trEn("route.profile.offGrid"));
+    expect(body).toContain("Example Innkeeper - Example Glades (Map 9001)");
   });
 
   it("disables Save when client validation fails", () => {

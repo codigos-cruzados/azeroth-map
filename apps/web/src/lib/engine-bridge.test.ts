@@ -642,6 +642,55 @@ describe("EngineBridge route and walkability integration", () => {
     rig.bridge.dispose();
   });
 
+  it("frames the departure piece instead of ocean midpoint for multi-piece cross-map route legs", async () => {
+    const rig = await createAttachedBridgeRig();
+    const mapEast = makeSyntheticMap({
+      id: 9001,
+      worldX: 60,
+      worldY: 20,
+      adtMinX: 0,
+      adtMaxX: 20,
+      adtMinY: 0,
+      adtMaxY: 20,
+      displayBaselineZYards: 0,
+    });
+    const mapWest = makeSyntheticMap({
+      id: 9002,
+      worldX: 10,
+      worldY: 20,
+      adtMinX: 0,
+      adtMaxX: 20,
+      adtMinY: 0,
+      adtMaxY: 20,
+      displayBaselineZYards: 0,
+    });
+    rig.bridge.setMapFrames([mapEast, mapWest]);
+
+    const crossMapRoute: RouteOverlayInput = {
+      legs: [
+        {
+          mode: "zeppelin",
+          geometry: "path",
+          pieces: [
+            { mapId: 9001, points: new Float64Array([100, 200, 50, 120, 220, 50]) },
+            { mapId: 9002, points: new Float64Array([500, 600, 50, 520, 620, 50]) },
+          ],
+          highlightRanges: [],
+        },
+      ],
+      stops: [],
+    };
+    rig.bridge.setRoute(crossMapRoute);
+
+    await rig.bridge.flyToRouteLeg(0, 200);
+    expect(rig.flyTo).toHaveBeenCalledTimes(1);
+    const call = rig.flyTo.mock.calls[0]?.[0] as { centerX: number; centerY: number; zoom: number };
+    // Map 9001 starts at worldX=60 ADTs (> 32,000 yd), far east of the mid-ocean midpoint.
+    expect(call.centerX).toBeGreaterThan(30000);
+
+    rig.bridge.dispose();
+  });
+
   it("hides walkability by default and persists options.walkability in wowmap.options", async () => {
     const store = new Map<string, string>();
     vi.stubGlobal("localStorage", {
