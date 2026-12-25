@@ -155,7 +155,7 @@ jobs:
           jq -e '.services | has("router")' rendered.json
           jq -e '.services.router.ports | any(.host_ip == "127.0.0.1" and (.published | tostring) == "3103" and .target == 3103)' rendered.json
           jq -e '.services.router.volumes | any(.source == "wowmap-tiles" and .target == "/tiles" and .read_only == true)' rendered.json
-          jq -e '(.services.router.mem_limit | tostring) == "2147483648"' rendered.json
+          jq -e '(.services.router.mem_limit | tostring) == "4294967296"' rendered.json
           jq -e '.services.router | has("depends_on") | not' rendered.json
           jq -e '.services.api.environment.ROUTER_URL == "http://router:3103"' rendered.json
 
