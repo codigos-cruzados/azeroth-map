@@ -82,6 +82,7 @@
   "route.error.stop_unwalkable": "Stop {stop} is {yd} yd from walkable ground.",
   "route.error.stop_unwalkable_far": "Stop {stop} has no walkable ground nearby.",
   "route.error.unreachable": "No route from {from} to {to}; closest approach {yd} yd.",
+  "route.error.unreachable_no_approach": "No route from {from} to {to}.",
   "route.error.map_not_baked": "Stop {stop}: {map} has no navigation data yet.",
   "route.error.route_too_large": "The route is too large. Add intermediate stops.",
   "route.error.navmesh_unavailable": "Navigation data is loading or unreadable.",
