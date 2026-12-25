@@ -4,7 +4,7 @@ import type { RouterProfile } from "../services/router-profile.js";
 import type { ValidRouteRequest } from "../services/route-validation.js";
 
 /** Fetch timeout of one route call (part 00 Table 7.3 row E15), leaving headroom over `PLAN_DEADLINE_MS`. */
-export const ROUTER_TIMEOUT_MS = 35_000;
+export const ROUTER_TIMEOUT_MS = 10_000;
 /** Timeout of the health probe (part 00 Table 7.4). */
 export const ROUTER_HEALTH_TIMEOUT_MS = 500;
 

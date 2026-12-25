@@ -138,6 +138,10 @@ pub enum AdtBakeOutcome {
 const CAP_LIMIT: u32 = 65_535;
 /// Cells of the library height grid.
 const HEIGHT_GRID_CELLS: u32 = 8191;
+/// Largest multiplicative step applied to `cell_height_yd` when a single sub-tile exceeds the height grid.
+const MAX_ADAPTIVE_CH_STEPS: u32 = 4;
+/// Fractional increment per adaptive `cell_height_yd` step (25% per step, up to 2.0x base).
+const ADAPTIVE_CH_STEP_FRAC: f64 = 0.25;
 /// Polygon flags of an off-mesh link: `1 | (1 << Elevator)`.
 const LINK_AREA: SurfaceArea = SurfaceArea::Elevator;
 
@@ -376,7 +380,8 @@ fn bake_subtile(
     let Some((low, high)) = context.src.z_range(&bordered)? else {
         return Ok(None);
     };
-    let layout = sub_tile_layout(context, key, low, high)?;
+    let (layout, sub_config, cell_height_yd, climb_cells) =
+        sub_tile_layout(context, key, low, high)?;
 
     let cap = context.limits.max_library_bytes;
     let mut triangles = TriangleOut::new(*context.settings, key, bordered, cap);
@@ -389,10 +394,17 @@ fn bake_subtile(
         paints: &paints,
         links: &links,
     };
-    let Some(bytes) = run_job(context, key, tile_key, &layout, &replay)? else {
+    let Some(bytes) = run_job(key, tile_key, &layout, &sub_config, &replay)? else {
         return Ok(None);
     };
-    let mut baked = read_tile(context, key, bytes.data, bytes.triangulation)?;
+    let mut baked = read_tile(
+        context,
+        key,
+        bytes.data,
+        bytes.triangulation,
+        cell_height_yd,
+        climb_cells,
+    )?;
     baked.blob.stats.degenerate_dropped = triangles.degenerate_dropped();
     baked.blob.stats.bake_ms = elapsed_ms(started);
     Ok(Some(baked))
@@ -403,18 +415,40 @@ fn elapsed_ms(started: Instant) -> u32 {
     u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)
 }
 
-/// The layout of one sub-tile: the vertical range of the sources, in whole cells from `z = 0`.
+/// Vertical bounds and cell count check for one sub-tile column at height step `cell_height`.
+fn column_bounds(
+    low: f32,
+    high: f32,
+    cell_height: f64,
+    climb_cells: u16,
+    agent_height_cells: u16,
+) -> (f64, f64, bool) {
+    let climb = f64::from(climb_cells) * cell_height;
+    let agent_height = f64::from(agent_height_cells) * cell_height;
+    let bottom = (f64::from(low) / cell_height).floor() * cell_height - climb;
+    let top = f64::from(high) + agent_height + cell_height;
+    let span_yd = top - bottom;
+    let allowed_cells = f64::from(HEIGHT_GRID_CELLS - u32::from(agent_height_cells) - 1);
+    let fits = span_yd / cell_height <= allowed_cells;
+    (bottom, top, fits)
+}
+
+/// The layout and effective cell height of one sub-tile: the vertical range of the sources, in whole cells from
+/// `z = 0`.
 ///
-/// The bottom is `floor(low / ch) * ch` minus the climb; the top is `high` plus the agent height and one cell.
+/// Uses `settings.cell_height_yd` whenever the column fits the 13-bit height grid. When a sub-tile exceeds that
+/// limit, increases only this sub-tile's `ch` in 25% steps (up to `min(2 * base_ch, climb_yd / 2)`) while keeping
+/// `settings_hash` and all normal sub-tiles unchanged.
 ///
 /// # Errors
-/// `NavError::Input` for a non-finite range, `NavError::VerticalSpan` when the column does not fit the height grid.
+/// `NavError::Input` for a non-finite range, `NavError::VerticalSpan` when the column does not fit even at the
+/// largest allowed adaptive cell height.
 fn sub_tile_layout(
     context: &BakeContext<'_>,
     key: SubtileKey,
     low: f32,
     high: f32,
-) -> Result<GridLayout, NavError> {
+) -> Result<(GridLayout, BakeConfig, f32, u16), NavError> {
     let heights_ok = low.is_finite() && high.is_finite() && low <= high;
     if !heights_ok {
         return Err(NavError::Input(
@@ -422,20 +456,77 @@ fn sub_tile_layout(
         ));
     }
     let settings = context.settings;
-    let cell_height = f64::from(settings.cell_height_yd);
-    let climb = f64::from(settings.climb_cells) * cell_height;
-    let agent_height = f64::from(settings.agent_height_cells) * cell_height;
-    let bottom = (f64::from(low) / cell_height).floor() * cell_height - climb;
-    let top = f64::from(high) + agent_height + cell_height;
-    let span_yd = top - bottom;
-    let allowed_cells = f64::from(HEIGHT_GRID_CELLS - u32::from(settings.agent_height_cells) - 1);
-    if span_yd / cell_height > allowed_cells {
-        return Err(NavError::VerticalSpan {
-            sub: key,
-            span_yd: narrow(span_yd),
-        });
+    let base_ch = f64::from(settings.cell_height_yd);
+    let (base_bottom, base_top, base_fits) = column_bounds(
+        low,
+        high,
+        base_ch,
+        settings.climb_cells,
+        settings.agent_height_cells,
+    );
+    if base_fits {
+        let layout = column_layout(
+            settings,
+            &context.config,
+            narrow(base_bottom),
+            narrow(base_top),
+        )?;
+        return Ok((
+            layout,
+            context.config,
+            settings.cell_height_yd,
+            settings.climb_cells,
+        ));
     }
-    column_layout(settings, &context.config, narrow(bottom), narrow(top))
+
+    let target_climb = f64::from(settings.climb_cells) * base_ch;
+    let target_agent_h = f64::from(settings.agent_height_cells) * base_ch;
+    let has_band = settings.steep_from_deg < settings.max_slope_deg;
+    let min_slope_climb =
+        2.0 * settings.cell_size_yd() * f64::from(settings.max_slope_deg).to_radians().tan();
+    let max_ch = (target_climb / 2.0).max(base_ch).min(base_ch * 2.0);
+    for step in 1..=MAX_ADAPTIVE_CH_STEPS {
+        let candidate_ch = base_ch * (1.0 + ADAPTIVE_CH_STEP_FRAC * f64::from(step));
+        if candidate_ch > max_ch + 1e-9 {
+            break;
+        }
+        let ch_f32 = narrow(candidate_ch);
+        let ch_exact = f64::from(ch_f32);
+        let rounded_climb = (target_climb / ch_exact).round().max(1.0);
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "target_climb / ch is bounded above by settings.climb_cells"
+        )]
+        let mut climb_cells = rounded_climb as u16;
+        if has_band && f64::from(climb_cells) * ch_exact < min_slope_climb {
+            climb_cells = climb_cells.saturating_add(1);
+        }
+        let rounded_agent_h = (target_agent_h / ch_exact).round().max(1.0);
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "target_agent_h / ch is bounded above by settings.agent_height_cells"
+        )]
+        let agent_height_cells = rounded_agent_h as u16;
+        let (bottom, top, fits) =
+            column_bounds(low, high, ch_exact, climb_cells, agent_height_cells);
+        if fits {
+            let mut sub_config = context.config;
+            sub_config.recast.ch = ch_f32;
+            sub_config.recast.walkable_height = i32::from(agent_height_cells);
+            sub_config.recast.walkable_climb = i32::from(climb_cells);
+            sub_config.walkable_height = f32::from(agent_height_cells) * ch_f32;
+            sub_config.walkable_climb = f32::from(climb_cells) * ch_f32;
+            let layout = column_layout(settings, &sub_config, narrow(bottom), narrow(top))?;
+            return Ok((layout, sub_config, ch_f32, climb_cells));
+        }
+    }
+
+    Err(NavError::VerticalSpan {
+        sub: key,
+        span_yd: narrow(base_top - base_bottom),
+    })
 }
 
 /// Checks the links a source returned for the sub-tile at Detour tile `tile`.
@@ -572,15 +663,15 @@ impl GeometrySource for Replay<'_> {
 /// # Errors
 /// `NavError::MemoryCap`, `NavError::TileCap` or `NavError::Library`, see [`map_bake_error`].
 fn run_job(
-    context: &BakeContext<'_>,
     sub: SubtileKey,
     tile_key: TileKey,
     layout: &GridLayout,
+    config: &BakeConfig,
     replay: &Replay<'_>,
 ) -> Result<Option<TileData>, NavError> {
     let mut job = BakeJob::new(
         replay,
-        &context.config,
+        config,
         layout,
         vec![tile_key],
         JobOptions::default(),
@@ -645,6 +736,8 @@ fn read_tile(
     key: SubtileKey,
     bytes: Vec<u8>,
     partial_contours: usize,
+    cell_height_yd: f32,
+    climb_cells: u16,
 ) -> Result<BakedSubtile, NavError> {
     let tile = parse_dnav(&bytes).map_err(|error| NavError::Library {
         op: "dnav",
@@ -660,7 +753,7 @@ fn read_tile(
         *slot += 1;
     }
     let indoor = match context.indoor {
-        Some(source) => Some(indoor_bits(&tile, source, context.settings)?),
+        Some(source) => Some(indoor_bits(&tile, source, cell_height_yd, climb_cells)?),
         None => None,
     };
     let polys = tile.header.poly_count;
@@ -740,20 +833,22 @@ fn height_range(tile: &DnavTile) -> (f32, f32) {
 /// One indoor bit per polygon in library order, LSB first; an off-mesh polygon gets 0.
 ///
 /// # Errors
-/// `NavError::Library` for a ground polygon without a detail mesh; the error of the indoor source.
+/// `NavError::Library` for a ground polygon with an inconsistent detail mesh and no vertices; the error of the indoor
+/// source.
 fn indoor_bits(
     tile: &DnavTile,
     indoor: &dyn IndoorSource,
-    settings: &NavSettings,
+    cell_height_yd: f32,
+    climb_cells: u16,
 ) -> Result<Vec<u8>, NavError> {
     let mut bits = vec![0u8; tile.polys.len().div_ceil(8)];
-    let climb_yd = f32::from(settings.climb_cells) * settings.cell_height_yd;
+    let climb_yd = f32::from(climb_cells) * cell_height_yd;
     for (index, poly) in tile.polys.iter().enumerate() {
         let is_ground = poly.kind == 0;
         if !is_ground {
             continue;
         }
-        let point = polygon_centre(tile, index, settings.surface_bias_yd())?;
+        let point = polygon_centre(tile, index, cell_height_yd)?;
         if indoor.is_indoor(point, climb_yd)? {
             bits[index / 8] |= 1 << (index % 8);
         }
@@ -763,20 +858,46 @@ fn indoor_bits(
 
 /// The area-weighted centroid of the detail triangles of polygon `index`, with the bias taken off the height.
 ///
-/// A polygon whose detail triangles have no area gets the mean of their corners.
+/// A polygon whose detail triangles have no area gets the mean of their corners. When the navigation library emits
+/// zero detail triangles for a sliver polygon (`tri_count == 0`), falls back to the mean of the polygon's own
+/// vertices so indoor classification stays well-defined.
 ///
 /// # Errors
-/// `NavError::Library` when the polygon has no detail mesh or a detail index points outside the tile.
-fn polygon_centre(tile: &DnavTile, index: usize, bias_yd: f32) -> Result<WorldPoint, NavError> {
+/// `NavError::Library` when the polygon has no detail mesh, no own vertices, or any vertex/detail index points
+/// outside the tile.
+pub(crate) fn polygon_centre(
+    tile: &DnavTile,
+    index: usize,
+    bias_yd: f32,
+) -> Result<WorldPoint, NavError> {
     let broken = || library_error("dnav", "detail mesh of a polygon is inconsistent");
     let poly = tile.polys.get(index).ok_or_else(broken)?;
     let detail = tile.detail_meshes.get(index).ok_or_else(broken)?;
     let first = usize::try_from(detail.tri_base).map_err(|_| broken())?;
     let count = usize::from(detail.tri_count);
-    let triangles = tile
-        .detail_tris
-        .get(first..first + count)
-        .ok_or_else(broken)?;
+    let end = first.checked_add(count).ok_or_else(broken)?;
+    let triangles = tile.detail_tris.get(first..end).ok_or_else(broken)?;
+    if triangles.is_empty() {
+        let own = usize::from(poly.vert_count);
+        if own == 0 {
+            return Err(broken());
+        }
+        let mut sum = [0.0f64; 3];
+        for slot in 0..own {
+            let vertex = usize::from(*poly.verts.get(slot).ok_or_else(broken)?);
+            let coords = tile.verts.get(vertex).copied().ok_or_else(broken)?;
+            for axis in 0..3 {
+                sum[axis] += f64::from(coords[axis]);
+            }
+        }
+        let divisor = f64::from(poly.vert_count);
+        let centre = [
+            narrow(sum[0] / divisor),
+            narrow(sum[1] / divisor) - bias_yd,
+            narrow(sum[2] / divisor),
+        ];
+        return Ok(from_recast(centre));
+    }
     let corner = |slot: u8| -> Result<[f32; 3], NavError> {
         let slot = usize::from(slot);
         let own = usize::from(poly.vert_count);

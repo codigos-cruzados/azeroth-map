@@ -873,7 +873,7 @@ fn secondary_variant_timeout_preserves_fastest_and_leaves_legs_headroom() {
     let clock = ManualClock::new(0);
     let mut oracle = FakeOracle::new(MAP_A);
     // Fastest passes through high-level danger; safer's blocked walk advances past SAFER_MAX_MS
-    // (5000 ms) while remaining well under the 30000 ms request deadline for build_legs.
+    // (1500 ms) while remaining well under the 8000 ms request deadline for build_legs.
     oracle.set_walk(
         100,
         101,
@@ -885,7 +885,7 @@ fn secondary_variant_timeout_preserves_fastest_and_leaves_legs_headroom() {
         RegionTag::Blocked,
         WalkScript::Outcome(WalkOutcome::Absent { closest: None }),
     );
-    oracle.set_clock_step_ms(clock.clone(), 5_100);
+    oracle.set_clock_step_ms(clock.clone(), 1_600);
 
     let mut oracles = FakeOracleSet::default();
     oracles.insert(oracle);
@@ -904,7 +904,7 @@ fn secondary_variant_timeout_preserves_fastest_and_leaves_legs_headroom() {
         edge_cache: &edge_cache,
         masks: &masks,
         clock: &clock,
-        deadline: Deadline::after(&clock, 30_000),
+        deadline: Deadline::after(&clock, 8_000),
     };
 
     let (resp, _) = plan_request(&inputs, &req, &mut oracles)
@@ -917,4 +917,236 @@ fn secondary_variant_timeout_preserves_fastest_and_leaves_legs_headroom() {
             .iter()
             .any(|u| u.kind == VariantKind::Safer && u.code == UnavailableCode::NoSaferRoute)
     );
+}
+
+#[test]
+fn free_ground_and_elevator_fastest_reused_for_cheapest_and_ground_only() {
+    let data = RouteDataBuilder::new().with_grid(MAP_A).build();
+    let req = base_request(vec![
+        StopInput {
+            map_id: MAP_A,
+            x: 0.0,
+            y: 0.0,
+            z: Some(0.0),
+        },
+        StopInput {
+            map_id: MAP_A,
+            x: 50.0,
+            y: 0.0,
+            z: Some(10.0),
+        },
+    ]);
+    let profile = ResolvedProfile::from_request(&req);
+    let options = ResolvedOptions::from_request(&req);
+    let cost =
+        CostModel::new(&profile, &options, &data.snapshot().constants, &[]).expect("cost model");
+
+    let corner = |x: f32, z: f32, area: SurfaceArea, link_id: Option<u32>| Corner {
+        point: WorldPoint { x, y: 0.0, z },
+        area,
+        indoor: false,
+        link_id,
+    };
+    let corners = vec![
+        corner(0.0, 0.0, SurfaceArea::Ground, None),
+        corner(25.0, 0.0, SurfaceArea::Elevator, Some(7)),
+        corner(50.0, 10.0, SurfaceArea::Ground, None),
+    ];
+    let (duration_s, _) = cost.walk_duration(&corners);
+    let edge = WalkEdge {
+        corners,
+        duration_s,
+        length_yd: 51.9,
+        approximate: None,
+        tiles_missing: false,
+    };
+
+    let mut oracle = FakeOracle::new(MAP_A);
+    oracle.set_walk(100, 101, WalkOutcome::Found(edge));
+    let mut oracles = FakeOracleSet::default();
+    oracles.insert(oracle);
+
+    let clock = ManualClock::new(0);
+    let edge_cache = EdgeCache::new();
+    let masks = MaskCache::new();
+    let terminals = BTreeMap::new();
+    let nav_gens = default_nav_gens();
+    let excluded_elevators = BTreeSet::new();
+    let inputs = PlanInputs {
+        route: &data,
+        terminals: &terminals,
+        usable_links: &[],
+        nav_generations: &nav_gens,
+        maps_with_excluded_elevators: &excluded_elevators,
+        edge_cache: &edge_cache,
+        masks: &masks,
+        clock: &clock,
+        deadline: Deadline::after(&clock, 5_000),
+    };
+
+    let (resp, stats) = plan_request(&inputs, &req, &mut oracles).expect("plan_request");
+    assert_eq!(stats.edge_evals, 1, "only fastest should evaluate the walk");
+    assert_eq!(
+        stats.cache_hits, 0,
+        "cheapest and groundOnly must not re-search when fastest is free ground/elevator"
+    );
+    let fastest = resp
+        .variants
+        .iter()
+        .find(|v| v.kind == VariantKind::Fastest)
+        .expect("fastest");
+    let cheapest = resp
+        .variants
+        .iter()
+        .find(|v| v.kind == VariantKind::Cheapest)
+        .expect("cheapest");
+    let ground = resp
+        .variants
+        .iter()
+        .find(|v| v.kind == VariantKind::GroundOnly)
+        .expect("groundOnly");
+    assert_eq!(cheapest.same_as, Some(VariantKind::Fastest));
+    assert!(cheapest.legs.is_empty());
+    assert_eq!(cheapest.summary, fastest.summary);
+    assert_eq!(ground.same_as, Some(VariantKind::Fastest));
+    assert!(ground.legs.is_empty());
+    assert_eq!(ground.summary, fastest.summary);
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "integration test verifying paid flight fastest does not short-circuit cheapest or groundOnly"
+)]
+fn paid_flight_fastest_still_runs_cheapest_and_ground_only() {
+    let data = RouteDataBuilder::new()
+        .with_grid(MAP_A)
+        .taxi_node(1, MAP_A, 10.0, 0.0, 0.0, 0x3)
+        .taxi_node(2, MAP_A, 300.0, 0.0, 0.0, 0x3)
+        .taxi_path(10, 1, 2, 100, 290.0, 0.0)
+        .build();
+
+    let mut term_oracle = FakeOracle::new(MAP_A);
+    term_oracle.set_snap_override(
+        10.0,
+        0.0,
+        SnapResult::Snapped {
+            at: snapped(MAP_A, 10.0, 0.0, 0.0, 201),
+            moved_yd: 0.0,
+            level_guessed: false,
+            alternatives: Vec::new(),
+            tiles_missing: false,
+        },
+    );
+    term_oracle.set_snap_override(
+        300.0,
+        0.0,
+        SnapResult::Snapped {
+            at: snapped(MAP_A, 300.0, 0.0, 0.0, 202),
+            moved_yd: 0.0,
+            level_guessed: false,
+            alternatives: Vec::new(),
+            tiles_missing: false,
+        },
+    );
+    let term_cost = CostModel::for_terminals(&data.snapshot().constants, &[]).expect("term cost");
+    let (table, _) =
+        TerminalTable::build(&data, MAP_A, &mut term_oracle, &term_cost).expect("terminal table");
+    let mut terminals = BTreeMap::new();
+    terminals.insert(MAP_A, table);
+
+    let req = base_request(vec![
+        StopInput {
+            map_id: MAP_A,
+            x: 0.0,
+            y: 0.0,
+            z: Some(0.0),
+        },
+        StopInput {
+            map_id: MAP_A,
+            x: 310.0,
+            y: 0.0,
+            z: Some(0.0),
+        },
+    ]);
+    let profile = ResolvedProfile::from_request(&req);
+    let options = ResolvedOptions::from_request(&req);
+    let cost =
+        CostModel::new(&profile, &options, &data.snapshot().constants, &[]).expect("cost model");
+
+    let p0 = WorldPoint {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    let t1 = WorldPoint {
+        x: 10.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    let t2 = WorldPoint {
+        x: 300.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    let p1 = WorldPoint {
+        x: 310.0,
+        y: 0.0,
+        z: 0.0,
+    };
+
+    let mut oracle = FakeOracle::new(MAP_A);
+    let mut slow_direct = walk_edge_exact(&[p0, p1], &cost);
+    slow_direct.duration_s = 500.0;
+    oracle.set_walk(100, 101, WalkOutcome::Found(slow_direct));
+    oracle.set_walk(
+        100,
+        201,
+        WalkOutcome::Found(walk_edge_exact(&[p0, t1], &cost)),
+    );
+    oracle.set_walk(
+        202,
+        101,
+        WalkOutcome::Found(walk_edge_exact(&[t2, p1], &cost)),
+    );
+    let mut oracles = FakeOracleSet::default();
+    oracles.insert(oracle);
+
+    let clock = ManualClock::new(0);
+    let edge_cache = EdgeCache::new();
+    let masks = MaskCache::new();
+    let nav_gens = default_nav_gens();
+    let excluded_elevators = BTreeSet::new();
+    let inputs = PlanInputs {
+        route: &data,
+        terminals: &terminals,
+        usable_links: &[],
+        nav_generations: &nav_gens,
+        maps_with_excluded_elevators: &excluded_elevators,
+        edge_cache: &edge_cache,
+        masks: &masks,
+        clock: &clock,
+        deadline: Deadline::after(&clock, 5_000),
+    };
+
+    let (resp, _) = plan_request(&inputs, &req, &mut oracles).expect("plan_request");
+    let fastest = resp
+        .variants
+        .iter()
+        .find(|v| v.kind == VariantKind::Fastest)
+        .expect("fastest");
+    let cheapest = resp
+        .variants
+        .iter()
+        .find(|v| v.kind == VariantKind::Cheapest)
+        .expect("cheapest");
+    let ground = resp
+        .variants
+        .iter()
+        .find(|v| v.kind == VariantKind::GroundOnly)
+        .expect("groundOnly");
+    assert_eq!(fastest.summary.fare_copper, 100);
+    assert_eq!(cheapest.summary.fare_copper, 0);
+    assert!(cheapest.same_as.is_none());
+    assert_eq!(ground.same_as, Some(VariantKind::Cheapest));
 }

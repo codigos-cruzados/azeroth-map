@@ -26,7 +26,7 @@ Docs: `docs/tech-stack.md` (live system rows) and `api/src/http/routes/` for the
   Contract: `docs/route-api.md`.
 - `ROUTER_URL` (default `http://127.0.0.1:3103`): an `http:` origin with no path, query, fragment or credentials;
   `loadConfig` throws otherwise.
-- The router client sends `traceparent` on every call, with a 35000 ms timeout for a route and 500 ms for `/health`.
+- The router client sends `traceparent` on every call, with a 10000 ms timeout for a route and 500 ms for `/health`.
 - Route tests use fakes for `fetch`, the router client and the profiles service, and read the fixtures in
   `api/test/fixtures/route/`: `test/route-validation.test.ts`, `test/route.service.test.ts`,
   `test/route.route.test.ts`, `test/router.client.test.ts`, `test/env.test.ts`, `test/route-fixtures.test.ts`.
