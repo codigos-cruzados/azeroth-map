@@ -1,6 +1,5 @@
 # Onboarding — azeroth-atlas agent toolkit
 
-<!-- AGENTIC-SETUP:AUTOGEN:onboarding START -->
 ## Day one
 
 1. Install Claude Code, Node, the GitHub CLI `gh` and [mise](https://mise.jdx.dev), then run `gh auth login` (github.com, HTTPS, browser login).
@@ -83,7 +82,7 @@ Every workflow below is a **skill**; this repo has no slash commands. Invoke a s
 ## Branch model
 
 - Branches: `feature/<slug>` and `bugfix/<slug>`, the slug from the issue title, both cut from `main` in place and merged back through a PR whose body says `Closes #N`. There is no other prefix. See root `AGENTS.md` -> "Branch types".
-- **Merging is yours**: the agent never merges; `gh pr merge` prompts.
+- **Merging is manual by default, with local opt-in**: `gh pr merge` is unlisted in shared `allow` (so it prompts by default) and agents leave PRs unmerged unless you ask or add `"Bash(gh pr merge*)"` and `"PowerShell(gh pr merge*)"` to `permissions.allow` in gitignored `.claude/settings.local.json`.
 - **Defaults, not gates:** an issue, a branch plus a PR, and green verification are what the agent does by default. When you ask for work without an issue, a direct commit to `main` or a skipped check, the agent does it and names it in its report. Only the `.claude/hooks/` guardrails, the gitleaks hook and the settings `deny` list block anything; root `AGENTS.md` -> "Blocked actions" lists them.
 
 ## Conventions worth knowing on day one
@@ -92,8 +91,6 @@ Every workflow below is a **skill**; this repo has no slash commands. Invoke a s
 - **Scratchpad:** keep notes/plans out of the source tree; use the project's gitignored scratchpad folder.
 - **Secrets and personal data:** never commit a credential or real personal data, tests and fixtures included; test data is synthetic (`user@example.com`). gitleaks blocks the commit and CI scans the full history; root `AGENTS.md` -> "Secrets and personal data".
 - **E2E for web changes:** if this repo has an end-to-end suite, a change to a web frontend ships its happy-path e2e (new or updated). If a web change is delivered without one, record the justification in the PR/commit. See the e2e subproject's `AGENTS.md`.
-
-<!-- AGENTIC-SETUP:AUTOGEN:onboarding END -->
 
 <!-- Team additions (custom agents, commands, project-specific onboarding) go below. The skill never edits below this line. -->
 
