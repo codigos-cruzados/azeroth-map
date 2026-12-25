@@ -1,0 +1,8 @@
+# Literal repo-root paths copied into new Orca worktrees when present and gitignored.
+
+# Claude Code local MCP approvals and optional env keys (ONBOARDING.md step 3)
+.claude/settings.local.json
+
+# Optional local environment and curated route data overrides
+.env
+data/routing/transports.json
