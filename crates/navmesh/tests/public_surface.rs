@@ -770,11 +770,12 @@ fn the_escape_surface_is_usable_from_outside() {
 fn the_index_surface_is_usable_from_outside() {
     use navmesh::index::{
         AdtEntry, AdtFailure, AdtStatus, BakedAdt, CellStatus, FailureKind, IndexLink,
-        IndexProblem, IndexSubtile, IslandsRef, NavIndex, WalkCell, WalkFile, WalkIndex,
+        IndexProblem, IndexSubtile, IslandsRef, NavIndex, WalkCell, WalkFile, WalkIndex, WhpaRef,
     };
 
     let settings = NavSettings::product(4).unwrap();
     let islands_sha = sha256(b"islands");
+    let whpa_sha = sha256(b"whpa");
     let file_sha = sha256(b"tile");
     let baked = BakedAdt {
         file: format!("t/01_02-{}.wnav", hex16(&file_sha)),
@@ -816,6 +817,13 @@ fn the_index_surface_is_usable_from_outside() {
             sha256: islands_sha,
             count: 1,
         },
+        whpa: Some(WhpaRef {
+            file: format!("hpa-{}.whpa", hex16(&whpa_sha)),
+            bytes: 48,
+            sha256: whpa_sha,
+            portals: 0,
+            edges: 0,
+        }),
         adts: vec![
             entry(1, AdtStatus::Baked(baked)),
             entry(2, AdtStatus::Empty),

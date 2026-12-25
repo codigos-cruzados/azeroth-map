@@ -204,6 +204,21 @@ pub struct IslandsRef {
     pub count: u32,
 }
 
+/// The `WHPA` v1 hierarchical pathfinding file the index names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhpaRef {
+    /// File name under the map folder, `hpa-{hex16(sha256)}.whpa`.
+    pub file: String,
+    /// Size of the file in bytes.
+    pub bytes: u64,
+    /// SHA-256 of the file.
+    pub sha256: [u8; 32],
+    /// Number of portal nodes.
+    pub portals: u32,
+    /// Number of hierarchical edges.
+    pub edges: u32,
+}
+
 /// An off-mesh link baked into at least one baked ADT.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IndexLink {
@@ -246,6 +261,8 @@ pub struct NavIndex {
     pub z_max: f32,
     /// The islands file.
     pub islands: IslandsRef,
+    /// The optional hierarchical pathfinding (`WHPA` v1) file.
+    pub whpa: Option<WhpaRef>,
     /// Every ADT of the map's WDT once, sorted by `(ay, ax)`.
     pub adts: Vec<AdtEntry>,
     /// Every curated link baked into a baked ADT, sorted by id.
@@ -454,6 +471,17 @@ fn islands_value(islands: &IslandsRef) -> Value {
     ])
 }
 
+/// The `whpa` object.
+fn whpa_value(whpa: &WhpaRef) -> Value {
+    object(vec![
+        ("file", Value::from(whpa.file.as_str())),
+        ("bytes", Value::from(whpa.bytes)),
+        ("sha256", Value::from(hex(&whpa.sha256))),
+        ("portals", Value::from(whpa.portals)),
+        ("edges", Value::from(whpa.edges)),
+    ])
+}
+
 /// One sub-tile of a baked ADT.
 fn subtile_value(subtile: &IndexSubtile) -> Value {
     object(vec![
@@ -546,6 +574,11 @@ fn islands_file_name(sha: &[u8; 32]) -> String {
     format!("islands-{}.wisl", hex16(sha))
 }
 
+/// The file name of the hierarchical pathfinding file.
+fn whpa_file_name(sha: &[u8; 32]) -> String {
+    format!("hpa-{}.whpa", hex16(sha))
+}
+
 /// The file name of a walk cell.
 fn wwlk_file_name(wx: u16, wy: u16, sha: &[u8; 32]) -> String {
     format!("{wx}_{wy}-{}.wwlk", hex16(sha))
@@ -558,7 +591,7 @@ impl NavIndex {
     pub fn to_json_bytes(&self) -> Vec<u8> {
         let adts = self.adts.iter().map(adt_value).collect();
         let links = self.links.iter().map(link_value).collect();
-        let root = object(vec![
+        let mut pairs = vec![
             ("version", Value::from(INDEX_VERSION)),
             ("format", Value::from(NAV_FORMAT)),
             ("mapId", Value::from(self.map_id)),
@@ -577,7 +610,11 @@ impl NavIndex {
             ("adts", Value::Array(adts)),
             ("links", Value::Array(links)),
             ("bakeTraceId", Value::from(self.bake_trace_id.as_str())),
-        ]);
+        ];
+        if let Some(whpa) = &self.whpa {
+            pairs.push(("whpa", whpa_value(whpa)));
+        }
+        let root = object(pairs);
         canonical_bytes(&root)
     }
 
@@ -590,6 +627,7 @@ impl NavIndex {
     /// adt {ax} {ay} {status} {sha256 or -}     one line per ADT, sorted by (ay, ax)
     /// link {linkId} {geometryHash}             one line per link, sorted by linkId
     /// islands {islands.sha256}
+    /// whpa {whpa.sha256}                       omitted when whpa is absent
     /// ```
     ///
     /// Every line ends with `\n`, numbers are decimal without padding, hashes are lowercase hexadecimal. The result
@@ -622,6 +660,9 @@ impl NavIndex {
             lines.push(format!("link {} {}", link.link_id, link.geometry_hash));
         }
         lines.push(format!("islands {}", hex(&self.islands.sha256)));
+        if let Some(whpa) = &self.whpa {
+            lines.push(format!("whpa {}", hex(&whpa.sha256)));
+        }
         let mut text = String::new();
         for line in &lines {
             text.push_str(line);
@@ -1074,6 +1115,35 @@ fn read_islands(reader: &mut Reader, value: &Value, path: &str) -> Option<Island
     })
 }
 
+/// The optional `whpa` object; the outer `None` means a validation problem was recorded.
+#[allow(
+    clippy::option_option,
+    reason = "the outer None is a problem already reported, the inner None is an absent whpa member"
+)]
+fn read_optional_whpa(reader: &mut Reader, root: &Map<String, Value>) -> Option<Option<WhpaRef>> {
+    let Some(value) = root.get("whpa") else {
+        return Some(None);
+    };
+    let path = "/whpa";
+    let obj = reader.object(value, path)?;
+    let file = reader.text(obj, path, "file");
+    let bytes = reader.uint(obj, path, "bytes");
+    let sha: Option<[u8; 32]> = reader.hex(obj, path, "sha256");
+    let portals = reader.uint(obj, path, "portals");
+    let edges = reader.uint(obj, path, "edges");
+    let (file, sha) = (file?, sha?);
+    if file != whpa_file_name(&sha) {
+        reader.add(&join(path, "file"), "file name does not match sha256");
+    }
+    Some(Some(WhpaRef {
+        file: file.to_string(),
+        bytes: bytes?,
+        sha256: sha,
+        portals: portals?,
+        edges: edges?,
+    }))
+}
+
 /// The `error` object of a failed ADT.
 fn read_failure(reader: &mut Reader, value: &Value, path: &str, k: u8) -> Option<AdtFailure> {
     let obj = reader.object(value, path)?;
@@ -1419,6 +1489,12 @@ struct NavParts {
     z_range: (Option<f32>, Option<f32>),
     /// The islands file.
     islands: Option<IslandsRef>,
+    /// The optional hierarchical pathfinding file (`Some(None)` when absent, `None` on parse error).
+    #[allow(
+        clippy::option_option,
+        reason = "the outer None is a problem already reported, the inner None is an absent whpa member"
+    )]
+    whpa: Option<Option<WhpaRef>>,
     /// The ADT entries.
     adts: Option<Vec<AdtEntry>>,
     /// The links.
@@ -1447,6 +1523,7 @@ fn read_nav_parts(reader: &mut Reader, root: &Map<String, Value>) -> NavParts {
     let islands = reader
         .member(root, "", "islands")
         .and_then(|value| read_islands(reader, value, "/islands"));
+    let whpa = read_optional_whpa(reader, root);
     let k = settings.map_or(MAX_SUBTILES_PER_EDGE, |found| found.subtiles_per_adt);
     let adts = reader
         .member(root, "", "adts")
@@ -1462,6 +1539,7 @@ fn read_nav_parts(reader: &mut Reader, root: &Map<String, Value>) -> NavParts {
         settings,
         z_range,
         islands,
+        whpa,
         adts,
         links,
         bake_trace_id,
@@ -1523,6 +1601,7 @@ fn read_nav(reader: &mut Reader, root: &Value) -> Option<NavIndex> {
         z_min: z_min?,
         z_max: z_max?,
         islands: parts.islands?,
+        whpa: parts.whpa?,
         adts: parts.adts?,
         links: parts.links?,
         bake_trace_id: hex(&parts.bake_trace_id?),

@@ -1,10 +1,10 @@
 //! Per-map navmesh worlds, residency policy, byte-bounded LRU ledger, request pins and generation swap
 //! (part 04 sections 2.9 and 3.2).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
-use navmesh::{AdtKey, Generation, NavError, NavWorld, PreparedAdt, WorldSpec};
+use navmesh::{AdtKey, Generation, NavError, NavWorld, PreparedAdt, WhpaGraph, WorldSpec};
 
 use crate::api::Residency;
 use crate::budget::RESIDENT_BYTES_PER_FILE_BYTE;
@@ -60,6 +60,8 @@ pub struct MapGeneration {
     pub unbaked: Vec<AdtKey>,
     /// `links[]` of the index as `(linkId, geometryHash)`.
     pub links: Vec<(u32, String)>,
+    /// Optional baked `WHPA` v1 hierarchical pathfinding graph for long ground routes.
+    pub whpa: Option<Arc<WhpaGraph>>,
 }
 
 /// Staging failure.
@@ -454,6 +456,40 @@ impl ResidencyLedger {
     }
 }
 
+/// Maximum number of single-ADT `WHPA` endpoint portal link lists cached per [`MapSlot`].
+const MAX_SLOT_PORTAL_CACHE_ENTRIES: usize = 2_048;
+
+/// Cache key for generation-scoped single-ADT `WHPA` endpoint portal links.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SlotPortalCacheKey {
+    /// Endpoint position bits `(x, y, z)`.
+    pub(crate) point_bits: [u32; 3],
+    /// Endpoint ADT.
+    pub(crate) adt: AdtKey,
+    /// `true` for entry (`endpoint -> portal`), `false` for exit (`portal -> endpoint`).
+    pub(crate) is_entry: bool,
+    /// `CostProfile::fingerprint()` of the traveller profile.
+    pub(crate) cost_fp: u64,
+    /// Mounted `remount_s` fingerprint (`0` when on foot) so hot-reloaded curated constants
+    /// invalidate cached swim-exit durations without a navmesh rebuild.
+    pub(crate) remount_fp: u64,
+    /// Region rule fingerprint (`0` when no region rule is active).
+    pub(crate) region_fp: u64,
+}
+
+/// One cached single-ADT portal connection stored in [`MapSlot`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SlotPortalLink {
+    /// Global portal id in [`WhpaGraph`].
+    pub(crate) portal_id: u32,
+    /// Detour traversal cost in cost units.
+    pub(crate) cost: f32,
+    /// Travel duration in seconds under the request cost model.
+    pub(crate) duration_s: f64,
+    /// 3D path length in yards.
+    pub(crate) length_yd: f64,
+}
+
 /// One map's navmesh world for a single generation, together with its file table, unloadable ADT set
 /// and off-mesh link metadata.
 pub struct MapSlot {
@@ -463,6 +499,8 @@ pub struct MapSlot {
     files: BTreeMap<AdtKey, AdtFile>,
     unloadable: RwLock<BTreeSet<AdtKey>>,
     links: Vec<(u32, String)>,
+    whpa: Option<Arc<WhpaGraph>>,
+    portal_cache: Mutex<HashMap<SlotPortalCacheKey, Vec<SlotPortalLink>>>,
     ledger: Weak<Mutex<ResidencyLedger>>,
 }
 
@@ -483,6 +521,36 @@ impl MapSlot {
     #[must_use]
     pub fn links(&self) -> &[(u32, String)] {
         &self.links
+    }
+
+    /// Returns the baked `WHPA` v1 hierarchical pathfinding graph of this generation, if present.
+    #[must_use]
+    pub fn whpa(&self) -> Option<&WhpaGraph> {
+        self.whpa.as_deref()
+    }
+
+    /// Looks up cached single-ADT `WHPA` portal links for `key`.
+    pub(crate) fn cached_portal_links(
+        &self,
+        key: &SlotPortalCacheKey,
+    ) -> Option<Vec<SlotPortalLink>> {
+        let guard = self
+            .portal_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.get(key).cloned()
+    }
+
+    /// Inserts single-ADT `WHPA` portal links into this generation's bounded cache.
+    pub(crate) fn store_portal_links(&self, key: SlotPortalCacheKey, links: Vec<SlotPortalLink>) {
+        let mut guard = self
+            .portal_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.len() >= MAX_SLOT_PORTAL_CACHE_ENTRIES && !guard.contains_key(&key) {
+            guard.clear();
+        }
+        guard.insert(key, links);
     }
 
     /// Returns the current `NavWorld::resident_bytes()` of this slot.
@@ -766,6 +834,8 @@ impl TileCache {
             files,
             unloadable: RwLock::new(unloadable),
             links: generation.links,
+            whpa: generation.whpa,
+            portal_cache: Mutex::new(HashMap::new()),
             ledger: Arc::downgrade(&self.ledger),
         });
         let report = SlotReport {

@@ -41,7 +41,7 @@ pub use edgecache::{
 };
 pub use legs::{LEG_MERGE_MIN_YD, LegContext, LegsOutcome, build_legs};
 pub use model::{PlanStats, Terminal, TerminalId, TerminalKind};
-pub use navoracle::{NavMeshOracle, NavOracles, OracleStats};
+pub use navoracle::{NavMeshOracle, NavOracles, OracleStats, WHPA_DISTANCE_YD};
 pub use oracle::{
     Corner, NavOracle, OracleError, OracleSet, SnapInput, SnapResult, SnapRule, SnappedPoint,
     UnknownReason, WalkEdge, WalkOutcome,

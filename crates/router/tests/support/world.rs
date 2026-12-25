@@ -438,6 +438,23 @@ impl BuiltWorld {
             files: self.files.clone(),
             unbaked: Vec::new(),
             links,
+            whpa: None,
+        }
+    }
+
+    /// Builds a fresh [`MapGeneration`] carrying `links` and an optional baked `WHPA` graph.
+    #[must_use]
+    pub fn to_generation_with_whpa(
+        &self,
+        links: Vec<(u32, String)>,
+        whpa: Option<std::sync::Arc<navmesh::WhpaGraph>>,
+    ) -> MapGeneration {
+        MapGeneration {
+            spec: self.spec.clone(),
+            files: self.files.clone(),
+            unbaked: Vec::new(),
+            links,
+            whpa,
         }
     }
 
@@ -678,6 +695,7 @@ impl GoldenWorld {
             files: self.world.files.clone(),
             unbaked: Vec::new(),
             links: vec![(GOLDEN_ELEVATOR_LINK_ID, hash.to_owned())],
+            whpa: None,
         }
     }
 

@@ -30,6 +30,28 @@ pub trait NavOracle {
     /// # Errors
     /// [`OracleError`] on deadline expiry, ADT pin-cap overflow or a navmesh adapter error.
     fn densify(&mut self, edge: &WalkEdge, step_yd: f32) -> Result<Vec<WorldPoint>, OracleError>;
+
+    /// Returns true when `edge` is a coarse hierarchical (`WHPA`) walk edge awaiting corridor refinement.
+    fn is_unrefined(&self, _edge: &WalkEdge) -> bool {
+        false
+    }
+
+    /// Refines a coarse hierarchical (`WHPA`) walk edge across its corridor ADTs into an exact navmesh path.
+    ///
+    /// Implementations without deferred refinement return `edge.clone()`.
+    ///
+    /// # Errors
+    /// [`OracleError`] on deadline expiry, ADT pin-cap overflow or a navmesh adapter error.
+    fn refine_walk(
+        &mut self,
+        edge: &WalkEdge,
+        cost: &CostProfile,
+        blocked: Option<&dyn RegionRule>,
+        penalty: Option<&dyn RegionRule>,
+    ) -> Result<WalkEdge, OracleError> {
+        let _ = (cost, blocked, penalty);
+        Ok(edge.clone())
+    }
 }
 
 /// Result of one walk-edge evaluation.

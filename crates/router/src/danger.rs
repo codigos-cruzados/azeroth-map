@@ -200,6 +200,34 @@ impl RegionRule for DangerRegion {
             RegionCost::Free
         }
     }
+
+    fn area_cost(&self, area_id: u32) -> Option<RegionCost> {
+        if self.mask.is_area_dangerous(area_id) {
+            Some(self.mode)
+        } else {
+            Some(RegionCost::Free)
+        }
+    }
+
+    fn area_mode(&self) -> Option<RegionCost> {
+        Some(self.mode)
+    }
+
+    fn region_fingerprint(&self) -> Option<u64> {
+        let mut hash = self.mask.fingerprint();
+        let mode_bits: u64 = match self.mode {
+            RegionCost::Free => 1,
+            RegionCost::Blocked => 2,
+            RegionCost::Penalty(factor) => {
+                0x1000_0000_0000_0000 | u64::from(factor.get().to_bits())
+            }
+        };
+        for byte in mode_bits.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        Some(hash)
+    }
 }
 
 /// Per-map [`SaferRegions`] holding `Blocked` and `Penalty(SAFER_PENALTY_FACTOR)` rules for a request.

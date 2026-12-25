@@ -161,6 +161,19 @@ pub(crate) struct IslandsReport {
     pub wisl_bytes: u64,
 }
 
+/// The `WHPA` v1 hierarchical graph pass of the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct WhpaReport {
+    /// Number of portal nodes.
+    pub portals: u32,
+    /// Number of hierarchical edges.
+    pub edges: u32,
+    /// Milliseconds of the `WHPA` build.
+    pub ms: u64,
+    /// Bytes of the `WHPA` file.
+    pub whpa_bytes: u64,
+}
+
 /// The run-level values of the report.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RunInfo {
@@ -194,6 +207,8 @@ pub(crate) struct RunInfo {
     pub cache: CacheStats,
     /// The islands pass.
     pub islands: IslandsReport,
+    /// The `WHPA` v1 pass.
+    pub whpa: WhpaReport,
     /// Cell height in yards, for the vertical span estimate.
     pub cell_height_yd: f32,
     /// Climb plus agent height in yards, for the vertical span estimate.
@@ -807,6 +822,10 @@ fn links_json(rows: &[AdtRow]) -> Value {
 /// # Returns
 ///
 /// The canonical JSON bytes of the report.
+#[allow(
+    clippy::too_many_lines,
+    reason = "single top-level report document builder assembling run, totals, ADTs, links, extremes and warnings"
+)]
 pub(crate) fn report_json(info: &RunInfo, rows: &[AdtRow]) -> Vec<u8> {
     let count = |status: &str| {
         u64::try_from(rows.iter().filter(|row| row.status == status).count()).unwrap_or(u64::MAX)
@@ -882,6 +901,10 @@ pub(crate) fn report_json(info: &RunInfo, rows: &[AdtRow]) -> Vec<u8> {
         ("islands", Value::from(info.islands.count)),
         ("islandsMs", Value::from(info.islands.ms)),
         ("islandsPeakBytes", Value::from(info.islands.peak_bytes)),
+        ("whpaBytes", Value::from(info.whpa.whpa_bytes)),
+        ("whpaPortals", Value::from(info.whpa.portals)),
+        ("whpaEdges", Value::from(info.whpa.edges)),
+        ("whpaMs", Value::from(info.whpa.ms)),
         (
             "surfaceVerticesUnsnapped",
             Value::from(sum(|report| report.surface_vertices_unsnapped)),

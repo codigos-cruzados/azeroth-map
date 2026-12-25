@@ -1230,18 +1230,19 @@ fn lookup_cached_walk(
     ctx.request_edges.borrow().get(&req_key).cloned()
 }
 
-/// Stores a walk-edge evaluation into `EdgeCache` (short terminal-to-terminal `Found`,
-/// `<= SHORT_TERMINAL_WALK_MAX_YD`) or `RequestEdges` (stop/bind, long terminal pairs, or non-`Found`).
+/// Stores a walk-edge evaluation into `EdgeCache` (short terminal-to-terminal refined `Found`,
+/// `<= SHORT_TERMINAL_WALK_MAX_YD`) or `RequestEdges` (stop/bind, long/unrefined pairs, or non-`Found`).
 fn store_cached_walk(
     ctx: &SearchContext<'_>,
     from: &GraphNode,
     to: &GraphNode,
     region: RegionKey,
     outcome: &WalkOutcome,
+    is_unrefined: bool,
 ) {
     let map_id = from.point.map_id;
     let cost_key = ctx.cost.key(region);
-    if is_persisted_terminal_pair(from, to) {
+    if !is_unrefined && is_persisted_terminal_pair(from, to) {
         if let (Some(from_id), Some(to_id), WalkOutcome::Found(edge), Some(&nav_gen)) = (
             &from.terminal_id,
             &to.terminal_id,
@@ -1303,7 +1304,11 @@ fn eval_single_walk(
             OracleError::PinCapExceeded => SegmentFailure::TooLarge,
             OracleError::Adapter(nav_err) => SegmentFailure::Internal(nav_err.to_string()),
         })?;
-    store_cached_walk(ctx, from, to, region.key, &outcome);
+    let is_unrefined = match &outcome {
+        WalkOutcome::Found(edge) => oracle.is_unrefined(edge),
+        WalkOutcome::Absent { .. } | WalkOutcome::Unknown { .. } => false,
+    };
+    store_cached_walk(ctx, from, to, region.key, &outcome, is_unrefined);
     Ok(outcome)
 }
 

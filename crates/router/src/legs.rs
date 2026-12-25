@@ -1,9 +1,10 @@
 //! Conversion of planned [`SegmentRoute`] edges into materialized C5 [`Leg`]s: walk-run splitting,
 //! short-run merging, chained-flight merging, transport geometry, densification, rounding and warnings.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
-use navmesh::{SurfaceArea, WorldPoint};
+use navmesh::{RegionRule, SurfaceArea, WorldPoint};
 use routedata::curated::{Names as CuratedNames, RouteKind as CuratedRouteKind};
 
 use crate::api::{
@@ -12,7 +13,7 @@ use crate::api::{
 };
 use crate::clock::{Clock, Deadline};
 use crate::cost::CostModel;
-use crate::danger::{MaskCache, danger_profile, evaluate_leg_danger};
+use crate::danger::{DangerRegion, MaskCache, danger_profile, evaluate_leg_danger};
 use crate::model::{LegMode, MapPoint, ResolvedOptions, ResolvedProfile};
 use crate::oracle::{Corner, OracleError, OracleSet, WalkEdge};
 use crate::search::{RouteEdge, SegmentRoute};
@@ -228,6 +229,35 @@ fn build_walk_legs(
     oracles: &mut dyn OracleSet,
     maps_used: &mut BTreeSet<u32>,
 ) -> Result<(Vec<Leg>, bool), OracleError> {
+    if edge.corners.len() < 2 {
+        return Ok((Vec::new(), false));
+    }
+
+    let edge: Cow<'_, WalkEdge> = if let Some(oracle) = oracles.oracle(map_id) {
+        if oracle.is_unrefined(edge) {
+            if ctx.deadline.passed(ctx.clock) {
+                return Err(OracleError::DeadlinePassed);
+            }
+            maps_used.insert(map_id);
+            let dp = danger_profile(ctx.profile);
+            let mask = ctx.masks.mask(ctx.data, map_id, &dp);
+            let blocked = mask.as_ref().map(|m| DangerRegion::blocked(m.clone()));
+            let penalty = mask.map(DangerRegion::penalty);
+            let blocked_ref = blocked.as_ref().map(|r| r as &dyn RegionRule);
+            let penalty_ref = penalty.as_ref().map(|r| r as &dyn RegionRule);
+            Cow::Owned(oracle.refine_walk(
+                edge,
+                ctx.cost.cost_profile(),
+                blocked_ref,
+                penalty_ref,
+            )?)
+        } else {
+            Cow::Borrowed(edge)
+        }
+    } else {
+        Cow::Borrowed(edge)
+    };
+    let edge = edge.as_ref();
     if edge.corners.len() < 2 {
         return Ok((Vec::new(), false));
     }

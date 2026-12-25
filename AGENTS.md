@@ -221,6 +221,7 @@ Format: see `.claude/references/code-path-parity-format.md`. Root keeps a one-li
 - **Client frame**: `importer/src/wowmap_import/coords.py`, `packages/engine/src/tiles/client-frame.ts`, `packages/engine/src/tiles/__fixtures__/client-frame-v1.json` (frame F to engine plane conversion). Full row: `.claude/references/code-path-parity.md`.
 - **Display height**: `importer/src/wowmap_import/buildings.py`, `packages/engine/src/tiles/display-height.ts`, `packages/engine/src/tiles/__fixtures__/display-height-v1.json` (buildings display-height rule). Full row: `.claude/references/code-path-parity.md`.
 - **Display baseline**: `importer/src/wowmap_import/world.py`, `crates/bakers/src/world.rs`, `importer/src/wowmap_import/maps_db.py`, `importer/src/wowmap_import/dem.py`, `crates/bakers/src/dem.rs`, `importer/src/wowmap_import/buildings.py`, `importer/src/wowmap_import/foliage_import.py`, `api/src/db/maps.repository.ts`, `api/src/services/maps.service.ts`, `packages/engine/src/tiles/client-frame.ts` (per-map display baseline `display_baseline_z` / `displayBaselineZYards` parity). Full row: `.claude/references/code-path-parity.md`.
+- **`WHPA` v1 hierarchical graph**: `crates/navmesh/src/whpa.rs`, `crates/navmesh/src/index.rs`, `crates/cli/src/stages/navmesh/publish.rs`, `docs/webgpu-architecture.md` (binary `WHPA` v1 wire format, `hpa-{h}.whpa` index naming and generation parity). Full row: `.claude/references/code-path-parity.md`.
 
 ## Anti-degradation governance
 

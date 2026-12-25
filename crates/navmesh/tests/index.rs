@@ -2,7 +2,7 @@
 
 use navmesh::index::{
     AdtEntry, AdtFailure, AdtStatus, BakedAdt, CellStatus, FailureKind, IndexLink, IndexProblem,
-    IndexSubtile, IslandsRef, NavIndex, WalkCell, WalkFile, WalkIndex,
+    IndexSubtile, IslandsRef, NavIndex, WalkCell, WalkFile, WalkIndex, WhpaRef,
 };
 use navmesh::{
     AdtKey, Generation, IslandTable, NavError, NavSettings, NavWorld, SubtileKey, WorldPoint, hex,
@@ -83,6 +83,7 @@ fn sample() -> NavIndex {
             sha256: islands_sha,
             count: 2,
         },
+        whpa: None,
         adts: vec![
             entry(32, 48, Some(0x9e), AdtStatus::Baked(first)),
             entry(33, 48, Some(0x00), AdtStatus::Empty),
@@ -779,10 +780,56 @@ fn one_changed_hash_changes_the_generation_and_reordering_does_not() {
     assert_eq!(reordered.compute_generation(), base);
 
     // Facts the text leaves out do not move the generation.
-    let mut quiet = index;
+    let mut quiet = index.clone();
     quiet.bake_trace_id = "0".repeat(32);
     quiet.islands.bytes += 1;
     assert_eq!(quiet.compute_generation(), base);
+
+    // Adding or changing whpa changes the generation and pins the whpa line in the generation text.
+    let mut with_whpa = index;
+    let whpa_sha = sha(0x55);
+    with_whpa.whpa = Some(WhpaRef {
+        file: format!("hpa-{}.whpa", hex16(&whpa_sha)),
+        bytes: 128,
+        sha256: whpa_sha,
+        portals: 4,
+        edges: 6,
+    });
+    with_whpa.generation = with_whpa.compute_generation();
+    assert_ne!(with_whpa.generation, base);
+    assert_eq!(
+        NavIndex::parse(&with_whpa.to_json_bytes()).unwrap(),
+        with_whpa
+    );
+
+    let mut whpa_text_index = with_whpa.clone();
+    whpa_text_index.adts.clear();
+    whpa_text_index.links.clear();
+    let expected_text = format!(
+        "wnav-generation-v1\nmap 9001\nsettings {:016x}\nislands {}\nwhpa {}\n",
+        settings().settings_hash(),
+        "07".repeat(32),
+        "55".repeat(32),
+    );
+    assert_eq!(
+        whpa_text_index.compute_generation().to_hex(),
+        hex16(&sha256(expected_text.as_bytes()))
+    );
+
+    let bad_whpa = problems_after(&with_whpa, |value| {
+        value["whpa"]["file"] = Value::from("hpa-0000000000000000.whpa");
+        value["whpa"]["portals"] = Value::from("four");
+    });
+    assert!(has(
+        &bad_whpa,
+        "/whpa/file",
+        "file name does not match sha256"
+    ));
+    assert!(has(
+        &bad_whpa,
+        "/whpa/portals",
+        "must be an unsigned integer"
+    ));
 }
 
 // WISL

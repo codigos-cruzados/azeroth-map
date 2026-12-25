@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use navmesh::index::{AdtStatus, NavIndex};
-use navmesh::{AdtKey, Generation, NavError, sha256};
+use navmesh::index::{AdtStatus, NavIndex, WhpaRef};
+use navmesh::{AdtKey, Generation, NavError, WhpaGraph, sha256};
 use routedata::data::RouteData;
 use routedata::grid::AreaGrid;
 use routedata::index::{RouteIndex, generation_input, hex16, hex64};
@@ -79,6 +79,7 @@ struct MapWatchState {
     staged_generation: Option<Generation>,
     last_index: Option<NavIndex>,
     island_bytes: Option<u64>,
+    whpa_bytes: Option<u64>,
 }
 
 /// Route-data tracking state held by [`Watcher`].
@@ -105,10 +106,12 @@ enum RouteLoadError {
     Assemble(String),
 }
 
-/// Error while loading and verifying the islands file of a parsed [`NavIndex`].
-enum IslandsLoadError {
+/// Error while loading and verifying the islands or `WHPA` files of a parsed [`NavIndex`].
+enum NavAuxLoadError {
     /// The islands file was missing, had the wrong size, or failed SHA-256 verification.
-    FileOrHash,
+    Islands,
+    /// The `WHPA` file was missing, had the wrong size, or failed SHA-256 verification.
+    Whpa,
 }
 
 /// Polls `NAV_DIR` and `ROUTE_DATA_DIR`, staging navmesh and route-data generations into [`Router`].
@@ -262,17 +265,21 @@ impl Watcher {
             .iter()
             .fold(0_u64, |acc, m| acc.saturating_add(m.resident_bytes));
         let mut island_bytes: u64 = 0;
+        let mut whpa_bytes: u64 = 0;
         let mut slot_pages: u64 = 0;
         for state in self.maps.values() {
             if let Some(bytes) = state.island_bytes {
                 island_bytes = island_bytes.saturating_add(bytes);
                 slot_pages = slot_pages.saturating_add(1);
             }
+            if let Some(bytes) = state.whpa_bytes {
+                whpa_bytes = whpa_bytes.saturating_add(bytes);
+            }
         }
         let memory_bound = memory_bound_bytes(
             self.tile_budget_bytes,
             self.http_workers,
-            island_bytes,
+            island_bytes.saturating_add(whpa_bytes),
             slot_pages.saturating_mul(SLOT_PAGE_BYTES),
         );
         let route_data_generation = health.route_data.generation.as_deref().unwrap_or("none");
@@ -284,6 +291,7 @@ impl Watcher {
             resident_bytes,
             memory_bound_bytes = memory_bound,
             island_bytes,
+            whpa_bytes,
             slot_pages,
             route_data_generation,
             duration_ms = elapsed_ms(started),
@@ -366,6 +374,7 @@ impl Watcher {
         entry.staged_generation = None;
         entry.last_index = None;
         entry.island_bytes = None;
+        entry.whpa_bytes = None;
         self.router.set_map_status(map_id, MapStatus::IndexMissing);
     }
 
@@ -374,17 +383,17 @@ impl Watcher {
         self.stage_parsed_nav_inner(map_id, stat, index, false);
     }
 
-    /// Loads and verifies the islands file for `index`, re-reading `index.json` once immediately on a missing file or
-    /// hash mismatch.
-    fn load_islands_with_reread(
+    /// Loads and verifies the islands file (and optional `WHPA` file) for `index`, re-reading `index.json` once
+    /// immediately on a missing file or hash mismatch.
+    fn load_nav_aux_with_reread(
         &mut self,
         map_id: u32,
         stat: FileStat,
         mut index: NavIndex,
-    ) -> Option<(NavIndex, Vec<u8>)> {
+    ) -> Option<(NavIndex, Vec<u8>, Option<Vec<u8>>)> {
         let map_dir = self.nav_dir.join(map_id.to_string());
-        if let Ok(bytes) = read_verified_islands(&map_dir, &index) {
-            return Some((index, bytes));
+        if let Ok((islands, whpa)) = read_verified_nav_aux(&map_dir, &index) {
+            return Some((index, islands, whpa));
         }
 
         let index_path = map_dir.join("index.json");
@@ -396,10 +405,14 @@ impl Watcher {
                         entry.last_stat = Some(new_stat);
                     }
                 }
-                match read_verified_islands(&map_dir, &index) {
-                    Ok(bytes) => Some((index, bytes)),
-                    Err(IslandsLoadError::FileOrHash) => {
+                match read_verified_nav_aux(&map_dir, &index) {
+                    Ok((islands, whpa)) => Some((index, islands, whpa)),
+                    Err(NavAuxLoadError::Islands) => {
                         self.log_nav_generation_failure(map_id, index.generation, "1 [/islands]");
+                        None
+                    }
+                    Err(NavAuxLoadError::Whpa) => {
+                        self.log_nav_generation_failure(map_id, index.generation, "1 [/whpa]");
                         None
                     }
                 }
@@ -436,6 +449,7 @@ impl Watcher {
         let entry = self.maps.entry(map_id).or_default();
         entry.staged_generation = None;
         entry.island_bytes = None;
+        entry.whpa_bytes = None;
         if entry.last_logged_mismatch != Some(stat) {
             entry.last_logged_mismatch = Some(stat);
             tracing::error!(
@@ -464,7 +478,8 @@ impl Watcher {
         }
 
         let started = Instant::now();
-        let Some((index, islands_bytes)) = self.load_islands_with_reread(map_id, stat, index)
+        let Some((index, islands_bytes, whpa_bytes)) =
+            self.load_nav_aux_with_reread(map_id, stat, index)
         else {
             return;
         };
@@ -481,9 +496,36 @@ impl Watcher {
             }
         };
 
+        let (whpa, whpa_heap_bytes) = if let Some(raw_whpa) = whpa_bytes {
+            let graph = match WhpaGraph::decode(&raw_whpa, map_id, index.settings_hash) {
+                Ok(graph) => graph,
+                Err(NavError::SettingsMismatch) => {
+                    self.record_settings_mismatch(map_id, stat, index.settings_hash);
+                    return;
+                }
+                Err(_) => {
+                    self.log_nav_generation_failure(map_id, index.generation, "1 [/whpa]");
+                    return;
+                }
+            };
+            let baked_pairs: Vec<(AdtKey, [u8; 32])> = spec
+                .baked
+                .iter()
+                .map(|entry| (entry.adt, entry.sha256))
+                .collect();
+            if graph.verify_adts(&baked_pairs).is_err() {
+                self.log_nav_generation_failure(map_id, index.generation, "1 [/whpa]");
+                return;
+            }
+            let heap = u64::try_from(graph.heap_bytes()).unwrap_or(u64::MAX);
+            (Some(Arc::new(graph)), heap)
+        } else {
+            (None, 0)
+        };
+
         let island_heap_bytes = u64::try_from(spec.islands.heap_bytes()).unwrap_or(u64::MAX);
         let adts_known = u32::try_from(spec.baked.len()).unwrap_or(u32::MAX);
-        let generation_input = build_map_generation(&index, spec);
+        let generation_input = build_map_generation(&index, spec, whpa);
 
         match self.router.stage_map(generation_input) {
             Ok(report) => {
@@ -491,6 +533,7 @@ impl Watcher {
                 entry.staged_generation = Some(report.generation);
                 entry.last_index = Some(index);
                 entry.island_bytes = Some(island_heap_bytes);
+                entry.whpa_bytes = Some(whpa_heap_bytes);
                 entry.last_failed_generation = None;
                 self.log_stage_report(&report, adts_known, elapsed_ms(started));
             }
@@ -747,16 +790,43 @@ fn parse_nav_index_file(path: &Path, expected_map_id: u32) -> Result<NavIndex, V
     Ok(index)
 }
 
+/// Reads and verifies the islands file (and optional `WHPA` file) named by `index`.
+fn read_verified_nav_aux(
+    map_dir: &Path,
+    index: &NavIndex,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), NavAuxLoadError> {
+    let islands = read_verified_islands(map_dir, index)?;
+    let whpa = match &index.whpa {
+        Some(whpa_ref) => Some(read_verified_whpa(map_dir, whpa_ref)?),
+        None => None,
+    };
+    Ok((islands, whpa))
+}
+
 /// Reads and verifies the islands file named by `index` against `index.islands.bytes` and `index.islands.sha256`.
-fn read_verified_islands(map_dir: &Path, index: &NavIndex) -> Result<Vec<u8>, IslandsLoadError> {
+fn read_verified_islands(map_dir: &Path, index: &NavIndex) -> Result<Vec<u8>, NavAuxLoadError> {
     let path = map_dir.join(&index.islands.file);
-    let bytes = std::fs::read(&path).map_err(|_| IslandsLoadError::FileOrHash)?;
+    let bytes = std::fs::read(&path).map_err(|_| NavAuxLoadError::Islands)?;
     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     if len != index.islands.bytes {
-        return Err(IslandsLoadError::FileOrHash);
+        return Err(NavAuxLoadError::Islands);
     }
     if sha256(&bytes) != index.islands.sha256 {
-        return Err(IslandsLoadError::FileOrHash);
+        return Err(NavAuxLoadError::Islands);
+    }
+    Ok(bytes)
+}
+
+/// Reads and verifies the `WHPA` file named by `whpa_ref` against its byte length and SHA-256 digest.
+fn read_verified_whpa(map_dir: &Path, whpa_ref: &WhpaRef) -> Result<Vec<u8>, NavAuxLoadError> {
+    let path = map_dir.join(&whpa_ref.file);
+    let bytes = std::fs::read(&path).map_err(|_| NavAuxLoadError::Whpa)?;
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if len != whpa_ref.bytes {
+        return Err(NavAuxLoadError::Whpa);
+    }
+    if sha256(&bytes) != whpa_ref.sha256 {
+        return Err(NavAuxLoadError::Whpa);
     }
     Ok(bytes)
 }
@@ -772,8 +842,12 @@ fn sum_baked_bytes(index: &NavIndex) -> u64 {
     total
 }
 
-/// Builds a [`MapGeneration`] from a parsed [`NavIndex`] and its [`navmesh::WorldSpec`].
-fn build_map_generation(index: &NavIndex, spec: navmesh::WorldSpec) -> MapGeneration {
+/// Builds a [`MapGeneration`] from a parsed [`NavIndex`], its [`navmesh::WorldSpec`] and optional [`WhpaGraph`].
+fn build_map_generation(
+    index: &NavIndex,
+    spec: navmesh::WorldSpec,
+    whpa: Option<Arc<WhpaGraph>>,
+) -> MapGeneration {
     let mut files = Vec::new();
     let mut unbaked = Vec::new();
     for entry in &index.adts {
@@ -805,6 +879,7 @@ fn build_map_generation(index: &NavIndex, spec: navmesh::WorldSpec) -> MapGenera
         files,
         unbaked,
         links,
+        whpa,
     }
 }
 
@@ -1280,5 +1355,108 @@ mod tests {
             h2.maps[0].generation.as_deref(),
             Some(idx2.generation.to_hex().as_str())
         );
+    }
+
+    #[test]
+    fn nav_loads_verified_whpa_and_rejects_corrupt_whpa_keeping_previous() {
+        use navmesh::index::WhpaRef;
+        use navmesh::{AdtKey, WhpaAdt, WhpaGraph, hex16};
+
+        let nav = TempDir::new("watch-nav-whpa");
+        let route = TempDir::new("watch-nav-whpa-route");
+        let product = NavSettings::product(4).expect("product(4)");
+
+        // Stage a valid generation without WHPA first.
+        let (mut idx1, _) = write_empty_nav_generation(nav.path(), 0, 0, product, &[(32, 32)]);
+        // Attach a valid empty WHPA file matching the map's baked ADTs (none) and settings_hash.
+        let graph = WhpaGraph::from_parts(
+            0,
+            product.settings_hash(),
+            Vec::<WhpaAdt>::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("empty whpa");
+        let whpa_bytes = graph.encode();
+        let whpa_sha = sha256(&whpa_bytes);
+        let whpa_file = format!("hpa-{}.whpa", hex16(&whpa_sha));
+        std::fs::write(nav.path().join("0").join(&whpa_file), &whpa_bytes).expect("write whpa");
+        idx1.whpa = Some(WhpaRef {
+            file: whpa_file.clone(),
+            bytes: u64::try_from(whpa_bytes.len()).expect("len"),
+            sha256: whpa_sha,
+            portals: 0,
+            edges: 0,
+        });
+        idx1.generation = idx1.compute_generation();
+        std::fs::write(
+            nav.path().join("0").join("index.json"),
+            idx1.to_json_bytes(),
+        )
+        .expect("write index with whpa");
+
+        let (router, mut watcher) = new_router_and_watcher(nav.path(), route.path());
+        let (sub, buf) = test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router");
+        tracing::subscriber::with_default(sub, || {
+            watcher.poll_once();
+            let (_, h1) = router.health();
+            assert_eq!(h1.maps[0].status, MapStatus::Ok);
+            assert_eq!(
+                h1.maps[0].generation.as_deref(),
+                Some(idx1.generation.to_hex().as_str())
+            );
+
+            // Second generation with a corrupted WHPA file (wrong bytes) keeps idx1 active and logs [/whpa].
+            let (mut idx2, _) =
+                write_empty_nav_generation(nav.path(), 0, 0, product, &[(32, 32), (33, 32)]);
+            let bad_graph = WhpaGraph::from_parts(
+                0,
+                product.settings_hash(),
+                vec![WhpaAdt {
+                    adt: AdtKey { ax: 32, ay: 32 },
+                    sha256: [1u8; 32],
+                }],
+                Vec::new(),
+                Vec::new(),
+            )
+            .expect("mismatched whpa");
+            let bad_bytes = bad_graph.encode();
+            let bad_sha = sha256(&bad_bytes);
+            let bad_file = format!("hpa-{}.whpa", hex16(&bad_sha));
+            std::fs::write(nav.path().join("0").join(&bad_file), &bad_bytes)
+                .expect("write bad whpa");
+            idx2.whpa = Some(WhpaRef {
+                file: bad_file,
+                bytes: u64::try_from(bad_bytes.len()).expect("len"),
+                sha256: bad_sha,
+                portals: 0,
+                edges: 0,
+            });
+            idx2.generation = idx2.compute_generation();
+            std::fs::write(
+                nav.path().join("0").join("index.json"),
+                idx2.to_json_bytes(),
+            )
+            .expect("write index2");
+            watcher.poll_once();
+
+            let (_, h2) = router.health();
+            assert_eq!(h2.maps[0].status, MapStatus::Ok);
+            assert_eq!(
+                h2.maps[0].generation.as_deref(),
+                Some(idx1.generation.to_hex().as_str())
+            );
+        });
+
+        let events = captured_json(&buf);
+        assert!(
+            events
+                .iter()
+                .any(|e| e["event"] == "router.ready" && e["whpa_bytes"].is_u64())
+        );
+        assert!(events.iter().any(|e| {
+            e["event"] == "nav.index_invalid"
+                && e["problems"].as_str().is_some_and(|p| p.contains("/whpa"))
+        }));
     }
 }

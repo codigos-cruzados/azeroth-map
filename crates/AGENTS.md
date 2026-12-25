@@ -26,7 +26,7 @@ Docs: `docs/webgpu-architecture.md` (sections 2 and 14), `docs/tech-stack.md`.
 
 ## Navmesh stage
 
-`wowmap-import navmesh [--map-id ID | --all] [--adts AX_AY,...] [--force] [--subtiles-per-adt 4|8] [--threads N] [--dry-run] [--break-lock]` bakes `TILES_DIR/nav/v1/{mapId}/` (`WNAV`, `WISL`, `index.json`, `index.prev.json`, `inputs/`, `report.json`, `.lock`) and `TILES_DIR/walk/v1/{mapId}/` (`WWLK`, `index.json`). It needs `ROUTE_CURATED_FILE`. Exit codes: 0 done, 1 a run stopped before it published (lock held, invalid index, I/O, hazard sets), 2 usage (every problem listed at once), 3 published with failed ADTs; with `--all` the worst code wins (1 over 3 over 0). Write rule, in this order:
+`wowmap-import navmesh [--map-id ID | --all] [--adts AX_AY,...] [--force] [--subtiles-per-adt 4|8] [--threads N] [--dry-run] [--break-lock]` bakes `TILES_DIR/nav/v1/{mapId}/` (`WNAV`, `WISL`, `WHPA`, `index.json`, `index.prev.json`, `inputs/`, `report.json`, `.lock`) and `TILES_DIR/walk/v1/{mapId}/` (`WWLK`, `index.json`). It needs `ROUTE_CURATED_FILE`. Exit codes: 0 done, 1 a run stopped before it published (lock held, invalid index, I/O, hazard sets), 2 usage (every problem listed at once), 3 published with failed ADTs; with `--all` the worst code wins (1 over 3 over 0). Write rule, in this order:
 
 1. Lock `nav/v1/{mapId}/.lock` with create-new and the trace id of the run; a second run exits 1 naming the holder, and `--break-lock` clears a stale lock. `--dry-run` takes no lock and writes nothing.
 2. Write each data file as `.part` and rename it; a name that exists is not rewritten.
