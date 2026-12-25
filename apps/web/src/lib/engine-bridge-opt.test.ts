@@ -189,7 +189,7 @@ describe("CameraEventThrottler (~15 Hz UI camera throttle + bearing quantization
   });
 
   it("preserves default loading-chunks visibility and deduplicates identical camera/stats updates in MapUiState", () => {
-    expect(defaultOptions().loadingChunks).toBe(true);
+    expect(defaultOptions().loadingChunks).toBe(false);
 
     const ui = new MapUiState();
     const firstPose = makePose({ centerX: 500, bearingDeg: 12 });

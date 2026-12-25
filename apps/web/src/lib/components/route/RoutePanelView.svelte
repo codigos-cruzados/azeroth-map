@@ -52,6 +52,18 @@
 
   let legendOpen = $state(false);
 
+  const activeProfile = $derived(
+    profiles !== null
+      ? ((store.profileId !== null ? profiles.profiles.find((profile) => profile.id === store.profileId) : undefined) ??
+          profiles.profiles.find((profile) => profile.isDefault) ??
+          null)
+      : null,
+  );
+  const showHearthstoneHint = $derived(
+    store.options.useHearthstone &&
+      activeProfile !== null &&
+      (!activeProfile.hearthstone.enabled || activeProfile.hearthstone.npcId === null),
+  );
   const resolveInnkeeperName = $derived(
     innkeeperName ?? (profiles !== null ? (npcId: number) => profiles.innkeeperName(npcId) : () => null),
   );
@@ -133,6 +145,11 @@
           onCheckedChange={(value) => store.setOption("useHearthstone", value)}
         />
       </label>
+      {#if showHearthstoneHint}
+        <p class="text-[11px] text-amber-700 dark:text-amber-300" data-hearthstone-hint="true" role="status">
+          {tr("route.options.hearthstoneHint")}
+        </p>
+      {/if}
     </section>
 
     <Separator />

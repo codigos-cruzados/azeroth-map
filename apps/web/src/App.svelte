@@ -190,6 +190,7 @@
    */
   function selectView(key: ViewKey): void {
     ui.view = key;
+    closeInspect();
     const goal = goalFor(key);
     if (!goal) {
       log.warn("view has no camera goal", { view: key });
@@ -374,6 +375,8 @@
     if (routePick !== null) {
       if (picked !== null) {
         routePick(picked);
+      } else {
+        toast.error(t("route.error.outsideMap"));
       }
       return;
     }

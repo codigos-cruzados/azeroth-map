@@ -45,8 +45,8 @@
     }
   }}
 >
-  <Dialog.Content class="max-h-[85vh] max-w-lg overflow-y-auto">
-    <Dialog.Header>
+  <Dialog.Content class="flex max-h-[85vh] max-w-lg flex-col gap-0 overflow-hidden p-0">
+    <Dialog.Header class="shrink-0 px-6 pt-6 pb-3">
       <Dialog.Title>
         {editingId === null ? tr("route.profile.create") : tr("route.profile.edit")}
       </Dialog.Title>

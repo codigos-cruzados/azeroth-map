@@ -93,7 +93,7 @@ export const ROUTE_STYLES = Object.freeze({
   }),
   hearthstone: Object.freeze({
     geometryKind: "rings",
-    colour: "#5BE0FF",
+    colour: "#E879F9",
     widthPx: 0,
     ringPx: 14,
     pattern: "solid",

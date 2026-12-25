@@ -358,8 +358,10 @@ export function errorMessage(error: unknown, mapName?: (mapId: number) => string
           retryable: false,
         };
       }
+      const roundedGapYd = Math.round(firstDetail.gapYd);
+      const yd = Object.is(roundedGapYd, -0) ? 0 : roundedGapYd;
       return {
-        message: { key: "route.error.unreachable", params: { from, to, yd: firstDetail.gapYd } },
+        message: { key: "route.error.unreachable", params: { from, to, yd } },
         stops: [],
         retryable: false,
       };

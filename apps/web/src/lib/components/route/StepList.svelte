@@ -155,7 +155,12 @@
                     </Badge>
                     {#if step.hearthstoneAlternativesCount > 0}
                       <span class="text-[10px] text-muted-foreground">
-                        {tr("route.hearthstone.alternatives", { count: step.hearthstoneAlternativesCount })}
+                        {tr(
+                          step.hearthstoneAlternativesCount === 1
+                            ? "route.hearthstone.alternatives.one"
+                            : "route.hearthstone.alternatives",
+                          { count: step.hearthstoneAlternativesCount },
+                        )}
                       </span>
                     {/if}
                   {/if}

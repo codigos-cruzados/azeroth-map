@@ -111,14 +111,43 @@ describe("route data repository", () => {
 
   it("maps catalog innkeeper rows and binds the requested faction", async () => {
     const { pool, calls } = fakePool([
-      { npc_id: 5, name: "Example Keeper", faction: "neutral", map_id: 9001, x_yd: 4, y_yd: 6 },
+      {
+        npc_id: 5,
+        name: "Example Keeper",
+        faction: "neutral",
+        map_id: 9001,
+        x_yd: 4,
+        y_yd: 6,
+        area_name: "Example Glades",
+      },
+      {
+        npc_id: 6,
+        name: "Other Keeper",
+        faction: "alliance",
+        map_id: 9001,
+        x_yd: 8,
+        y_yd: 10,
+        area_name: null,
+      },
     ]);
 
     const keepers = await createRouteDataRepository(pool).catalogInnkeepers("alliance");
 
-    expect(keepers).toEqual([{ npcId: 5, name: "Example Keeper", faction: "neutral", mapId: 9001, x: 4, y: 6 }]);
+    expect(keepers).toEqual([
+      {
+        npcId: 5,
+        name: "Example Keeper",
+        faction: "neutral",
+        mapId: 9001,
+        x: 4,
+        y: 6,
+        areaName: "Example Glades",
+      },
+      { npcId: 6, name: "Other Keeper", faction: "alliance", mapId: 9001, x: 8, y: 10 },
+    ]);
     expect(calls[0]?.params).toEqual(["alliance"]);
-    expect(calls[0]?.text).toContain("faction IN ($1, 'neutral')");
-    expect(calls[0]?.text).toContain("ORDER BY npc_id");
+    expect(calls[0]?.text).toContain("ri.faction IN ($1, 'neutral')");
+    expect(calls[0]?.text).toContain("LEFT JOIN areas");
+    expect(calls[0]?.text).toContain("ORDER BY ri.npc_id");
   });
 });

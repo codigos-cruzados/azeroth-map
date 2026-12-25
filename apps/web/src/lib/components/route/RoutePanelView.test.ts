@@ -5,6 +5,7 @@ import { render } from "svelte/server";
 import { describe, expect, it } from "vitest";
 import type { RouteMode, RouteStyle } from "$lib/engine-bridge";
 import routeEn from "$lib/i18n/route.en.json";
+import type { ProfileController } from "$lib/route/profile-controller.svelte";
 import type { RouteMessageKey } from "$lib/route/route-i18n.svelte";
 import type { MessageContext, RouteMessage } from "$lib/route/route-messages";
 import type { RouteStatus, RouteStop, RouteStore } from "$lib/route/route-store.svelte";
@@ -241,7 +242,87 @@ describe("RoutePanelView server rendering", () => {
     expect(body).toContain("+34 yd");
     expect(body).toContain(trEn("route.stops.floorTop"));
     expect(body).toContain(trEn("route.hearthstone.levelGuessed"));
-    expect(body).toContain(trEn("route.hearthstone.alternatives", { count: 1 }));
+    expect(body).toContain(trEn("route.hearthstone.alternatives.one", { count: 1 }));
+  });
+
+  it("uses singular warning badge wording for 1 warning and hides 0 yd on cross-map ride cards", () => {
+    const response = loadFixture("danger-safer.json");
+    const fastest = response.variants[0];
+    if (fastest !== undefined) {
+      fastest.summary.warningCodes = ["high_level_zone"];
+      fastest.summary.distanceYd = 0;
+    }
+    const store = makeFakeStore({
+      stops: [makeStop(0), makeStop(1)],
+      status: "ready",
+      response,
+      selectedVariant: "fastest",
+    });
+    const { body } = render(RoutePanelView, {
+      props: { store, styles: FAKE_STYLES, tr: trEn, ctx: EN_CTX, locale: "en", onClose: () => {} },
+    });
+
+    expect(body).toContain("1 warning");
+    expect(body).not.toContain("1 warnings");
+    expect(body).toContain("1 risky stop");
+    expect(body).not.toContain("1 risky stops");
+    expect(body).toContain("whitespace-nowrap");
+    expect(body).not.toContain(">0 yd<");
+  });
+
+  it("shows an inline hint when useHearthstone is on while the active profile has hearthstone disabled", () => {
+    const fakeProfiles: ProfileController = {
+      profiles: [
+        {
+          id: 1,
+          name: "Walker",
+          faction: "alliance",
+          level: 10,
+          movementMode: "walk",
+          speedBonusPct: 0,
+          lockedTaxiNodeIds: [],
+          hearthstone: { enabled: false, npcId: null },
+          enemyHubWarnings: true,
+          isDefault: true,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+      listStatus: "ready",
+      catalog: null,
+      catalogStatus: "idle",
+      problems: { byPath: new Map(), formLevel: [] },
+      sentLockedTaxiNodeIds: [],
+      saving: false,
+      load: () => Promise.resolve(),
+      loadCatalog: () => Promise.resolve(),
+      ensureCatalog: () => Promise.resolve(),
+      save: () => Promise.resolve(null),
+      remove: () => Promise.resolve(false),
+      innkeeperName: () => null,
+      clearProblems: () => {},
+      dispose: () => {},
+    };
+    const store = makeFakeStore({
+      stops: [makeStop(0), makeStop(1)],
+      status: "idle",
+      options: { avoidSteep: false, useHearthstone: true },
+      profileId: 1,
+    });
+    const { body } = render(RoutePanelView, {
+      props: {
+        store,
+        profiles: fakeProfiles,
+        styles: FAKE_STYLES,
+        tr: trEn,
+        ctx: EN_CTX,
+        locale: "en",
+        onClose: () => {},
+      },
+    });
+
+    expect(body).toContain('data-hearthstone-hint="true"');
+    expect(body).toContain(trEn("route.options.hearthstoneHint"));
   });
 
   it("shows the Retry button only when store.retryable is true", () => {

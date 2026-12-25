@@ -111,6 +111,9 @@ export const CLICK_DRAG_THRESHOLD_PX = 5;
 /** Padding around a route leg bounding box when flying the camera to it, in CSS pixels. */
 const ROUTE_LEG_FIT_PADDING_PX = 48;
 
+/** Half-width in yards used when framing a single-point route leg (for example a cross-map dock). */
+const POINT_LEG_FOCUS_PAD_YD = 100;
+
 /** Side of the world grid in ADT cells, used for route leg camera framing. */
 const WORLD_GRID_SIZE_ADT = 128;
 
@@ -1102,26 +1105,87 @@ export class EngineBridge {
   /**
    * Fly the camera to frame the bounding box of a drawn route leg.
    *
+   * For multi-piece cross-map legs (for example a zeppelin, boat, or crossing across continents), frames only the
+   * departure piece instead of zooming into the ocean midpoint between continents.
+   *
    * @param index - Zero-based leg index.
    * @param durationMs - Optional flight duration in milliseconds. Defaults to {@link CONTINENT_FLIGHT_MS}.
    * @returns A promise that resolves when the flight completes or immediately when the leg has no bounds.
    */
   async flyToRouteLeg(index: number, durationMs = CONTINENT_FLIGHT_MS): Promise<void> {
-    const bounds = this.#routeLayer?.legBounds(index) ?? null;
+    const bounds = this.#focusBoundsForLeg(index);
     if (bounds === null) {
       return;
     }
+    const isPoint = bounds.maxX - bounds.minX < 1 && bounds.maxY - bounds.minY < 1;
+    const x0 = isPoint ? bounds.minX - POINT_LEG_FOCUS_PAD_YD : bounds.minX;
+    const y0 = isPoint ? bounds.minY - POINT_LEG_FOCUS_PAD_YD : bounds.minY;
+    const x1 = isPoint ? bounds.maxX + POINT_LEG_FOCUS_PAD_YD : bounds.maxX;
+    const y1 = isPoint ? bounds.maxY + POINT_LEG_FOCUS_PAD_YD : bounds.maxY;
     const viewport = {
       width: this.#canvas && this.#canvas.clientWidth > 0 ? this.#canvas.clientWidth : 1280,
       height: this.#canvas && this.#canvas.clientHeight > 0 ? this.#canvas.clientHeight : 720,
     };
     const goal = cameraForRect(
-      { x0: bounds.minX, y0: bounds.minY, x1: bounds.maxX, y1: bounds.maxY },
+      { x0, y0, x1, y1 },
       viewport,
       ROUTE_LEG_FIT_PADDING_PX,
       WORLD_GRID_SIZE_ADT * ADT_SIZE_YARDS,
     );
     await this.flyTo({ centre: goal.centre, zoom: goal.zoom }, durationMs);
+  }
+
+  /**
+   * Compute camera-framing bounds for a route leg.
+   *
+   * Uses the first mapped piece (`pieces[0]`) when a leg spans multiple pieces (cross-continent ride), falling back to
+   * `RouteLayer.legBounds(index)` for single-piece legs.
+   *
+   * @param index - Zero-based leg index.
+   * @returns Engine-plane bounding box, or `null` when unavailable.
+   */
+  #focusBoundsForLeg(index: number): {
+    readonly minX: number;
+    readonly minY: number;
+    readonly maxX: number;
+    readonly maxY: number;
+  } | null {
+    const leg = this.#pendingRoute?.legs[index];
+    const table = this.#frameTable;
+    const runtime = this.#engineRuntime;
+    if (leg !== undefined && leg.pieces.length > 1 && table !== null && runtime !== null) {
+      for (const piece of leg.pieces) {
+        const frame = table.get(piece.mapId);
+        if (frame === null || piece.points.length < 3) {
+          continue;
+        }
+        let minX = Number.POSITIVE_INFINITY;
+        let minY = Number.POSITIVE_INFINITY;
+        let maxX = Number.NEGATIVE_INFINITY;
+        let maxY = Number.NEGATIVE_INFINITY;
+        for (let i = 0; i + 2 < piece.points.length; i += 3) {
+          const fx = piece.points[i] as number;
+          const fy = piece.points[i + 1] as number;
+          const plane = runtime.clientToEnginePlane(frame, fx, fy);
+          if (plane.x < minX) {
+            minX = plane.x;
+          }
+          if (plane.y < minY) {
+            minY = plane.y;
+          }
+          if (plane.x > maxX) {
+            maxX = plane.x;
+          }
+          if (plane.y > maxY) {
+            maxY = plane.y;
+          }
+        }
+        if (Number.isFinite(minX) && Number.isFinite(minY)) {
+          return { minX, minY, maxX, maxY };
+        }
+      }
+    }
+    return this.#routeLayer?.legBounds(index) ?? null;
   }
 
   /**

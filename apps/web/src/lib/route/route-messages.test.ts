@@ -410,7 +410,7 @@ describe("errorMessage", () => {
         expect(mapped.stops).toEqual([]);
         expect(mapped.message).toEqual({
           key: "route.error.unreachable",
-          params: { from: "A", to: "B", yd: 312.5 },
+          params: { from: "A", to: "B", yd: 313 },
         });
       }
       if (parsed.error === "map_not_baked") {
@@ -511,16 +511,16 @@ describe("errorMessage", () => {
       path: "/api/route",
       traceId: "trace-3d",
       message: "unreachable",
-      details: [{ segment: 0, gapYd: 42.5 }],
+      details: [{ segment: 0, gapYd: 1932.0916330446748 }],
     });
     const mappedNumericGap = errorMessage(unreachableNumericGap);
     expect(mappedNumericGap).toEqual({
-      message: { key: "route.error.unreachable", params: { from: "A", to: "B", yd: 42.5 } },
+      message: { key: "route.error.unreachable", params: { from: "A", to: "B", yd: 1932 } },
       stops: [],
       retryable: false,
     });
     expect(TEST_CTX.tr(mappedNumericGap.message.key, mappedNumericGap.message.params)).toBe(
-      "No route from A to B; closest approach 42.5 yd.",
+      "No route from A to B; closest approach 1932 yd.",
     );
 
     const netErr = new NetworkError({ method: "POST", path: "/api/route", traceId: "trace-4" });

@@ -278,10 +278,12 @@ export function buildVariantCards(
             }
           : null;
       const hasDanger = variant.summary.dangerSec > 0 || variant.summary.dangerStops > 0;
+      const dangerKey: RouteMessageKey =
+        variant.summary.dangerStops === 1 ? "route.variant.danger.one" : "route.variant.danger";
       const dangerMessage: RouteMessage | null =
         (kind === "fastest" || kind === "safer") && hasDanger
           ? {
-              key: "route.variant.danger",
+              key: dangerKey,
               params: {
                 seconds: Math.round(variant.summary.dangerSec),
                 stops: variant.summary.dangerStops,
@@ -509,7 +511,7 @@ export function buildSteps(
           : { key: "route.step.hearthUnnamed", params: {} };
     } else if (leg.mode === "elevator" && leg.transport?.kind === "elevator" && leg.transport.names[locale]) {
       stepText = {
-        key: "route.step.towards",
+        key: "route.step.elevator",
         params: { target: leg.transport.names[locale] },
       };
     } else {

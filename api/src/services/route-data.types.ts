@@ -23,6 +23,7 @@ export interface CatalogInnkeeperDto {
   mapId: number;
   x: number;
   y: number;
+  areaName?: string | null;
 }
 
 /** Catalog for one faction. Twin of `RouteCatalogDto` in `packages/api-client/src/dto.ts`. */
