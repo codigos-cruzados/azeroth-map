@@ -233,6 +233,7 @@ Moved to `.claude/references/architecture.md`, section "Anti-degradation governa
 - Everything that is not versioned goes in ONE folder per task: `.me/<slug>/`, the slug of the work's branch (e.g. `.me/add-login/` for `feature/add-login`). That covers issue briefs, plans, agent-generated docs, logs and command output, disposable scripts, sample repos, proposed file copies, binary fixtures and experiment notes. `.me/` is gitignored, except `.me/research/`, which is versioned (see "Project rules").
 - Never write scratch output to `/tmp`, `%TEMP%`, a tool-provided scratchpad or any other location. Every subagent prompt names the task folder explicitly.
 - Do NOT drop `NOTES.md`, `IMPLEMENTATION_PLAN.md`, or similar files into source trees. Use the scratchpad.
+- Place git worktrees under `.me/<task>/worktrees/<slug>`, never under `.worktrees/`: ESLint (`mise run check:fast` / `mise run lint`) ignores `.me/**` but walks `.worktrees/`.
 
 ## Per-subproject guidance
 
