@@ -20,7 +20,7 @@ use super::dump::{input_obj, navmesh_obj, paints_obj};
 use super::explain::diff_manifest;
 use super::plan::{Manifest, manifest_json, parse_manifest, plan_adts};
 use super::publish::current_of;
-use super::report::{AdtReport, AdtRow, IslandsReport, RunInfo, report_json};
+use super::report::{AdtReport, AdtRow, IslandsReport, RunInfo, WhpaReport, report_json};
 use super::testkit::{
     Capture, Captured, FLOOR_Z, MAP_ID, ROW, SQUARE, Scene, TestInputs, UNPLACED_MAP_ID,
     file_names, link_anchor, link_in, obj0_key, root_key,
@@ -250,6 +250,13 @@ fn the_first_run_writes_tiles_islands_and_both_indexes_in_order() {
         assert!(scene.nav_dir().join(name).is_file(), "{name} exists");
     }
     assert!(scene.nav_dir().join(&index.islands.file).is_file());
+    let whpa = index
+        .whpa
+        .as_ref()
+        .expect("the nav index names a WHPA file");
+    assert!(scene.nav_dir().join(&whpa.file).is_file());
+    assert!(whpa.portals > 0, "3-ADT row must produce border portals");
+    assert!(whpa.edges > 0, "middle ADT must produce intra-ADT edges");
     let walk = walk_index(&scene);
     assert_eq!(walk.cells.len(), 3);
     assert_eq!(walk.nav_generation, index.generation);
@@ -630,9 +637,15 @@ fn stale_files_nobody_names_are_collected_and_previous_index_files_stay_one_run(
         other => panic!("unexpected {other:?}"),
     };
     let nav = scene.nav_dir();
+    let old_whpa = nav_index(&scene)
+        .whpa
+        .expect("initial bake writes WHPA")
+        .file;
     fs::write(nav.join("t").join("99_99-0000000000000000.wnav"), b"x").unwrap();
     fs::write(nav.join("t").join("leftover.wnav.part"), b"x").unwrap();
     fs::write(nav.join("islands-0000000000000000.wisl"), b"x").unwrap();
+    fs::write(nav.join("hpa-0000000000000000.whpa"), b"x").unwrap();
+    fs::write(nav.join("hpa-stale.whpa.part"), b"x").unwrap();
     fs::write(nav.join("notes.txt"), b"keep").unwrap();
     fs::write(scene.walk_dir().join("1_1-0000000000000000.wwlk"), b"x").unwrap();
     fs::write(scene.walk_dir().join("stale.wwlk.part"), b"x").unwrap();
@@ -646,6 +659,8 @@ fn stale_files_nobody_names_are_collected_and_previous_index_files_stay_one_run(
     assert!(!nav.join("t").join("99_99-0000000000000000.wnav").exists());
     assert!(!nav.join("t").join("leftover.wnav.part").exists());
     assert!(!nav.join("islands-0000000000000000.wisl").exists());
+    assert!(!nav.join("hpa-0000000000000000.whpa").exists());
+    assert!(!nav.join("hpa-stale.whpa.part").exists());
     assert!(!scene.walk_dir().join("1_1-0000000000000000.wwlk").exists());
     assert!(!scene.walk_dir().join("stale.wwlk.part").exists());
     assert!(
@@ -655,6 +670,10 @@ fn stale_files_nobody_names_are_collected_and_previous_index_files_stay_one_run(
     assert!(
         nav.join(&old_east).exists(),
         "the previous index still names it"
+    );
+    assert!(
+        nav.join(&old_whpa).exists(),
+        "the previous index still names the previous WHPA"
     );
     assert!(logged(&events, "navmesh.collect.end"));
     scene.edit(EAST, |spec| {
@@ -667,6 +686,10 @@ fn stale_files_nobody_names_are_collected_and_previous_index_files_stay_one_run(
     assert!(
         !nav.join(&old_east).exists(),
         "two generations later it is collected"
+    );
+    assert!(
+        !nav.join(&old_whpa).exists(),
+        "two generations later the previous WHPA is collected"
     );
 }
 
@@ -769,7 +792,7 @@ fn the_report_holds_every_block() {
     assert_has_keys(
         &report["totals"],
         "totals.",
-        "adts polysByArea wnavBytes wwlkBytes wislBytes islands islandsMs islandsPeakBytes surfaceVerticesUnsnapped surfaceSourceMisses waterUnderTerrain",
+        "adts polysByArea wnavBytes wwlkBytes wislBytes islands islandsMs islandsPeakBytes whpaBytes whpaPortals whpaEdges whpaMs surfaceVerticesUnsnapped surfaceSourceMisses waterUnderTerrain",
     );
     let first = &report["adts"][0];
     assert_has_keys(
@@ -834,6 +857,7 @@ fn report_of_counter_rows(counters: &[(u32, u32, u32)]) -> Value {
         listing_misses: 0,
         cache: CacheStats::default(),
         islands: IslandsReport::default(),
+        whpa: WhpaReport::default(),
         cell_height_yd: 0.2,
         column_margin_yd: 3.0,
     };
@@ -2302,4 +2326,50 @@ fn diff_manifest_reports_added_removed_changed_and_settings_changed() {
         d["changed"],
         serde_json::json!([[2, navmesh::hex(&[0x22; 16]), navmesh::hex(&[0x33; 16])]])
     );
+}
+
+#[test]
+fn whpa_parallel_bake_is_deterministic_across_thread_counts_and_verifies_adts() {
+    let mut single = Scene::new(&SQUARE);
+    single.threads = 1;
+    let (_, single_events) = bake_ok(&single);
+
+    let mut parallel = Scene::new(&SQUARE);
+    parallel.threads = 4;
+    let (_, parallel_events) = bake_ok(&parallel);
+
+    assert!(logged(&single_events, "navmesh.whpa.end"));
+    assert!(logged(&parallel_events, "navmesh.whpa.end"));
+
+    let idx_one = nav_index(&single);
+    let idx_four = nav_index(&parallel);
+    assert_eq!(idx_one.generation, idx_four.generation);
+    let whpa_one = idx_one.whpa.as_ref().expect("single-thread WHPA ref");
+    let whpa_four = idx_four.whpa.as_ref().expect("parallel WHPA ref");
+    assert_eq!(whpa_one, whpa_four);
+
+    let bytes_one = fs::read(single.nav_dir().join(&whpa_one.file)).unwrap();
+    let bytes_four = fs::read(parallel.nav_dir().join(&whpa_four.file)).unwrap();
+    assert_eq!(bytes_one, bytes_four);
+
+    let graph = navmesh::WhpaGraph::decode(&bytes_one, MAP_ID, single.nav.settings_hash()).unwrap();
+    assert_eq!(graph.adt_count(), 4);
+    assert!(graph.portal_count() >= 16);
+    assert!(graph.edge_count() > 0);
+
+    let baked_adts: Vec<(AdtKey, [u8; 32])> = idx_one
+        .adts
+        .iter()
+        .filter_map(|entry| match &entry.status {
+            AdtStatus::Baked(baked) => Some((
+                AdtKey {
+                    ax: entry.ax,
+                    ay: entry.ay,
+                },
+                baked.sha256,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert!(graph.verify_adts(&baked_adts).is_ok());
 }

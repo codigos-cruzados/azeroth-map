@@ -352,6 +352,7 @@ fn index_of(settings: &NavSettings, files: &[(AdtKey, Vec<u8>)], islands: &[u8])
             sha256: sha256(islands),
             count: 0,
         },
+        whpa: None,
         adts,
         links: Vec::new(),
         bake_trace_id: "0".repeat(32),

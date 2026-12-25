@@ -904,6 +904,20 @@ impl NavWorld {
         bits.get(at / 8)
             .is_some_and(|byte| (byte >> (at % 8)) & 1 == 1)
     }
+
+    /// Surface area of polygon `index` of the resident tile of `sub`.
+    ///
+    /// # Errors
+    /// `NavError::NotResident` when the sub-tile is not resident; `NavError::BadLayout` when `index` is out of range;
+    /// `NavError::UnknownArea` when the polygon carries an area id outside 1 to 8.
+    pub(crate) fn poly_area(&self, sub: SubtileKey, index: u32) -> Result<SurfaceArea, NavError> {
+        let (_, tile) = self.library_tile(sub)?;
+        let poly = tile
+            .polys
+            .get(index as usize)
+            .ok_or(NavError::BadLayout("polygon index"))?;
+        SurfaceArea::from_id(poly.area())
+    }
 }
 
 /// Vertex `at` of `tile` in the library frame.

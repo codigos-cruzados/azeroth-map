@@ -79,6 +79,8 @@ pub struct DangerMask {
     rows: u32,
     /// One bit per cell, row-major from the north-west cell.
     bits: Vec<u64>,
+    /// Sorted unique area ids with known danger for this profile.
+    dangerous_areas: Vec<u32>,
 }
 
 /// Returns the faction of a hub faction.
@@ -271,6 +273,7 @@ impl RouteData {
             cols,
             rows,
             bits,
+            dangerous_areas: dangerous,
         })
     }
 }
@@ -354,5 +357,117 @@ impl DangerMask {
     pub fn count(&self) -> u32 {
         let total: u32 = self.bits.iter().map(|word| word.count_ones()).sum();
         total
+    }
+
+    /// Returns whether `area_id` is marked as known danger for this mask's profile.
+    #[must_use]
+    pub fn is_area_dangerous(&self, area_id: u32) -> bool {
+        self.dangerous_areas.binary_search(&area_id).is_ok()
+    }
+
+    /// Deterministic 64-bit fingerprint of this mask's dangerous area set and map id.
+    #[must_use]
+    pub fn fingerprint(&self) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        mix(&mut hash, &self.map_id.to_le_bytes());
+        mix(&mut hash, &self.count().to_le_bytes());
+        for &area_id in &self.dangerous_areas {
+            mix(&mut hash, &area_id.to_le_bytes());
+        }
+        hash
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DangerProfile, Faction};
+    use crate::data::RouteData;
+    use crate::grid::AreaGrid;
+    use crate::index::{AreaFileRef, FileRef, RouteIndex, hex16, hex64};
+    use crate::settings::LevelSource;
+    use crate::snapshot::{Area, HubSource, Snapshot};
+
+    #[test]
+    fn danger_mask_reports_dangerous_areas_in_o1() {
+        let mut snapshot =
+            Snapshot::parse(include_str!("../tests/fixtures/snapshot.example.json").as_bytes())
+                .expect("snapshot fixture");
+        snapshot.areas = vec![
+            Area {
+                id: 100,
+                map_id: 0,
+                parent_id: 0,
+                name: "Safe".to_owned(),
+                faction_group_mask: 0,
+                flags: [0, 0],
+                min_level: Some(1),
+                max_level: Some(10),
+                level_source: Some(LevelSource::Curated),
+                level_is_estimated: false,
+                level_from_area_id: None,
+                hub_faction: None,
+                hub_source: HubSource::None,
+                hub_from_area_id: None,
+                is_sanctuary: false,
+            },
+            Area {
+                id: 200,
+                map_id: 0,
+                parent_id: 0,
+                name: "High".to_owned(),
+                faction_group_mask: 0,
+                flags: [0, 0],
+                min_level: Some(50),
+                max_level: Some(60),
+                level_source: Some(LevelSource::Curated),
+                level_is_estimated: false,
+                level_from_area_id: None,
+                hub_faction: None,
+                hub_source: HubSource::None,
+                hub_from_area_id: None,
+                is_sanctuary: false,
+            },
+        ];
+        let mut grid = AreaGrid::new(0, 32, 32, 1, 1).expect("grid");
+        grid.set_adt(32, 32, &[200; 256]).expect("set_adt");
+        let grid_bytes = grid.encode();
+        let sha_dummy = hex64(&[0u8; 32]);
+        let index = RouteIndex {
+            generation: hex16(&[0u8; 32]),
+            build: snapshot.build.clone(),
+            curated_version: snapshot.curated_version,
+            curated_revision: snapshot.curated_revision,
+            snapshot: FileRef {
+                file: "snapshot-0000000000000000.json".to_owned(),
+                bytes: 128,
+                sha256: sha_dummy.clone(),
+            },
+            areas: vec![AreaFileRef {
+                map_id: 0,
+                file: "areas/0-0000000000000000.warg".to_owned(),
+                bytes: u64::try_from(grid_bytes.len()).expect("len"),
+                sha256: sha_dummy,
+                cells: 256,
+            }],
+        };
+        let data = RouteData::assemble(index, snapshot, vec![grid]).expect("assemble");
+        let mask = data
+            .danger_mask(
+                0,
+                &DangerProfile {
+                    faction: Faction::Alliance,
+                    level: 10,
+                    enemy_hub_warnings: true,
+                },
+            )
+            .expect("mask");
+        assert!(!mask.is_area_dangerous(100));
+        assert!(mask.is_area_dangerous(200));
     }
 }

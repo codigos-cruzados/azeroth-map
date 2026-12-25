@@ -31,6 +31,9 @@ pub mod settings;
 pub mod source;
 #[cfg(test)]
 mod testkit;
+pub mod whpa;
+#[cfg(test)]
+mod whpa_tests;
 pub mod wnav;
 pub mod world;
 #[cfg(test)]
@@ -60,6 +63,12 @@ pub use query::{
 };
 pub use settings::{NavSettings, PRODUCT_AGENT, SettingsRule};
 pub use source::{CollisionSource, IndoorSource, OffMeshLink, PaintOut, TriangleOut};
+pub use whpa::{
+    AreaLookup, BorderPortals, CrossAdtLink, EDGE_FLAG_BIDIRECTIONAL, ExtractedPortal,
+    MAX_PORTAL_SPAN_YD, NoAreaLookup, PortalLink, WHPA_VERSION, WhpaAdt, WhpaAreaRule, WhpaEdge,
+    WhpaGraph, WhpaPath, WhpaPortal, WhpaStep, append_cross_adt_links, build_adt_edges, build_whpa,
+    extract_border_portals,
+};
 pub use wnav::{WNAV_VERSION, WnavHeader, encode_wnav, read_wnav_header};
 pub use world::{
     BakedAdtSpec, Generation, NavWorld, PreparedAdt, QUERY_NODES_LARGE, QUERY_NODES_SMALL,

@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use navmesh::{
     AdtKey, BakeBox, Corridor, CostProfile, EscapeOutcome, NavError, NavQuery, PathCorner,
-    PathOutcome, QUERY_NODES_LARGE, QUERY_NODES_SMALL, RegionRule, Snap, TILE_YD, WorldPoint,
+    PathOutcome, PortalLink, QUERY_NODES_LARGE, QUERY_NODES_SMALL, RegionCost, RegionRule, Snap,
+    SurfaceArea, TILE_YD, WhpaAreaRule, WhpaGraph, WorldPoint,
 };
 
 use crate::api::Residency;
@@ -24,7 +25,7 @@ use crate::snap::{
     BackendColumn, ESCAPE_MAX_VISITED, ESCAPE_RADIUS_YD, SNAP_LEVEL_BAND_YD, SnapBackend,
     snap_point,
 };
-use crate::tilecache::{MapSlot, RequestPins, TileCache};
+use crate::tilecache::{MapSlot, RequestPins, SlotPortalCacheKey, SlotPortalLink, TileCache};
 
 /// Process-wide handle base allocator so two [`NavOracles`] scopes never issue the same handle.
 static NEXT_SCOPE_HANDLE_BASE: AtomicU64 = AtomicU64::new(1);
@@ -51,6 +52,34 @@ const CHAIN_SNAP_Z_YD: f32 = 2.0;
 /// (`QUERY_NODES_LARGE` = 65,535 nodes) instead of failing `small_pool` first.
 const LARGE_POOL_DISTANCE_YD: f64 = 800.0;
 
+/// Horizontal distance in yards above which `walk` uses the baked `WHPA` v1 hierarchical graph
+/// (single-ADT entry/exit Detour queries + in-memory HPA* A*, deferring corridor-only Detour
+/// refinement to [`NavOracle::refine_walk`]).
+pub const WHPA_DISTANCE_YD: f64 = 1_000.0;
+
+/// Horizontal inset in yards nudging a border portal position into its owning ADT for single-ADT snaps.
+const WHPA_PORTAL_INSET_YD: f32 = 0.1;
+
+/// Primary horizontal snap half-extent in yards for `WHPA` border portals.
+const WHPA_PORTAL_SNAP_XY_YD: f32 = 2.0;
+
+/// Primary vertical snap half-extent in yards for `WHPA` border portals.
+const WHPA_PORTAL_SNAP_Z_YD: f32 = 4.0;
+
+/// Fallback horizontal snap half-extent in yards for `WHPA` border portals.
+const WHPA_PORTAL_SNAP_WIDE_XY_YD: f32 = 4.0;
+
+/// Fallback vertical snap half-extent in yards for `WHPA` border portals.
+const WHPA_PORTAL_SNAP_WIDE_Z_YD: f32 = 8.0;
+
+/// Maximum portal lookahead stride during corridor-only Detour refinement (skips intermediate portal
+/// midpoints so Detour string-pulls smoothly across 3 ADTs at a time, halving on fallback).
+const WHPA_REFINE_LOOKAHEAD: usize = 3;
+
+/// Maximum number of extra adjacent border ADT loads permitted during one corridor refinement when
+/// terrain curves slightly across a corridor seam.
+const WHPA_MAX_EXTRA_BORDER_LOADS: usize = 4;
+
 /// Counters collected across one [`NavOracles`] request scope for metrics and lead checks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OracleStats {
@@ -66,6 +95,10 @@ pub struct OracleStats {
     pub adts_evicted: u32,
     /// Total truncated columns observed during XY snaps (`route.snap_truncated` count for `routerd`).
     pub snap_truncations: u32,
+    /// Number of long walk searches evaluated via the baked `WHPA` v1 hierarchical graph.
+    pub whpa_searches: u32,
+    /// Number of coarse `WHPA` walk edges refined into exact navmesh corridors.
+    pub whpa_refinements: u32,
 }
 
 /// Shared mutable state of one request scope across all maps.
@@ -93,12 +126,14 @@ impl ScopeState {
     }
 }
 
-/// Fingerprint of a [`WalkEdge`]'s corner list used to look up its cached [`Corridor`]s for `densify`.
+/// Fingerprint of a [`WalkEdge`]'s corner list used to look up its cached [`Corridor`]s or deferred
+/// `WHPA` corridor plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct EdgeKey {
     first: [u32; 3],
     last: [u32; 3],
     len: usize,
+    hash: u64,
 }
 
 impl EdgeKey {
@@ -106,18 +141,184 @@ impl EdgeKey {
     fn from_corners(corners: &[Corner]) -> Option<Self> {
         let first = corners.first()?.point;
         let last = corners.last()?.point;
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for corner in corners {
+            for bits in [
+                corner.point.x.to_bits(),
+                corner.point.y.to_bits(),
+                corner.point.z.to_bits(),
+            ] {
+                for byte in bits.to_le_bytes() {
+                    hash ^= u64::from(byte);
+                    hash = hash.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+        }
         Some(Self {
             first: [first.x.to_bits(), first.y.to_bits(), first.z.to_bits()],
             last: [last.x.to_bits(), last.y.to_bits(), last.z.to_bits()],
             len: corners.len(),
+            hash,
         })
     }
 }
 
-/// Stored corridor segments of a found walk edge (one entry for normal paths, multiple for chained
-/// fallback paths) so [`NavMeshOracle::densify`] can sample heights via `NavQuery::sample_heights`.
-struct StoredCorridor {
-    links: Vec<(Corridor, Vec<PathCorner>)>,
+/// Region rule mode recorded on a `WHPA` walk evaluation for portal caching and deferred refinement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum WhpaRegionKind {
+    /// No region restriction (`fastest`, `cheapest`, `groundOnly`).
+    None,
+    /// Dangerous areas blocked (`safer` first pass).
+    Blocked,
+    /// Dangerous areas penalized by the given factor bits (`safer` fallback pass).
+    Penalty(u32),
+}
+
+impl WhpaRegionKind {
+    /// Classifies an optional [`RegionRule`] for `WHPA` eligibility; returns `None` for purely spatial
+    /// rules that cannot classify `MCNK` area ids.
+    fn classify(region: Option<&dyn RegionRule>) -> Option<Self> {
+        let Some(rule) = region else {
+            return Some(Self::None);
+        };
+        match rule.area_mode()? {
+            RegionCost::Free => Some(Self::None),
+            RegionCost::Blocked => Some(Self::Blocked),
+            RegionCost::Penalty(factor) => Some(Self::Penalty(factor.get().to_bits())),
+        }
+    }
+}
+
+/// Horizontal margin in yards added around an ADT box when confining single-ADT `WHPA` portal
+/// queries so polygons straddling the border seam remain walkable while neighbor ADTs are blocked.
+const WHPA_ADT_BOUND_MARGIN_YD: f32 = 1.5;
+
+/// Restricts a Detour query strictly to a single ADT's bounds (plus [`WHPA_ADT_BOUND_MARGIN_YD`])
+/// while forwarding any inner [`RegionRule`], preventing warm-cache single-ADT portal queries from
+/// spilling across neighboring resident ADTs.
+struct AdtBoundedRegion<'a> {
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+    inner: Option<&'a dyn RegionRule>,
+}
+
+impl<'a> AdtBoundedRegion<'a> {
+    fn new(adt: AdtKey, inner: Option<&'a dyn RegionRule>) -> Self {
+        let bounds = adt.bounds();
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "ADT bounds in frame F fit cleanly in f32"
+        )]
+        Self {
+            min_x: bounds.min_x as f32 - WHPA_ADT_BOUND_MARGIN_YD,
+            max_x: bounds.max_x as f32 + WHPA_ADT_BOUND_MARGIN_YD,
+            min_y: bounds.min_y as f32 - WHPA_ADT_BOUND_MARGIN_YD,
+            max_y: bounds.max_y as f32 + WHPA_ADT_BOUND_MARGIN_YD,
+            inner,
+        }
+    }
+}
+
+impl RegionRule for AdtBoundedRegion<'_> {
+    fn rule(&self, centroid: WorldPoint) -> RegionCost {
+        if centroid.x < self.min_x
+            || centroid.x > self.max_x
+            || centroid.y < self.min_y
+            || centroid.y > self.max_y
+        {
+            return RegionCost::Blocked;
+        }
+        self.inner.map_or(RegionCost::Free, |r| r.rule(centroid))
+    }
+}
+
+/// Restricts corridor Detour refinement strictly to the 64x64 bitset of allowed corridor ADTs in
+/// `O(1)` time (512 bytes on the stack), preventing warm-cache refinement from wandering into
+/// unrelated resident tiles.
+struct CorridorAdtRegion<'a> {
+    allowed: [u64; 64],
+    inner: Option<&'a dyn RegionRule>,
+}
+
+impl<'a> CorridorAdtRegion<'a> {
+    fn new(adts: &[AdtKey], inner: Option<&'a dyn RegionRule>) -> Self {
+        let mut allowed = [0u64; 64];
+        for &adt in adts {
+            allowed[usize::from(adt.ay)] |= 1u64 << adt.ax;
+        }
+        Self { allowed, inner }
+    }
+}
+
+impl RegionRule for CorridorAdtRegion<'_> {
+    fn rule(&self, centroid: WorldPoint) -> RegionCost {
+        let Ok(adt) = AdtKey::containing(f64::from(centroid.x), f64::from(centroid.y)) else {
+            return RegionCost::Blocked;
+        };
+        if (self.allowed[usize::from(adt.ay)] & (1u64 << adt.ax)) == 0 {
+            return RegionCost::Blocked;
+        }
+        self.inner.map_or(RegionCost::Free, |r| r.rule(centroid))
+    }
+}
+
+/// Bridges an area-capable [`RegionRule`] (such as `DangerRegion`) to [`WhpaAreaRule`].
+struct RegionAreaAdapter<'a>(&'a dyn RegionRule);
+
+impl WhpaAreaRule for RegionAreaAdapter<'_> {
+    fn area_cost(&self, area_id: u32) -> RegionCost {
+        self.0.area_cost(area_id).unwrap_or(RegionCost::Free)
+    }
+}
+
+/// Cached single-ADT connection between a start/end point and one portal of its ADT.
+#[derive(Clone, Copy, Debug)]
+struct EndpointPortalLink {
+    portal_id: u32,
+    cost: f32,
+    duration_s: f64,
+    length_yd: f64,
+}
+
+/// Cache key for single-ADT entry/exit portal links inside one request scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct EndpointCacheKey {
+    handle: u64,
+    point_bits: [u32; 3],
+    adt: AdtKey,
+    cost_fp: u64,
+    region: WhpaRegionKind,
+}
+
+/// One waypoint along a deferred `WHPA` corridor plan awaiting Detour refinement.
+#[derive(Clone, Copy, Debug)]
+struct RefineWaypoint {
+    pos: WorldPoint,
+    enter_adt: AdtKey,
+    portal_adt: AdtKey,
+    area: SurfaceArea,
+    is_endpoint: bool,
+}
+
+/// Deferred `WHPA` corridor plan stored by [`NavMeshOracle::walk`] and refined on demand by
+/// [`NavMeshOracle::refine_walk`] for the winning route only.
+#[derive(Clone, Debug)]
+struct WhpaCorridorPlan {
+    waypoints: Vec<RefineWaypoint>,
+    corridor_adts: Vec<AdtKey>,
+    region_kind: WhpaRegionKind,
+    tiles_missing: bool,
+}
+
+/// Stored corridor data of a found walk edge: either refined Detour [`Corridor`]s for `densify` or a
+/// deferred `WHPA` corridor plan awaiting [`NavOracle::refine_walk`].
+enum StoredCorridor {
+    Detailed {
+        links: Vec<(Corridor, Vec<PathCorner>)>,
+    },
+    Whpa(WhpaCorridorPlan),
 }
 
 /// Converts a `navmesh::PathCorner` to a `router::oracle::Corner` field by field.
@@ -338,6 +539,8 @@ pub struct NavMeshOracle<'a> {
     scope: Rc<RefCell<ScopeState>>,
     handles: HashMap<u64, Snap>,
     corridors: HashMap<EdgeKey, StoredCorridor>,
+    whpa_entries: HashMap<EndpointCacheKey, Vec<EndpointPortalLink>>,
+    whpa_exits: HashMap<EndpointCacheKey, Vec<EndpointPortalLink>>,
 }
 
 impl<'a> NavMeshOracle<'a> {
@@ -367,6 +570,8 @@ impl<'a> NavMeshOracle<'a> {
             scope,
             handles: HashMap::new(),
             corridors: HashMap::new(),
+            whpa_entries: HashMap::new(),
+            whpa_exits: HashMap::new(),
         }
     }
 
@@ -479,7 +684,7 @@ impl<'a> NavMeshOracle<'a> {
         let (duration_s, _) = self.model.walk_duration(&router_corners);
         if let Some(key) = EdgeKey::from_corners(&router_corners) {
             self.corridors
-                .insert(key, StoredCorridor { links: corridors });
+                .insert(key, StoredCorridor::Detailed { links: corridors });
         }
         WalkOutcome::Found(WalkEdge {
             corners: router_corners,
@@ -697,6 +902,1024 @@ impl<'a> NavMeshOracle<'a> {
             }
         }
     }
+
+    /// Resolves `from` and `to` handles, loading only their endpoint ADTs (never intermediate tiles).
+    fn resolve_endpoint_snaps(
+        &mut self,
+        from: &SnappedPoint,
+        to: &SnappedPoint,
+        cost: &CostProfile,
+        tiles_missing: &mut bool,
+    ) -> Result<Option<(Snap, Snap)>, OracleError> {
+        loop {
+            self.check_deadline()?;
+            let step = {
+                let world = self.slot.read_world();
+                let mut query = world.query(self.small_pool)?;
+                {
+                    let mut scope = self.scope.borrow_mut();
+                    scope.stats.queries_created = scope.stats.queries_created.saturating_add(1);
+                }
+                let from_res = resolve_snap_in_query(
+                    &self.slot,
+                    &mut self.handles,
+                    from,
+                    cost,
+                    &world,
+                    &mut query,
+                )?;
+                let from_snap = match from_res {
+                    ResolveSnap::Ready(s) => s,
+                    ResolveSnap::NeedAdts(adts) => {
+                        drop(query);
+                        drop(world);
+                        let batch = self.load_adts(&adts, false)?;
+                        *tiles_missing |= batch.tiles_missing;
+                        continue;
+                    }
+                    ResolveSnap::Absent => return Ok(None),
+                };
+                match resolve_snap_in_query(
+                    &self.slot,
+                    &mut self.handles,
+                    to,
+                    cost,
+                    &world,
+                    &mut query,
+                )? {
+                    ResolveSnap::Ready(to_snap) => Ok((from_snap, to_snap)),
+                    ResolveSnap::NeedAdts(adts) => Err(adts),
+                    ResolveSnap::Absent => return Ok(None),
+                }
+            };
+            match step {
+                Ok(pair) => return Ok(Some(pair)),
+                Err(adts) => {
+                    let batch = self.load_adts(&adts, false)?;
+                    *tiles_missing |= batch.tiles_missing;
+                }
+            }
+        }
+    }
+
+    /// Computes (or retrieves from the per-scope cache) single-ADT portal links between `endpoint`
+    /// and every portal of `adt` sharing `endpoint.island`. Never loads neighboring ADTs.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "single-ADT endpoint portal builder taking endpoint, ADT, direction, profile and region"
+    )]
+    fn endpoint_portal_links(
+        &mut self,
+        sp: &SnappedPoint,
+        snap: &Snap,
+        adt: AdtKey,
+        is_entry: bool,
+        cost: &CostProfile,
+        region: Option<&dyn RegionRule>,
+        region_kind: WhpaRegionKind,
+    ) -> Result<Vec<EndpointPortalLink>, OracleError> {
+        let cache_key = EndpointCacheKey {
+            handle: sp.handle,
+            point_bits: [
+                snap.point.x.to_bits(),
+                snap.point.y.to_bits(),
+                snap.point.z.to_bits(),
+            ],
+            adt,
+            cost_fp: cost.fingerprint(),
+            region: region_kind,
+        };
+        let cache = if is_entry {
+            &self.whpa_entries
+        } else {
+            &self.whpa_exits
+        };
+        if let Some(cached) = cache.get(&cache_key) {
+            return Ok(cached.clone());
+        }
+
+        // Reuse cross-request generation-scoped portal links for region-free or fingerprinted region rules.
+        let slot_region_fp = match region {
+            None => Some(0_u64),
+            Some(rule) => rule.region_fingerprint(),
+        };
+        let slot_key = slot_region_fp.map(|region_fp| SlotPortalCacheKey {
+            point_bits: cache_key.point_bits,
+            adt,
+            is_entry,
+            cost_fp: cache_key.cost_fp,
+            remount_fp: self.model.remount_fingerprint(),
+            region_fp,
+        });
+        if let Some(sk) = slot_key {
+            if let Some(slot_cached) = self.slot.cached_portal_links(&sk) {
+                let links: Vec<EndpointPortalLink> = slot_cached
+                    .into_iter()
+                    .map(|l| EndpointPortalLink {
+                        portal_id: l.portal_id,
+                        cost: l.cost,
+                        duration_s: l.duration_s,
+                        length_yd: l.length_yd,
+                    })
+                    .collect();
+                let cache_mut = if is_entry {
+                    &mut self.whpa_entries
+                } else {
+                    &mut self.whpa_exits
+                };
+                cache_mut.insert(cache_key, links.clone());
+                return Ok(links);
+            }
+        }
+
+        let Some(whpa) = self.slot.whpa() else {
+            return Ok(Vec::new());
+        };
+        let portal_ids: Vec<u32> = whpa
+            .adt_portals(adt)
+            .iter()
+            .copied()
+            .filter(|&pid| whpa.portal(pid).is_some_and(|p| p.island == snap.island))
+            .collect();
+        if portal_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let links = self.query_endpoint_portals(
+            snap,
+            adt,
+            &portal_ids,
+            is_entry,
+            cost,
+            region,
+            self.small_pool,
+        )?;
+        if let Some(sk) = slot_key {
+            let to_store: Vec<SlotPortalLink> = links
+                .iter()
+                .map(|l| SlotPortalLink {
+                    portal_id: l.portal_id,
+                    cost: l.cost,
+                    duration_s: l.duration_s,
+                    length_yd: l.length_yd,
+                })
+                .collect();
+            self.slot.store_portal_links(sk, to_store);
+        }
+        let cache_mut = if is_entry {
+            &mut self.whpa_entries
+        } else {
+            &mut self.whpa_exits
+        };
+        cache_mut.insert(cache_key, links.clone());
+        Ok(links)
+    }
+
+    /// Runs single-ADT Detour path queries between `endpoint` and each portal in `portal_ids`,
+    /// bounded strictly to `adt` via [`AdtBoundedRegion`] so warm-cache queries never spill into
+    /// neighboring ADTs. Escalates to `large_pool` only when `small_pool` yields zero links on a
+    /// dense city ADT.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal single-ADT Detour portal query runner"
+    )]
+    fn query_endpoint_portals(
+        &self,
+        endpoint: &Snap,
+        adt: AdtKey,
+        portal_ids: &[u32],
+        is_entry: bool,
+        cost: &CostProfile,
+        region: Option<&dyn RegionRule>,
+        pool_size: usize,
+    ) -> Result<Vec<EndpointPortalLink>, OracleError> {
+        self.check_deadline()?;
+        let Some(whpa) = self.slot.whpa() else {
+            return Ok(Vec::new());
+        };
+        let bounded = AdtBoundedRegion::new(adt, region);
+        let bounded_ref: &dyn RegionRule = &bounded;
+        let world = self.slot.read_world();
+        let mut query = world.query(pool_size)?;
+        {
+            let mut scope = self.scope.borrow_mut();
+            scope.stats.queries_created = scope.stats.queries_created.saturating_add(1);
+        }
+
+        let mut links = Vec::with_capacity(portal_ids.len());
+        let mut retry_large: Vec<u32> = Vec::new();
+
+        for &portal_id in portal_ids {
+            let Some(portal) = whpa.portal(portal_id) else {
+                continue;
+            };
+            let Some(portal_snap) = snap_portal_in_adt(&mut query, portal.pos, adt, cost, region)?
+            else {
+                continue;
+            };
+            if portal_snap.island != endpoint.island {
+                continue;
+            }
+            let (start_s, end_s) = if is_entry {
+                (endpoint, &portal_snap)
+            } else {
+                (&portal_snap, endpoint)
+            };
+            match query.path(start_s, end_s, cost, Some(bounded_ref))? {
+                PathOutcome::Complete {
+                    corners,
+                    cost: path_cost,
+                    length_yd,
+                    ..
+                } => {
+                    let router_corners: Vec<Corner> =
+                        corners.iter().map(to_router_corner).collect();
+                    let (duration_s, _) = self.model.walk_duration(&router_corners);
+                    links.push(EndpointPortalLink {
+                        portal_id,
+                        cost: path_cost,
+                        duration_s,
+                        length_yd: f64::from(length_yd),
+                    });
+                }
+                PathOutcome::Incomplete {
+                    out_of_nodes: true, ..
+                } if pool_size < self.large_pool => {
+                    retry_large.push(portal_id);
+                }
+                PathOutcome::NeedAdts(_) | PathOutcome::Incomplete { .. } => {}
+            }
+        }
+        drop(query);
+        drop(world);
+
+        // Retry portals that exhausted small_pool inside this single ADT (still bounded to `adt` by
+        // `AdtBoundedRegion` so warm-cache queries never spill across neighbors).
+        if !retry_large.is_empty() && pool_size < self.large_pool {
+            let more = self.query_endpoint_portals(
+                endpoint,
+                adt,
+                &retry_large,
+                is_entry,
+                cost,
+                region,
+                self.large_pool,
+            )?;
+            links.extend(more);
+        }
+        Ok(links)
+    }
+
+    /// Attempts to answer a long walk (`distance_2d > WHPA_DISTANCE_YD`) via the baked `WHPA` v1
+    /// graph without loading any intermediate corridor tiles. Returns `Ok(None)` when the caller
+    /// should fall back to flat Detour.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "cohesive WHPA macro walk pipeline: endpoint snaps, single-ADT portals, HPA* search and coarse edge assembly"
+    )]
+    fn try_walk_whpa(
+        &mut self,
+        from: &SnappedPoint,
+        to: &SnappedPoint,
+        cost: &CostProfile,
+        region: Option<&dyn RegionRule>,
+        region_kind: WhpaRegionKind,
+    ) -> Result<Option<WalkOutcome>, OracleError> {
+        let mut tiles_missing = false;
+        let Some((from_snap, to_snap)) =
+            self.resolve_endpoint_snaps(from, to, cost, &mut tiles_missing)?
+        else {
+            return Ok(Some(WalkOutcome::Absent { closest: None }));
+        };
+        if from_snap.island != to_snap.island {
+            return Ok(Some(WalkOutcome::Absent {
+                closest: Some(from_snap.point),
+            }));
+        }
+
+        let (from_adt, to_adt, missing_endpoints) = {
+            let Some(whpa) = self.slot.whpa() else {
+                return Ok(None);
+            };
+            let world = self.slot.read_world();
+            let Some(f_adt) = pick_portal_adt(whpa, &world, from_snap.point, from_snap.island)
+            else {
+                return Ok(None);
+            };
+            let Some(t_adt) = pick_portal_adt(whpa, &world, to_snap.point, to_snap.island) else {
+                return Ok(None);
+            };
+            let mut missing = Vec::new();
+            for adt in [f_adt, t_adt] {
+                if !world.is_resident(adt)
+                    && !self.slot.is_unloadable(adt)
+                    && !missing.contains(&adt)
+                {
+                    missing.push(adt);
+                }
+            }
+            (f_adt, t_adt, missing)
+        };
+        if !missing_endpoints.is_empty() {
+            let batch = self.load_adts(&missing_endpoints, false)?;
+            tiles_missing |= batch.tiles_missing;
+        }
+        // Pin endpoint ADTs transiently during portal queries so neither evicts the other.
+        let _ = self.pin_resident(&[from_adt, to_adt]);
+
+        let entries = self.endpoint_portal_links(
+            from,
+            &from_snap,
+            from_adt,
+            true,
+            cost,
+            region,
+            region_kind,
+        )?;
+        let exits =
+            self.endpoint_portal_links(to, &to_snap, to_adt, false, cost, region, region_kind)?;
+        if entries.is_empty() || exits.is_empty() {
+            if region_kind == WhpaRegionKind::Blocked {
+                return Ok(Some(WalkOutcome::Absent {
+                    closest: Some(from_snap.point),
+                }));
+            }
+            return Ok(None);
+        }
+
+        let entry_links: Vec<PortalLink> = entries
+            .iter()
+            .map(|e| PortalLink {
+                portal_id: e.portal_id,
+                cost: e.cost,
+            })
+            .collect();
+        let exit_links: Vec<PortalLink> = exits
+            .iter()
+            .map(|e| PortalLink {
+                portal_id: e.portal_id,
+                cost: e.cost,
+            })
+            .collect();
+
+        let adapter = region.map(RegionAreaAdapter);
+        let area_rule: Option<&dyn WhpaAreaRule> = adapter.as_ref().map(|a| a as &dyn WhpaAreaRule);
+
+        let search_result = {
+            let Some(whpa) = self.slot.whpa() else {
+                return Ok(None);
+            };
+            {
+                let mut scope = self.scope.borrow_mut();
+                scope.stats.whpa_searches = scope.stats.whpa_searches.saturating_add(1);
+            }
+            let Some(whpa_path) =
+                whpa.search(&entry_links, &exit_links, to_snap.point, cost, area_rule)
+            else {
+                return if region_kind == WhpaRegionKind::Blocked {
+                    Ok(Some(WalkOutcome::Absent {
+                        closest: Some(from_snap.point),
+                    }))
+                } else {
+                    Ok(None)
+                };
+            };
+            build_coarse_whpa_result(
+                whpa,
+                &whpa_path,
+                &from_snap,
+                &to_snap,
+                from_adt,
+                to_adt,
+                &entries,
+                &exits,
+                cost,
+                self.model.ground_speed(),
+                region_kind,
+                tiles_missing,
+            )
+        };
+
+        let Some((coarse_edge, plan)) = search_result else {
+            return Ok(None);
+        };
+        if let Some(key) = EdgeKey::from_corners(&coarse_edge.corners) {
+            self.corridors.insert(key, StoredCorridor::Whpa(plan));
+        }
+        Ok(Some(WalkOutcome::Found(coarse_edge)))
+    }
+
+    /// Refines a [`WhpaCorridorPlan`] across its corridor ADTs into exact Detour corners and
+    /// [`Corridor`]s, returning the refined [`WalkEdge`].
+    #[allow(
+        clippy::too_many_lines,
+        reason = "cohesive corridor-only Detour refinement reusing one large query across chunks"
+    )]
+    fn refine_whpa_plan(
+        &mut self,
+        plan: &WhpaCorridorPlan,
+        cost: &CostProfile,
+        blocked: Option<&dyn RegionRule>,
+        penalty: Option<&dyn RegionRule>,
+    ) -> Result<WalkEdge, OracleError> {
+        self.check_deadline()?;
+        self.scope.borrow_mut().pins.release_transient();
+
+        let active_region = match plan.region_kind {
+            WhpaRegionKind::None => None,
+            WhpaRegionKind::Blocked => blocked,
+            WhpaRegionKind::Penalty(_) => penalty,
+        };
+        let blocked_fallback_penalty = if plan.region_kind == WhpaRegionKind::Blocked {
+            penalty
+        } else {
+            None
+        };
+
+        let mut tiles_missing = plan.tiles_missing;
+        let (missing_corridor, resident_corridor) = {
+            let world = self.slot.read_world();
+            let mut missing = Vec::new();
+            let mut resident = Vec::new();
+            for &adt in &plan.corridor_adts {
+                if world.is_resident(adt) {
+                    resident.push(adt);
+                } else if self.slot.is_unloadable(adt) {
+                    tiles_missing = true;
+                } else {
+                    missing.push(adt);
+                }
+            }
+            (missing, resident)
+        };
+
+        let mut windowed = false;
+        if !missing_corridor.is_empty() {
+            match self.load_adts(&missing_corridor, false) {
+                Ok(batch) => {
+                    tiles_missing |= batch.tiles_missing;
+                }
+                Err(OracleError::PinCapExceeded) => {
+                    self.scope.borrow_mut().pins.release_transient();
+                    windowed = true;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if !windowed
+            && !resident_corridor.is_empty()
+            && self.pin_resident(&resident_corridor).is_err()
+        {
+            self.scope.borrow_mut().pins.release_transient();
+            windowed = true;
+        }
+
+        let mut acc_corners: Vec<PathCorner> = Vec::new();
+        let mut acc_corridors: Vec<(Corridor, Vec<PathCorner>)> = Vec::new();
+        let mut idx: usize = 0;
+        let last_wp = plan.waypoints.len().saturating_sub(1);
+        let mut extra_border_loads: usize = 0;
+        let mut allowed_adts = plan.corridor_adts.clone();
+
+        while idx < last_wp {
+            self.check_deadline()?;
+            if windowed {
+                let step_adts = windowed_step_adts(&plan.waypoints[idx + 1]);
+                self.scope.borrow_mut().pins.release_transient();
+                match self.load_adts(&step_adts, false) {
+                    Ok(batch) => {
+                        tiles_missing |= batch.tiles_missing;
+                    }
+                    Err(OracleError::PinCapExceeded) => {
+                        tiles_missing = true;
+                        append_straight_waypoint(
+                            &mut acc_corners,
+                            &plan.waypoints[idx],
+                            &plan.waypoints[idx + 1],
+                        );
+                        idx += 1;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+
+            let pending_border = {
+                let corridor_region = CorridorAdtRegion::new(&allowed_adts, active_region);
+                let corridor_region_ref: &dyn RegionRule = &corridor_region;
+                let penalty_corridor = blocked_fallback_penalty
+                    .map(|pen| CorridorAdtRegion::new(&allowed_adts, Some(pen)));
+                let penalty_corridor_ref = penalty_corridor.as_ref().map(|r| r as &dyn RegionRule);
+                let world = self.slot.read_world();
+                let mut query = world.query(self.large_pool)?;
+                {
+                    let mut scope = self.scope.borrow_mut();
+                    scope.stats.queries_created = scope.stats.queries_created.saturating_add(1);
+                }
+                let mut cur_snap: Option<Snap> = None;
+                let mut need_load: Option<Vec<AdtKey>> = None;
+
+                while idx < last_wp {
+                    self.check_deadline()?;
+                    let max_stride = if windowed {
+                        1
+                    } else {
+                        WHPA_REFINE_LOOKAHEAD.min(last_wp - idx)
+                    };
+                    match refine_step_in_query(
+                        &self.slot,
+                        &mut query,
+                        &plan.waypoints,
+                        idx,
+                        max_stride,
+                        &mut cur_snap,
+                        cost,
+                        Some(corridor_region_ref),
+                        penalty_corridor_ref,
+                    )? {
+                        RefineStepOutcome::Advanced {
+                            next_idx,
+                            corners,
+                            corridor,
+                        } => {
+                            append_path_corners(&mut acc_corners, &corners);
+                            acc_corridors.push((corridor, corners));
+                            idx = next_idx;
+                            if windowed {
+                                break;
+                            }
+                        }
+                        RefineStepOutcome::NeedBorderAdts(adts)
+                            if !windowed
+                                && extra_border_loads < WHPA_MAX_EXTRA_BORDER_LOADS
+                                && adts.len() <= 2 =>
+                        {
+                            need_load = Some(adts);
+                            break;
+                        }
+                        RefineStepOutcome::NeedBorderAdts(_)
+                        | RefineStepOutcome::StraightFallback => {
+                            tiles_missing = true;
+                            append_straight_waypoint(
+                                &mut acc_corners,
+                                &plan.waypoints[idx],
+                                &plan.waypoints[idx + 1],
+                            );
+                            cur_snap = None;
+                            idx += 1;
+                            if windowed {
+                                break;
+                            }
+                        }
+                    }
+                }
+                need_load
+            };
+
+            if let Some(adts) = pending_border {
+                extra_border_loads += 1;
+                for &adt in &adts {
+                    if !allowed_adts.contains(&adt) {
+                        allowed_adts.push(adt);
+                    }
+                }
+                match self.load_adts(&adts, false) {
+                    Ok(batch) => {
+                        tiles_missing |= batch.tiles_missing;
+                    }
+                    Err(OracleError::PinCapExceeded) => {
+                        tiles_missing = true;
+                        append_straight_waypoint(
+                            &mut acc_corners,
+                            &plan.waypoints[idx],
+                            &plan.waypoints[idx + 1],
+                        );
+                        idx += 1;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        let length_yd: f64 = acc_corners
+            .windows(2)
+            .map(|pair| distance_3d(pair[0].point, pair[1].point))
+            .sum();
+        let router_corners: Vec<Corner> = acc_corners.iter().map(to_router_corner).collect();
+        let (duration_s, _) = self.model.walk_duration(&router_corners);
+        if let Some(key) = EdgeKey::from_corners(&router_corners) {
+            self.corridors.insert(
+                key,
+                StoredCorridor::Detailed {
+                    links: acc_corridors,
+                },
+            );
+        }
+        {
+            let mut scope = self.scope.borrow_mut();
+            scope.stats.whpa_refinements = scope.stats.whpa_refinements.saturating_add(1);
+        }
+        Ok(WalkEdge {
+            corners: router_corners,
+            duration_s,
+            length_yd,
+            approximate: None,
+            tiles_missing,
+        })
+    }
+}
+
+/// Outcome of one lookahead refinement step inside a read-locked `NavQuery`.
+enum RefineStepOutcome {
+    Advanced {
+        next_idx: usize,
+        corners: Vec<PathCorner>,
+        corridor: Corridor,
+    },
+    NeedBorderAdts(Vec<AdtKey>),
+    StraightFallback,
+}
+
+/// Nudges a border portal position slightly inside `adt` so single-ADT snaps land reliably inside `adt`.
+fn inset_portal_into_adt(pos: WorldPoint, adt: AdtKey) -> WorldPoint {
+    let bounds = adt.bounds();
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "ADT bounds in frame F fit cleanly in f32"
+    )]
+    let (min_x, max_x, min_y, max_y) = (
+        bounds.min_x as f32,
+        bounds.max_x as f32,
+        bounds.min_y as f32,
+        bounds.max_y as f32,
+    );
+    let x = if (pos.x - min_x).abs() <= WHPA_PORTAL_INSET_YD {
+        min_x + WHPA_PORTAL_INSET_YD
+    } else if (pos.x - max_x).abs() <= WHPA_PORTAL_INSET_YD {
+        max_x - WHPA_PORTAL_INSET_YD
+    } else {
+        pos.x
+    };
+    let y = if (pos.y - min_y).abs() <= WHPA_PORTAL_INSET_YD {
+        min_y + WHPA_PORTAL_INSET_YD
+    } else if (pos.y - max_y).abs() <= WHPA_PORTAL_INSET_YD {
+        max_y - WHPA_PORTAL_INSET_YD
+    } else {
+        pos.y
+    };
+    WorldPoint { x, y, z: pos.z }
+}
+
+/// Snaps a border portal inside `adt` using the same inset and tolerance as `WHPA` edge baking.
+fn snap_portal_in_adt(
+    query: &mut NavQuery<'_>,
+    pos: WorldPoint,
+    adt: AdtKey,
+    cost: &CostProfile,
+    region: Option<&dyn RegionRule>,
+) -> Result<Option<Snap>, OracleError> {
+    let inset = inset_portal_into_adt(pos, adt);
+    if let Some(snap) = query.snap(
+        inset,
+        WHPA_PORTAL_SNAP_XY_YD,
+        WHPA_PORTAL_SNAP_Z_YD,
+        cost,
+        region,
+    )? {
+        return Ok(Some(snap));
+    }
+    Ok(query.snap(
+        inset,
+        WHPA_PORTAL_SNAP_WIDE_XY_YD,
+        WHPA_PORTAL_SNAP_WIDE_Z_YD,
+        cost,
+        region,
+    )?)
+}
+
+/// Picks the ADT owning `point` that has at least one `WHPA` portal on `island`.
+fn pick_portal_adt(
+    whpa: &WhpaGraph,
+    world: &navmesh::NavWorld,
+    point: WorldPoint,
+    island: u32,
+) -> Option<AdtKey> {
+    let has_island_portal = |adt: AdtKey| -> bool {
+        whpa.adt_portals(adt)
+            .iter()
+            .any(|&pid| whpa.portal(pid).is_some_and(|p| p.island == island))
+    };
+    if let Ok(primary) = AdtKey::containing(f64::from(point.x), f64::from(point.y)) {
+        if has_island_portal(primary) {
+            return Some(primary);
+        }
+    }
+    let box_near = BakeBox {
+        min_x: f64::from(point.x) - f64::from(WHPA_PORTAL_SNAP_XY_YD),
+        min_y: f64::from(point.y) - f64::from(WHPA_PORTAL_SNAP_XY_YD),
+        max_x: f64::from(point.x) + f64::from(WHPA_PORTAL_SNAP_XY_YD),
+        max_y: f64::from(point.y) + f64::from(WHPA_PORTAL_SNAP_XY_YD),
+    };
+    world
+        .adts_in_box(&box_near)
+        .into_iter()
+        .find(|&adt| has_island_portal(adt))
+}
+
+/// Returns the ADT owning `portal` for single-ADT snaps and windowed refinement: `enter_adt`
+/// for border portals shared with `enter_adt`, or `portal.adt_a` for cross-ADT links whose
+/// destination portal resides in a different ADT than `edge.adt`.
+fn portal_owner_adt(enter_adt: AdtKey, portal: &navmesh::WhpaPortal) -> AdtKey {
+    if enter_adt == portal.adt_a || enter_adt == portal.adt_b {
+        enter_adt
+    } else {
+        portal.adt_a
+    }
+}
+
+/// Returns the distinct ADTs required to refine one windowed step entering `next_wp` (one ADT for
+/// intra-ADT steps; both `[enter_adt, portal_adt]` for cross-ADT elevator link steps).
+fn windowed_step_adts(next_wp: &RefineWaypoint) -> Vec<AdtKey> {
+    if next_wp.portal_adt == next_wp.enter_adt {
+        vec![next_wp.enter_adt]
+    } else {
+        vec![next_wp.enter_adt, next_wp.portal_adt]
+    }
+}
+
+/// Pushes `adt` into `list` only when not already present.
+fn push_unique_adt(list: &mut Vec<AdtKey>, adt: AdtKey) {
+    if !list.contains(&adt) {
+        list.push(adt);
+    }
+}
+
+/// Builds the coarse [`WalkEdge`] and deferred [`WhpaCorridorPlan`] from a [`navmesh::WhpaPath`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure builder assembling coarse walk edge and corridor plan from a WHPA path"
+)]
+fn build_coarse_whpa_result(
+    whpa: &WhpaGraph,
+    whpa_path: &navmesh::WhpaPath,
+    from_snap: &Snap,
+    to_snap: &Snap,
+    from_adt: AdtKey,
+    to_adt: AdtKey,
+    entries: &[EndpointPortalLink],
+    exits: &[EndpointPortalLink],
+    cost: &CostProfile,
+    ground_speed: f64,
+    region_kind: WhpaRegionKind,
+    tiles_missing: bool,
+) -> Option<(WalkEdge, WhpaCorridorPlan)> {
+    let first_step = whpa_path.steps.first()?;
+    let last_step = whpa_path.steps.last()?;
+    let chosen_entry = entries
+        .iter()
+        .find(|e| e.portal_id == first_step.portal_id)?;
+    let chosen_exit = exits.iter().find(|e| e.portal_id == last_step.portal_id)?;
+
+    let mut duration_s = chosen_entry.duration_s + chosen_exit.duration_s;
+    let mut length_yd = chosen_entry.length_yd + chosen_exit.length_yd;
+    for step in &whpa_path.steps {
+        if let Some(edge_idx) = step.via_edge {
+            let unpenalized = whpa.edge_cost(edge_idx, cost, None)?;
+            duration_s += f64::from(unpenalized) / ground_speed;
+            if let Some(edge) = whpa.edge(edge_idx) {
+                length_yd +=
+                    f64::from(edge.ground_yd) + f64::from(edge.steep_yd) + f64::from(edge.swim_yd);
+            }
+        }
+    }
+
+    let mut corners = Vec::with_capacity(whpa_path.steps.len() + 2);
+    corners.push(Corner {
+        point: from_snap.point,
+        area: from_snap.area,
+        indoor: from_snap.indoor,
+        link_id: None,
+    });
+    let mut waypoints = Vec::with_capacity(whpa_path.steps.len() + 2);
+    waypoints.push(RefineWaypoint {
+        pos: from_snap.point,
+        enter_adt: from_adt,
+        portal_adt: from_adt,
+        area: from_snap.area,
+        is_endpoint: true,
+    });
+
+    let mut corridor_adts = Vec::with_capacity(whpa_path.corridor_adts.len() + 2);
+    corridor_adts.push(from_adt);
+    for &adt in &whpa_path.corridor_adts {
+        push_unique_adt(&mut corridor_adts, adt);
+    }
+    push_unique_adt(&mut corridor_adts, to_adt);
+
+    for step in &whpa_path.steps {
+        let portal = whpa.portal(step.portal_id)?;
+        let enter_adt = step.via_adt.unwrap_or(from_adt);
+        let portal_adt = portal_owner_adt(enter_adt, portal);
+        push_unique_adt(&mut corridor_adts, portal_adt);
+        if corners
+            .last()
+            .is_none_or(|prev| !points_bit_eq(prev.point, portal.pos))
+        {
+            corners.push(Corner {
+                point: portal.pos,
+                area: portal.area,
+                indoor: false,
+                link_id: None,
+            });
+        }
+        waypoints.push(RefineWaypoint {
+            pos: portal.pos,
+            enter_adt,
+            portal_adt,
+            area: portal.area,
+            is_endpoint: false,
+        });
+    }
+
+    if corners
+        .last()
+        .is_none_or(|prev| !points_bit_eq(prev.point, to_snap.point))
+    {
+        corners.push(Corner {
+            point: to_snap.point,
+            area: to_snap.area,
+            indoor: to_snap.indoor,
+            link_id: None,
+        });
+    }
+    waypoints.push(RefineWaypoint {
+        pos: to_snap.point,
+        enter_adt: to_adt,
+        portal_adt: to_adt,
+        area: to_snap.area,
+        is_endpoint: true,
+    });
+
+    let coarse_edge = WalkEdge {
+        corners,
+        duration_s,
+        length_yd,
+        approximate: None,
+        tiles_missing,
+    };
+    let plan = WhpaCorridorPlan {
+        waypoints,
+        corridor_adts,
+        region_kind,
+        tiles_missing,
+    };
+    Some((coarse_edge, plan))
+}
+
+/// Snaps a refinement waypoint inside `query`, falling back to relaxed radii when needed.
+fn snap_refine_waypoint(
+    query: &mut NavQuery<'_>,
+    wp: &RefineWaypoint,
+    inset_for_single_adt: bool,
+    cost: &CostProfile,
+    region: Option<&dyn RegionRule>,
+) -> Result<Option<Snap>, OracleError> {
+    if wp.is_endpoint {
+        if let Some(snap) = query.snap(wp.pos, RESNAP_XY_YD, RESNAP_Z_YD, cost, region)? {
+            return Ok(Some(snap));
+        }
+        return Ok(query.snap(
+            wp.pos,
+            WHPA_PORTAL_SNAP_XY_YD,
+            WHPA_PORTAL_SNAP_Z_YD,
+            cost,
+            None,
+        )?);
+    }
+    if inset_for_single_adt {
+        return snap_portal_in_adt(query, wp.pos, wp.portal_adt, cost, region);
+    }
+    if let Some(snap) = query.snap(
+        wp.pos,
+        WHPA_PORTAL_SNAP_XY_YD,
+        WHPA_PORTAL_SNAP_Z_YD,
+        cost,
+        region,
+    )? {
+        return Ok(Some(snap));
+    }
+    snap_portal_in_adt(query, wp.pos, wp.portal_adt, cost, region)
+}
+
+/// Executes one lookahead corridor refinement step from `waypoints[idx]`, shrinking stride from
+/// `max_stride` down to `1` if a multi-ADT jump hits an unloaded tile or incomplete search.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "single lookahead corridor step over a read-locked query"
+)]
+fn refine_step_in_query(
+    slot: &MapSlot,
+    query: &mut NavQuery<'_>,
+    waypoints: &[RefineWaypoint],
+    idx: usize,
+    max_stride: usize,
+    cur_snap: &mut Option<Snap>,
+    cost: &CostProfile,
+    region: Option<&dyn RegionRule>,
+    blocked_fallback_penalty: Option<&dyn RegionRule>,
+) -> Result<RefineStepOutcome, OracleError> {
+    if cur_snap.is_none() {
+        let start_wp = &waypoints[idx];
+        let inset_adt = waypoints[idx + 1].enter_adt;
+        let start_with_adt = RefineWaypoint {
+            enter_adt: inset_adt,
+            portal_adt: inset_adt,
+            ..*start_wp
+        };
+        let single_adt = max_stride <= 1;
+        *cur_snap = snap_refine_waypoint(query, &start_with_adt, single_adt, cost, region)?;
+        if cur_snap.is_none() {
+            *cur_snap = snap_refine_waypoint(query, &start_with_adt, true, cost, None)?;
+        }
+    }
+    let Some(start) = cur_snap.clone() else {
+        return Ok(RefineStepOutcome::StraightFallback);
+    };
+
+    let mut stride = max_stride.max(1);
+    loop {
+        let target = idx + stride;
+        let single_adt = stride == 1;
+        let target_snap =
+            snap_refine_waypoint(query, &waypoints[target], single_adt, cost, region)?;
+        if let Some(end) = target_snap {
+            match query.path(&start, &end, cost, region)? {
+                PathOutcome::Complete {
+                    corners, corridor, ..
+                } => {
+                    *cur_snap = Some(end);
+                    return Ok(RefineStepOutcome::Advanced {
+                        next_idx: target,
+                        corners,
+                        corridor,
+                    });
+                }
+                PathOutcome::NeedAdts(missing) if single_adt => {
+                    let loadable: Vec<AdtKey> = missing
+                        .into_iter()
+                        .filter(|adt| !slot.is_unloadable(*adt))
+                        .collect();
+                    if !loadable.is_empty() {
+                        return Ok(RefineStepOutcome::NeedBorderAdts(loadable));
+                    }
+                }
+                PathOutcome::Incomplete { .. } if single_adt => {
+                    if let Some(pen) = blocked_fallback_penalty {
+                        if let PathOutcome::Complete {
+                            corners, corridor, ..
+                        } = query.path(&start, &end, cost, Some(pen))?
+                        {
+                            *cur_snap = Some(end);
+                            return Ok(RefineStepOutcome::Advanced {
+                                next_idx: target,
+                                corners,
+                                corridor,
+                            });
+                        }
+                    }
+                }
+                PathOutcome::NeedAdts(_) | PathOutcome::Incomplete { .. } => {}
+            }
+        }
+        if stride <= 1 {
+            return Ok(RefineStepOutcome::StraightFallback);
+        }
+        stride = (stride / 2).max(1);
+    }
+}
+
+/// Appends a straight fallback segment between two waypoints when a single-ADT refinement step
+/// cannot complete (for example due to an unloadable corridor tile).
+fn append_straight_waypoint(
+    target: &mut Vec<PathCorner>,
+    from: &RefineWaypoint,
+    to: &RefineWaypoint,
+) {
+    let seg = [
+        PathCorner {
+            point: from.pos,
+            area: from.area,
+            indoor: false,
+            link_id: None,
+        },
+        PathCorner {
+            point: to.pos,
+            area: to.area,
+            indoor: false,
+            link_id: None,
+        },
+    ];
+    append_path_corners(target, &seg);
 }
 
 /// Appends `more` corners onto `target`, skipping the first corner when it duplicates the last point.
@@ -1020,6 +2243,16 @@ impl NavOracle for NavMeshOracle<'_> {
             }
         }
 
+        // Long ground walks use baked WHPA v1 (single-ADT entry/exit Detour + in-memory HPA* A*)
+        // without loading intermediate tiles; corridor-only Detour refinement runs in refine_walk.
+        if distance_2d(from.point, to.point) > WHPA_DISTANCE_YD && self.slot.whpa().is_some() {
+            if let Some(region_kind) = WhpaRegionKind::classify(region) {
+                if let Some(outcome) = self.try_walk_whpa(from, to, cost, region, region_kind)? {
+                    return Ok(outcome);
+                }
+            }
+        }
+
         let mut use_large = distance_2d(from.point, to.point) > LARGE_POOL_DISTANCE_YD;
         let mut tiles_missing = false;
         let mut band_preloaded = self.cache.residency() != Residency::Lazy;
@@ -1214,7 +2447,7 @@ impl NavOracle for NavMeshOracle<'_> {
         let Some(key) = EdgeKey::from_corners(&edge.corners) else {
             return Ok(Vec::new());
         };
-        let Some(stored) = self.corridors.get(&key) else {
+        let Some(StoredCorridor::Detailed { links }) = self.corridors.get(&key) else {
             return Ok(linear_densify(&edge.corners, step_yd));
         };
 
@@ -1226,7 +2459,7 @@ impl NavOracle for NavMeshOracle<'_> {
         }
 
         let mut points: Vec<WorldPoint> = Vec::new();
-        for (corridor, link_corners) in &stored.links {
+        for (corridor, link_corners) in links {
             match query.sample_heights(corridor, link_corners, step_yd) {
                 Ok(samples) => {
                     let start = usize::from(
@@ -1248,5 +2481,155 @@ impl NavOracle for NavMeshOracle<'_> {
             }
         }
         Ok(points)
+    }
+
+    fn is_unrefined(&self, edge: &WalkEdge) -> bool {
+        let Some(key) = EdgeKey::from_corners(&edge.corners) else {
+            return false;
+        };
+        matches!(self.corridors.get(&key), Some(StoredCorridor::Whpa(_)))
+    }
+
+    fn refine_walk(
+        &mut self,
+        edge: &WalkEdge,
+        cost: &CostProfile,
+        blocked: Option<&dyn RegionRule>,
+        penalty: Option<&dyn RegionRule>,
+    ) -> Result<WalkEdge, OracleError> {
+        let Some(key) = EdgeKey::from_corners(&edge.corners) else {
+            return Ok(edge.clone());
+        };
+        let plan = match self.corridors.get(&key) {
+            Some(StoredCorridor::Whpa(plan)) => plan.clone(),
+            _ => return Ok(edge.clone()),
+        };
+        self.refine_whpa_plan(&plan, cost, blocked, penalty)
+    }
+}
+
+#[cfg(test)]
+mod whpa_unit_tests {
+    use super::*;
+    use navmesh::WhpaPortal;
+    use routedata::curated::{CuratedConstants, Estimated};
+    use routedata::danger::Faction;
+    use routedata::settings::MovementMode;
+    use std::collections::BTreeSet;
+
+    use crate::model::{ResolvedOptions, ResolvedProfile, VariantKind};
+
+    fn make_constants(remount_s: f64) -> CuratedConstants {
+        CuratedConstants {
+            flight_speed_yd_s: Estimated {
+                value: 30.0,
+                is_estimated: false,
+            },
+            hearthstone_cast_s: Estimated {
+                value: 10.0,
+                is_estimated: false,
+            },
+            board_s: Estimated {
+                value: 3.0,
+                is_estimated: false,
+            },
+            alight_s: Estimated {
+                value: 2.0,
+                is_estimated: false,
+            },
+            flight_connect_s: Estimated {
+                value: 1.5,
+                is_estimated: false,
+            },
+            remount_s: Estimated {
+                value: remount_s,
+                is_estimated: false,
+            },
+        }
+    }
+
+    #[test]
+    fn cross_adt_link_waypoint_carries_target_portal_adt() {
+        let adt_a = AdtKey::new(32, 32).expect("adt_a");
+        let adt_b = AdtKey::new(33, 32).expect("adt_b");
+
+        let border_portal = WhpaPortal {
+            adt_a,
+            adt_b,
+            island: 1,
+            area: SurfaceArea::Ground,
+            pos: WorldPoint {
+                x: -10.0,
+                y: -533.33,
+                z: 0.0,
+            },
+            width_yd: 12.0,
+        };
+        assert_eq!(portal_owner_adt(adt_a, &border_portal), adt_a);
+        assert_eq!(portal_owner_adt(adt_b, &border_portal), adt_b);
+        let border_wp = RefineWaypoint {
+            pos: border_portal.pos,
+            enter_adt: adt_a,
+            portal_adt: portal_owner_adt(adt_a, &border_portal),
+            area: border_portal.area,
+            is_endpoint: false,
+        };
+        assert_eq!(windowed_step_adts(&border_wp), vec![adt_a]);
+
+        let link_dest_portal = WhpaPortal {
+            adt_a: adt_b,
+            adt_b,
+            island: 1,
+            area: SurfaceArea::Ground,
+            pos: WorldPoint {
+                x: -10.0,
+                y: -600.0,
+                z: 0.0,
+            },
+            width_yd: 2.0,
+        };
+        assert_eq!(portal_owner_adt(adt_a, &link_dest_portal), adt_b);
+        let cross_wp = RefineWaypoint {
+            pos: link_dest_portal.pos,
+            enter_adt: adt_a,
+            portal_adt: portal_owner_adt(adt_a, &link_dest_portal),
+            area: link_dest_portal.area,
+            is_endpoint: false,
+        };
+        assert_eq!(windowed_step_adts(&cross_wp), vec![adt_a, adt_b]);
+    }
+
+    #[test]
+    fn remount_fingerprint_tracks_mounted_remount_seconds() {
+        let opts = ResolvedOptions {
+            variants: vec![VariantKind::GroundOnly],
+            avoid_steep: false,
+            use_hearthstone: false,
+            densify_yd: 0.0,
+        };
+        let walk_prof = ResolvedProfile {
+            faction: Faction::Alliance,
+            level: 60,
+            movement_mode: MovementMode::Walk,
+            speed_bonus_pct: 0,
+            locked_taxi_node_ids: BTreeSet::new(),
+            hearthstone: None,
+            enemy_hub_warnings: false,
+        };
+        let mount_prof = ResolvedProfile {
+            movement_mode: MovementMode::Mount100,
+            ..walk_prof.clone()
+        };
+        let walk_a = CostModel::new(&walk_prof, &opts, &make_constants(3.0), &[]).expect("walk a");
+        let walk_b = CostModel::new(&walk_prof, &opts, &make_constants(5.0), &[]).expect("walk b");
+        assert_eq!(walk_a.remount_fingerprint(), 0);
+        assert_eq!(walk_b.remount_fingerprint(), 0);
+
+        let mount_a =
+            CostModel::new(&mount_prof, &opts, &make_constants(3.0), &[]).expect("mount a");
+        let mount_b =
+            CostModel::new(&mount_prof, &opts, &make_constants(5.0), &[]).expect("mount b");
+        assert_ne!(mount_a.remount_fingerprint(), 0);
+        assert_ne!(mount_a.remount_fingerprint(), mount_b.remount_fingerprint());
     }
 }

@@ -296,6 +296,18 @@ impl CostModel {
         self.excluded
     }
 
+    /// Returns a fingerprint of mounted remount timing (`remount_s` bits when mounted, `0` when
+    /// on foot) so cross-request portal caches invalidate if curated `remount_s` changes without a
+    /// navmesh rebuild.
+    #[must_use]
+    pub(crate) fn remount_fingerprint(&self) -> u64 {
+        if self.is_mounted {
+            self.remount_s.value.to_bits() ^ 0x9e37_79b9_7f4a_7c15
+        } else {
+            0
+        }
+    }
+
     /// Computes per-segment `(duration_s, is_estimated)` for each consecutive pair of `corners`.
     ///
     /// Segment `i` runs from `corners[i]` to `corners[i + 1]` using the area, indoor flag and link id

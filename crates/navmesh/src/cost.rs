@@ -149,6 +149,29 @@ impl CostProfile {
     pub(crate) fn indoor_factor(&self) -> f32 {
         self.indoor_factor
     }
+
+    /// Deterministic 64-bit fingerprint of this profile for per-request caches.
+    #[must_use]
+    pub fn fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |hash: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *hash ^= u64::from(b);
+                *hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        for c in self.area_cost {
+            mix(&mut h, &c.to_bits().to_le_bytes());
+        }
+        mix(&mut h, &self.excluded.0.to_le_bytes());
+        mix(&mut h, &self.ref_speed_yd_s.to_bits().to_le_bytes());
+        mix(&mut h, &self.indoor_factor.to_bits().to_le_bytes());
+        for &(link_id, seconds) in &self.link_time_s {
+            mix(&mut h, &link_id.to_le_bytes());
+            mix(&mut h, &seconds.to_bits().to_le_bytes());
+        }
+        h
+    }
 }
 
 /// A multiplier of at least 1.0 on the cost of the polygons of a region; the lower bound keeps the heuristic of the
@@ -187,6 +210,25 @@ pub trait RegionRule {
     /// The rule at `centroid`, the centroid of a polygon in frame F with the height bias corrected. A query calls it
     /// at most twice per polygon visit, so it must run in constant time.
     fn rule(&self, centroid: WorldPoint) -> RegionCost;
+
+    /// Optional `O(1)` classification of an `MCNK` area id for hierarchical (`WHPA`) edge re-weighting.
+    ///
+    /// Returns `Some(RegionCost)` when this rule can classify an area id directly (for example zone-level or
+    /// enemy-hub danger rules), or `None` when the rule is purely spatial.
+    fn area_cost(&self, _area_id: u32) -> Option<RegionCost> {
+        None
+    }
+
+    /// Optional summary of the non-free cost mode applied by [`Self::area_cost`] (`Blocked` or `Penalty`),
+    /// or `None` when the rule is purely spatial.
+    fn area_mode(&self) -> Option<RegionCost> {
+        None
+    }
+
+    /// Optional deterministic 64-bit fingerprint identifying this rule for generation-scoped caches.
+    fn region_fingerprint(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -228,5 +270,34 @@ mod tests {
         assert_eq!(built.link_time_s(10), Some(1.5));
         assert_eq!(built.link_time_s(30), Some(4.5));
         assert_eq!(built.link_time_s(20), None);
+    }
+
+    #[test]
+    fn fingerprint_distinguishes_profiles_and_default_area_methods_are_none() {
+        use super::{RegionCost, RegionRule};
+        use crate::frame::WorldPoint;
+
+        struct SpatialOnly;
+        impl RegionRule for SpatialOnly {
+            fn rule(&self, _centroid: WorldPoint) -> RegionCost {
+                RegionCost::Free
+            }
+        }
+
+        let base = profile();
+        let faster = CostProfile::new(
+            [0.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0],
+            AreaSet::default()
+                .with(SurfaceArea::Hazard)
+                .with(SurfaceArea::Fatigue),
+            14.0,
+            vec![(30, 4.5), (10, 1.5)],
+            2.0,
+        )
+        .unwrap();
+        assert_eq!(base.fingerprint(), profile().fingerprint());
+        assert_ne!(base.fingerprint(), faster.fingerprint());
+        assert_eq!(SpatialOnly.area_cost(1), None);
+        assert_eq!(SpatialOnly.area_mode(), None);
     }
 }

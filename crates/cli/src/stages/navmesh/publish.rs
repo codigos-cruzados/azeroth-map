@@ -8,9 +8,14 @@ use std::path::Path;
 use bakers::world::world_cell;
 use navmesh::index::{
     AdtEntry, AdtFailure, AdtStatus, BakedAdt, CellStatus, IndexLink, IslandsRef, NavIndex,
-    WalkCell, WalkFile, WalkIndex,
+    WalkCell, WalkFile, WalkIndex, WhpaRef,
 };
-use navmesh::{AdtBytes, AdtKey, Generation, NavError, WorldPoint, hex16, label_islands, sha256};
+use navmesh::{
+    AdtBytes, AdtKey, AreaLookup, BorderPortals, CrossAdtLink, Generation, IslandTable, NavError,
+    TILE_YD, WhpaAdt, WhpaEdge, WhpaGraph, WhpaPortal, WorldPoint, append_cross_adt_links,
+    build_adt_edges, extract_border_portals, hex16, label_islands, sha256, south_east,
+};
+use rayon::prelude::*;
 use wowread::world_frame::AdtCoord;
 
 use super::job::{BakedOutput, WalkCellFile};
@@ -324,6 +329,317 @@ pub(crate) struct IslandsOutput {
     pub reference: IslandsRef,
     /// The encoded file.
     pub bytes: Vec<u8>,
+    /// The in-memory table, reused by the `WHPA` pass without re-decoding.
+    pub table: IslandTable,
+}
+
+/// The `WHPA` v1 file of a new index.
+#[derive(Debug, Clone)]
+pub(crate) struct WhpaOutput {
+    /// What the index names.
+    pub reference: WhpaRef,
+    /// The encoded file.
+    pub bytes: Vec<u8>,
+}
+
+/// Chunk area lookup for one ADT backed by its 256 `MCNK` terrain chunk area ids.
+struct AdtAreaLookup {
+    adt: AdtKey,
+    chunks: [u32; 256],
+}
+
+impl AdtAreaLookup {
+    /// Loads the 256 chunk area ids of `adt` from `ctx.inputs`, returning all zeros when absent or unreadable.
+    fn load(ctx: &MapContext<'_>, adt: AdtKey) -> Self {
+        let mut chunks = [0u32; 256];
+        let coord = AdtCoord {
+            x: adt.ax,
+            y: adt.ay,
+        };
+        if let Ok(Some(collision)) = ctx.inputs.adt(ctx.map_id, coord) {
+            for chunk in &collision.terrain.chunks {
+                if chunk.index_x < 16 && chunk.index_y < 16 {
+                    let idx = usize::from(chunk.index_y) * 16 + usize::from(chunk.index_x);
+                    chunks[idx] = chunk.area_id;
+                }
+            }
+        }
+        Self { adt, chunks }
+    }
+}
+
+impl AreaLookup for AdtAreaLookup {
+    fn area_at(&self, x: f32, y: f32) -> Option<u32> {
+        let chunk_yd = TILE_YD / 16.0;
+        let (south, east) = south_east(self.adt, f64::from(x), f64::from(y));
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to 0..=15 chunk coordinates"
+        )]
+        let iy = (south / chunk_yd).floor().clamp(0.0, 15.0) as usize;
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to 0..=15 chunk coordinates"
+        )]
+        let ix = (east / chunk_yd).floor().clamp(0.0, 15.0) as usize;
+        let area_id = self.chunks[iy * 16 + ix];
+        (area_id != 0 && area_id != u32::MAX).then_some(area_id)
+    }
+}
+
+/// Multi-ADT chunk area lookup for cross-ADT links.
+struct MultiAdtAreaLookup {
+    by_adt: BTreeMap<AdtKey, AdtAreaLookup>,
+}
+
+impl AreaLookup for MultiAdtAreaLookup {
+    fn area_at(&self, x: f32, y: f32) -> Option<u32> {
+        let adt = AdtKey::containing(f64::from(x), f64::from(y)).ok()?;
+        self.by_adt.get(&adt)?.area_at(x, y)
+    }
+}
+
+/// Reads a staged `WNAV` file and verifies its SHA-256 against `entry`.
+fn read_verified_wnav(
+    nav_dir: &Path,
+    adt: AdtKey,
+    entry: &CurrentAdt,
+) -> Result<Vec<u8>, CliError> {
+    let path = nav_dir.join(&entry.file);
+    let bytes = fs::read(&path).map_err(|source| CliError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    if sha256(&bytes) != entry.sha256 {
+        return Err(CliError::Navmesh(format!(
+            "staged WNAV of ADT {:02}_{:02} failed SHA-256 check during WHPA bake",
+            adt.ax, adt.ay
+        )));
+    }
+    Ok(bytes)
+}
+
+/// One per-ADT parallel job for `WHPA` intra-cluster edge building.
+type EdgeJob<'a> = (AdtKey, &'a CurrentAdt, &'a [(u32, WorldPoint, u32)]);
+
+/// Builds the `WHPA` v1 hierarchical graph for a map in parallel via `rayon` and encodes it.
+///
+/// # Arguments
+///
+/// * `ctx` - The run context.
+/// * `current` - The baked ADTs of the new index.
+/// * `links` - The curated links of the new index.
+/// * `islands` - The labelled islands table of the new index.
+///
+/// # Returns
+///
+/// The encoded `WHPA` file and its index reference.
+///
+/// # Errors
+///
+/// Returns [`CliError::Navmesh`] or [`CliError::Io`] when reading staged tiles or baking the graph fails.
+#[allow(
+    clippy::too_many_lines,
+    reason = "cohesive two-phase parallel WHPA v1 builder over border portals, cross-ADT links and per-ADT edges"
+)]
+pub(crate) fn build_whpa_file(
+    ctx: &MapContext<'_>,
+    current: &BTreeMap<AdtKey, CurrentAdt>,
+    links: &[IndexLink],
+    islands: &IslandTable,
+) -> Result<WhpaOutput, CliError> {
+    let mut ordered: Vec<(AdtKey, &CurrentAdt)> =
+        current.iter().map(|(key, entry)| (*key, entry)).collect();
+    ordered.sort_by_key(|(adt, _)| (adt.ay, adt.ax));
+
+    let mut pairs: Vec<(AdtKey, AdtKey)> = Vec::new();
+    for &(adt, _) in &ordered {
+        for next in [
+            (adt.ax < 63).then_some(AdtKey {
+                ax: adt.ax + 1,
+                ay: adt.ay,
+            }),
+            (adt.ay < 63).then_some(AdtKey {
+                ax: adt.ax,
+                ay: adt.ay + 1,
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if current.contains_key(&next) {
+                pairs.push((adt, next));
+            }
+        }
+    }
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(ctx.threads.max(1))
+        .thread_name(|index| format!("navmesh-whpa-{index}"))
+        .build()
+        .map_err(|error| CliError::Navmesh(format!("WHPA thread pool failed: {error}")))?;
+
+    let border_results: Vec<Result<BorderPortals, CliError>> = pool.install(|| {
+        pairs
+            .par_iter()
+            .map(|&(adt_a, adt_b)| {
+                let raw_a = read_verified_wnav(&ctx.nav_dir, adt_a, &current[&adt_a])?;
+                let raw_b = read_verified_wnav(&ctx.nav_dir, adt_b, &current[&adt_b])?;
+                extract_border_portals(ctx.map_id, &ctx.nav, islands, adt_a, &raw_a, adt_b, &raw_b)
+                    .map_err(|error| {
+                        CliError::Navmesh(format!("WHPA portal extraction failed: {error}"))
+                    })
+            })
+            .collect()
+    });
+
+    let mut portals: Vec<WhpaPortal> = Vec::new();
+    let mut edges: Vec<WhpaEdge> = Vec::new();
+    for result in border_results {
+        let bp = result?;
+        for ep in bp.portals {
+            portals.push(WhpaPortal {
+                adt_a: bp.adt_a,
+                adt_b: bp.adt_b,
+                pos: ep.pos,
+                width_yd: ep.width_yd,
+                island: ep.island,
+                area: ep.area,
+            });
+        }
+    }
+
+    let cross_links: Vec<CrossAdtLink> = links
+        .iter()
+        .filter_map(|link| {
+            let adt_a = adt_of(link.a)?;
+            let adt_b = adt_of(link.b)?;
+            if adt_a != adt_b && current.contains_key(&adt_a) && current.contains_key(&adt_b) {
+                Some(CrossAdtLink {
+                    link_id: link.link_id,
+                    adt_a,
+                    a: link.a,
+                    adt_b,
+                    b: link.b,
+                    bidirectional: link.bidirectional,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !cross_links.is_empty() {
+        let mut cross_wnavs = BTreeMap::new();
+        let mut area_map = BTreeMap::new();
+        for link in &cross_links {
+            for adt in [link.adt_a, link.adt_b] {
+                if let std::collections::btree_map::Entry::Vacant(slot) = cross_wnavs.entry(adt) {
+                    slot.insert(read_verified_wnav(&ctx.nav_dir, adt, &current[&adt])?);
+                    area_map.insert(adt, AdtAreaLookup::load(ctx, adt));
+                }
+            }
+        }
+        let lookup = MultiAdtAreaLookup { by_adt: area_map };
+        append_cross_adt_links(
+            ctx.map_id,
+            &ctx.nav,
+            islands,
+            &cross_links,
+            &cross_wnavs,
+            &lookup,
+            &mut portals,
+            &mut edges,
+        )
+        .map_err(|error| CliError::Navmesh(format!("WHPA cross-ADT link failed: {error}")))?;
+    }
+
+    let mut portals_by_adt: BTreeMap<AdtKey, Vec<(u32, WorldPoint, u32)>> = BTreeMap::new();
+    for (idx, portal) in portals.iter().enumerate() {
+        let pid = u32::try_from(idx)
+            .map_err(|_| CliError::Navmesh("WHPA portal count overflow".to_owned()))?;
+        portals_by_adt
+            .entry(portal.adt_a)
+            .or_default()
+            .push((pid, portal.pos, portal.island));
+        if portal.adt_b != portal.adt_a {
+            portals_by_adt
+                .entry(portal.adt_b)
+                .or_default()
+                .push((pid, portal.pos, portal.island));
+        }
+    }
+
+    let mut links_by_adt: BTreeMap<AdtKey, Vec<u32>> = BTreeMap::new();
+    for link in links {
+        for &adt in &link.adts {
+            links_by_adt.entry(adt).or_default().push(link.link_id);
+        }
+    }
+
+    let edge_jobs: Vec<EdgeJob<'_>> = ordered
+        .iter()
+        .filter_map(|&(adt, entry)| {
+            let list = portals_by_adt.get(&adt)?;
+            (list.len() >= 2).then_some((adt, entry, list.as_slice()))
+        })
+        .collect();
+
+    let edge_results: Vec<Result<Vec<WhpaEdge>, CliError>> = pool.install(|| {
+        edge_jobs
+            .par_iter()
+            .map(|&(adt, entry, adt_portals)| {
+                let raw = read_verified_wnav(&ctx.nav_dir, adt, entry)?;
+                let area_lookup = AdtAreaLookup::load(ctx, adt);
+                let local_links = links_by_adt.get(&adt).map_or(&[][..], Vec::as_slice);
+                build_adt_edges(
+                    ctx.map_id,
+                    &ctx.nav,
+                    adt,
+                    &raw,
+                    local_links,
+                    adt_portals,
+                    &area_lookup,
+                )
+                .map_err(|error| {
+                    CliError::Navmesh(format!(
+                        "WHPA edge bake of ADT {:02}_{:02} failed: {error}",
+                        adt.ax, adt.ay
+                    ))
+                })
+            })
+            .collect()
+    });
+    for result in edge_results {
+        edges.extend(result?);
+    }
+
+    let whpa_adts: Vec<WhpaAdt> = ordered
+        .iter()
+        .map(|&(adt, entry)| WhpaAdt {
+            adt,
+            sha256: entry.sha256,
+        })
+        .collect();
+    let graph = WhpaGraph::from_parts(
+        ctx.map_id,
+        ctx.nav.settings_hash(),
+        whpa_adts,
+        portals,
+        edges,
+    )
+    .map_err(|error| CliError::Navmesh(format!("WHPA graph assembly failed: {error}")))?;
+    let bytes = graph.encode();
+    let sha = sha256(&bytes);
+    let reference = WhpaRef {
+        file: format!("hpa-{}.whpa", hex16(&sha)),
+        bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        sha256: sha,
+        portals: u32::try_from(graph.portal_count()).unwrap_or(u32::MAX),
+        edges: u32::try_from(graph.edge_count()).unwrap_or(u32::MAX),
+    };
+    Ok(WhpaOutput { reference, bytes })
 }
 
 /// Labels the islands of the baked ADTs of the new index and encodes the `WISL` file.
@@ -365,7 +681,11 @@ pub(crate) fn label(
         sha256: sha,
         count: table.count(),
     };
-    Ok(IslandsOutput { reference, bytes })
+    Ok(IslandsOutput {
+        reference,
+        bytes,
+        table,
+    })
 }
 
 /// Assembles the new nav index; its generation is computed from its content.
@@ -376,6 +696,7 @@ pub(crate) fn label(
 /// * `entries` - The entries, with their links filled.
 /// * `links` - The index links.
 /// * `islands` - The islands reference.
+/// * `whpa` - The optional `WHPA` v1 hierarchical graph reference.
 ///
 /// # Returns
 ///
@@ -385,6 +706,7 @@ pub(crate) fn build_nav_index(
     entries: Vec<AdtEntry>,
     links: Vec<IndexLink>,
     islands: IslandsRef,
+    whpa: Option<WhpaRef>,
 ) -> NavIndex {
     let mut range: Option<(f32, f32)> = None;
     for entry in &entries {
@@ -406,6 +728,7 @@ pub(crate) fn build_nav_index(
         z_min,
         z_max,
         islands,
+        whpa,
         adts: entries,
         links,
         bake_trace_id: index_trace_id(&ctx.trace_id),
@@ -521,6 +844,20 @@ pub(crate) fn write_islands(nav_dir: &Path, islands: &IslandsOutput) -> Result<(
     write_new(&nav_dir.join(&islands.reference.file), &islands.bytes)
 }
 
+/// Writes the `WHPA` v1 file when its name does not exist yet.
+///
+/// # Arguments
+///
+/// * `nav_dir` - The map folder.
+/// * `whpa` - The file.
+///
+/// # Errors
+///
+/// Returns [`CliError::Io`] when the write fails.
+pub(crate) fn write_whpa(nav_dir: &Path, whpa: &WhpaOutput) -> Result<(), CliError> {
+    write_new(&nav_dir.join(&whpa.reference.file), &whpa.bytes)
+}
+
 /// Rotates and writes the nav index: the current `index.json` becomes `index.prev.json`, then the new index is
 /// written.
 ///
@@ -556,6 +893,9 @@ pub(crate) fn write_nav_index(
 fn named_files(index: &NavIndex) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     names.insert(index.islands.file.clone());
+    if let Some(whpa) = &index.whpa {
+        names.insert(whpa.file.clone());
+    }
     for entry in &index.adts {
         if let AdtStatus::Baked(baked) = &entry.status {
             names.insert(baked.file.clone());
@@ -651,8 +991,9 @@ pub(crate) fn collect(
     })?;
     removed += remove_matching(&ctx.nav_dir, &|name| {
         let is_islands = name.starts_with("islands-") && has_extension(name, "wisl");
+        let is_whpa = name.starts_with("hpa-") && has_extension(name, "whpa");
         let is_part = has_extension(name, "part");
-        is_part || (is_islands && !named.contains(name))
+        is_part || ((is_islands || is_whpa) && !named.contains(name))
     })?;
     removed += remove_matching(&ctx.nav_dir.join("inputs"), &|name| {
         has_extension(name, "part")

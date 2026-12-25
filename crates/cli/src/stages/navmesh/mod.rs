@@ -63,10 +63,13 @@ use self::plan::{
     parse_manifest, plan_adts,
 };
 use self::publish::{
-    AdtResult, INDEX_NAME, build_entries, build_links, build_nav_index, build_walk_index, collect,
-    current_of, label, read_optional, write_islands, write_nav_index,
+    AdtResult, INDEX_NAME, build_entries, build_links, build_nav_index, build_walk_index,
+    build_whpa_file, collect, current_of, label, read_optional, write_islands, write_nav_index,
+    write_whpa,
 };
-use self::report::{AdtReport, AdtRow, IslandsReport, RunInfo, peak_rss_bytes, report_json};
+use self::report::{
+    AdtReport, AdtRow, IslandsReport, RunInfo, WhpaReport, peak_rss_bytes, report_json,
+};
 use self::verify::{VerifyEvent, VerifyOutcome, verify_adt};
 use crate::cli::{MapScope, NavmeshArgs};
 use crate::collision_inputs::{
@@ -1047,6 +1050,8 @@ struct Published {
     walk_index: Option<WalkIndex>,
     /// The islands pass.
     islands: IslandsReport,
+    /// The `WHPA` v1 pass.
+    whpa: WhpaReport,
     /// The counts of the run.
     outcome: MapOutcome,
 }
@@ -1358,6 +1363,50 @@ fn island_stage(
     Ok((islands, report))
 }
 
+/// Builds the `WHPA` v1 hierarchical graph for the baked ADTs and writes the `WHPA` file.
+///
+/// # Arguments
+///
+/// * `ctx` - The run context.
+/// * `entries` - The entries of the new index.
+/// * `links` - The curated links of the new index.
+/// * `islands` - The labelled islands table of the new index.
+///
+/// # Returns
+///
+/// The encoded file and the numbers of the pass.
+///
+/// # Errors
+///
+/// Returns the errors of the graph build and of the write.
+fn whpa_stage(
+    ctx: &MapContext<'_>,
+    entries: &[AdtEntry],
+    links: &[navmesh::index::IndexLink],
+    islands: &navmesh::IslandTable,
+) -> Result<(publish::WhpaOutput, WhpaReport), CliError> {
+    let current = current_of(entries);
+    let started = Instant::now();
+    let whpa = build_whpa_file(ctx, &current, links, islands)?;
+    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    tracing::info!(
+        event = "navmesh.whpa.end",
+        map_id = ctx.map_id,
+        portals = whpa.reference.portals,
+        edges = whpa.reference.edges,
+        bytes = whpa.reference.bytes,
+        duration_ms = ms
+    );
+    let report = WhpaReport {
+        portals: whpa.reference.portals,
+        edges: whpa.reference.edges,
+        ms,
+        whpa_bytes: whpa.reference.bytes,
+    };
+    write_whpa(&ctx.nav_dir, &whpa)?;
+    Ok((whpa, report))
+}
+
 /// Writes the manifests of the ADTs baked or found empty in this run.
 ///
 /// # Arguments
@@ -1400,14 +1449,22 @@ fn publish_stage(state: &RunState<'_>, mut entries: Vec<AdtEntry>) -> Result<Pub
     let ctx = state.ctx;
     let links = build_links(&ctx.links, &mut entries);
     let (islands, islands_report) = island_stage(ctx, &entries)?;
+    let (whpa, whpa_report) = whpa_stage(ctx, &entries, &links, &islands.table)?;
     write_manifests(state)?;
-    let index = build_nav_index(ctx, entries, links, islands.reference.clone());
+    let index = build_nav_index(
+        ctx,
+        entries,
+        links,
+        islands.reference.clone(),
+        Some(whpa.reference.clone()),
+    );
     let walk_index = build_walk_index(ctx, &index, state.previous.walk.as_ref(), &state.tally.walk);
     let is_unchanged = state.previous.nav.as_ref().is_some_and(|old| {
         old.generation == index.generation
             && old.adts == index.adts
             && old.links == index.links
             && old.islands == index.islands
+            && old.whpa == index.whpa
     });
     let count = |wanted: fn(&AdtStatus) -> bool| {
         u32::try_from(
@@ -1451,6 +1508,7 @@ fn publish_stage(state: &RunState<'_>, mut entries: Vec<AdtEntry>) -> Result<Pub
         index,
         walk_index,
         islands: islands_report,
+        whpa: whpa_report,
         outcome,
     })
 }
@@ -1493,6 +1551,7 @@ fn run_info(state: &RunState<'_>, published: &Published) -> RunInfo {
         listing_misses: ctx.listing_misses,
         cache: (ctx.cache_stats)(),
         islands: published.islands,
+        whpa: published.whpa,
         cell_height_yd: ctx.nav.cell_height_yd,
         column_margin_yd: (f32::from(ctx.nav.climb_cells)
             + f32::from(ctx.nav.agent_height_cells)

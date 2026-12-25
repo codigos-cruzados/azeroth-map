@@ -251,6 +251,7 @@ pub(crate) fn write_empty_nav_generation(
             sha256: islands_sha,
             count: islands.count(),
         },
+        whpa: None,
         adts,
         links: Vec::new(),
         bake_trace_id: "0123456789abcdef0123456789abcdef".to_owned(),
