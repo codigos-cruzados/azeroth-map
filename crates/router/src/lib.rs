@@ -35,7 +35,10 @@ pub use danger::{
     DANGER_MASK_CACHE_ENTRIES, DANGER_SAMPLE_YD, DangerRegion, MaskCache, MaskExposure,
     MaskRegions, SAFER_PENALTY_FACTOR, danger_key, danger_profile,
 };
-pub use edgecache::{EdgeCache, EdgeCacheKey, RequestEdgeKey, RequestEdges, RequestNodeKey};
+pub use edgecache::{
+    EdgeCache, EdgeCacheKey, RequestEdgeKey, RequestEdges, RequestNodeKey,
+    SHORT_TERMINAL_WALK_MAX_YD, warm_short_terminal_edges,
+};
 pub use legs::{LEG_MERGE_MIN_YD, LegContext, LegsOutcome, build_legs};
 pub use model::{PlanStats, Terminal, TerminalId, TerminalKind};
 pub use navoracle::{NavMeshOracle, NavOracles, OracleStats};
