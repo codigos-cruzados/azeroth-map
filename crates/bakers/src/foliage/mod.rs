@@ -5,8 +5,8 @@
 //! `impostor.py`, `foliage_import.py`). The census, the CASC reads, the M2 parsing and the rendering of the impostor atlases
 //! live in the `cli` crate and in `wowread`.
 
-pub mod impostor_math;
 pub mod import_plan;
+pub mod impostor_math;
 pub mod mesh;
 pub mod repack;
 pub mod vertex_ao;

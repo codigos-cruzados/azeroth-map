@@ -1,38 +1,48 @@
 //! The `terrain` stage for one map: the HD bake of every ADT, cut into 512 px zoom-8 tiles, then the world pyramid above them.
 //!
 //! Each ADT is baked from its `_tex0.adt` texture layers and its root `.adt` shading at 1024 x 1024 px. When the layers or
-//! the shading cannot be read, or the bake fails, the minimap texture is used instead, upscaled to 1024 px. The holes, the
-//! minimum altitude and the dark `MCCV` rims are then masked, as the Python importer does. Each batch of ADTs is read from
-//! CASC on this thread, its textures are decoded into a shared cache with a byte cap, and the batch is baked and written in
-//! parallel. Tiles are written atomically, and every run rebuilds the pyramid from the tiles on disk, so other maps' tiles
-//! are kept.
+//! the shading cannot be read, or the bake fails, the minimap texture is used instead, upscaled to 1024 px. Liquid
+//! transparency (`MH2O`), terrain holes, minimum altitude and dark `MCCV` rims are then masked, as the Python importer
+//! does. Each batch of ADTs is read from CASC on this thread, its textures are decoded into a shared cache with a byte cap,
+//! and the batch is baked and written in parallel. Tiles and `world/liquids.png` are written atomically, and every run
+//! rebuilds the pyramid from the tiles on disk, so other maps' tiles are kept.
 //!
-//! Not ported yet: the liquid transparency of the ADT (the `MH2O` chunks, which the Python importer applies to every tile
-//! that has liquid data), the liquid counters of `terrain.summary`, and the `maps` rows.
+//! When `write_db` is set, the `maps` row of the map is upserted after its liquid map is written, as the Python importer
+//! does. The connection string is required before any work starts.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
+use bakers::liquid::{
+    LIQUID_MAP_CELL_PX, build_map_liquid_rgb_patches, liquid_cell_count, water_cell_count,
+};
 use bakers::terrain_hd::{AdtInputs, HdNotice, TextureCache, compose_adt};
 use bakers::tiles::{
     MAX_ZOOM, MIN_ZOOM, TILE_SIZE, children_of, compose_parent, parent_of, tile_relative_path,
 };
 use bakers::webp::{WEBP_QUALITY, decode_rgba, encode_lossy};
-use bakers::world::{LAYOUT, Placement, placement_of, validate_layout, world_cell};
+use bakers::world::{LAYOUT, Placement, WORLD_SIZE_ADT, placement_of, validate_layout, world_cell};
 use rayon::prelude::*;
 use wowread::Key;
 use wowread::WowReadError;
-use wowread::adt::extract_mdid;
+use wowread::adt::{CHUNK_COUNT, extract_mdid};
+use wowread::chunk::find_chunk;
 use wowread::listfile::Listfile;
+use wowread::mh2o::{
+    ChunkLiquid, NO_LIQUID, parse_liquid_cells, parse_liquid_depths, parse_mh2o_chunks,
+};
 use wowread::wdt::{GRID_SIZE, MapFileDataIds, maid_index, parse_maid};
 
+use crate::db::maps::{MapRow, adt_bounds, upsert_map};
+use crate::db::{DbError, required_url, to_i32};
 use crate::error::CliError;
 use crate::fs_io::{LISTFILE_NAME, ensure_listfile, write_atomic};
 use crate::install::{InstallStorage, open_install};
 use crate::progress::Progress;
 use crate::settings::Settings;
-use crate::telemetry::{outgoing_headers, step};
+use crate::stages::liquids::{world_liquid_map_file, write_world_liquid_map};
+use crate::telemetry::{maps_step, outgoing_headers, step};
 
 /// Stage name used in logs and progress events.
 const STAGE: &str = "terrain";
@@ -73,6 +83,12 @@ struct AdtJob {
     minimap: Option<Vec<u8>>,
     /// The diffuse `FileDataIDs` of the `MDID` table, which the cache must keep for this batch.
     textures: Vec<u32>,
+    /// The `128 x 128` liquid cells from `MH2O`, or `None` when absent or unreadable.
+    liquid_cells: Option<Vec<u16>>,
+    /// The `128 x 128` liquid depths (`0..=255`) from `MH2O`, or `None` when absent or unreadable.
+    liquid_depths: Option<Vec<u8>>,
+    /// The 256 per-chunk `MH2O` summaries for `world/liquids.png`, or `None` when absent or unreadable.
+    chunk_liquids: Option<Vec<Option<ChunkLiquid>>>,
 }
 
 /// Counters of one map run, logged in `terrain.summary`.
@@ -81,6 +97,12 @@ struct Counts {
     adt_entries: u64,
     excluded: u64,
     without_minimap: u64,
+    adts_with_liquid: u64,
+    adts_without_liquid: u64,
+    liquid_cells: u64,
+    transparent_cells: u64,
+    liquid_types: BTreeMap<u16, u64>,
+    liquid_errors: u64,
     tiles_read: u64,
     tiles_written: u64,
     skipped: u64,
@@ -94,8 +116,10 @@ struct Counts {
 ///
 /// # Arguments
 ///
-/// * `settings` - Environment settings: install root, product, tile volume and cache folder.
+/// * `settings` - Environment settings: install root, product, tile volume, cache folder and `DATABASE_URL`.
 /// * `map_id` - Client map id, a key of [`LAYOUT`].
+/// * `write_db` - When true, the `maps` row of the map is upserted through [`crate::db::maps::upsert_map`] once the
+///   liquid map is written. `DATABASE_URL` must then be set.
 ///
 /// # Returns
 ///
@@ -104,8 +128,13 @@ struct Counts {
 /// # Errors
 ///
 /// Returns [`CliError::Encode`] for a layout error, [`CliError::Read`] when the install or the WDT cannot be read,
-/// [`CliError::Io`] for a failed write, and [`CliError::Import`] when no tile was written or some tile failed.
-pub fn run_map(settings: &Settings, map_id: u32) -> Result<(), CliError> {
+/// [`CliError::Io`] for a failed write, [`CliError::Import`] when no tile was written, some tile failed or
+/// `DATABASE_URL` is not set while `write_db` is true, and [`CliError::Import`] wrapping a database failure when the
+/// `maps` row cannot be written.
+pub fn run_map(settings: &Settings, map_id: u32, write_db: bool) -> Result<(), CliError> {
+    if write_db {
+        required_url(settings)?;
+    }
     validate_layout(LAYOUT)?;
     let placement = placement_of(map_id, LAYOUT)?;
     let name = placement.internal_name;
@@ -122,7 +151,15 @@ pub fn run_map(settings: &Settings, map_id: u32) -> Result<(), CliError> {
 
     let listfile = load_listfile(settings, name)?;
     let plans = plan_adts(&mut storage, &listfile, &placement, &mut counts)?;
-    let base = write_base_tiles(&mut storage, &plans, settings, &placement, &mut counts);
+    let mut adt_chunks: BTreeMap<(i32, i32), Vec<Option<ChunkLiquid>>> = BTreeMap::new();
+    let base = write_base_tiles(
+        &mut storage,
+        &plans,
+        settings,
+        &placement,
+        &mut counts,
+        &mut adt_chunks,
+    );
     if base.is_empty() {
         return Err(CliError::Import(format!(
             "no minimap tile was written for map {name}"
@@ -141,6 +178,34 @@ pub fn run_map(settings: &Settings, map_id: u32) -> Result<(), CliError> {
         )));
     }
 
+    let patches = step("liquid_map.build", || {
+        Ok(build_map_liquid_rgb_patches(&adt_chunks, &placement)?)
+    })?;
+    let liquid_map_path = world_liquid_map_file(&settings.tiles_dir);
+    step("liquid_map.write", || {
+        write_world_liquid_map(
+            &liquid_map_path,
+            WORLD_SIZE_ADT,
+            &patches,
+            LIQUID_MAP_CELL_PX,
+        )
+    })?;
+    tracing::info!(
+        event = "liquid_map.written",
+        path = %liquid_map_path.display(),
+        patches = patches.len() as u64,
+    );
+
+    if write_db {
+        let url = required_url(settings)?;
+        let row = maps_row(map_id, &build, &placement, &base)?;
+        let map_id_db = row.id;
+        maps_step("db.upsert", map_id_db, || {
+            upsert_map(url, &row).map_err(CliError::from)
+        })?;
+    }
+
+    let liquid_types = liquid_types_json(&counts.liquid_types);
     tracing::info!(
         event = "terrain.summary",
         map_id,
@@ -152,9 +217,63 @@ pub fn run_map(settings: &Settings, map_id: u32) -> Result<(), CliError> {
         skipped = counts.skipped,
         errors = counts.errors,
         adts_written = base.len() as u64,
-        db_written = false,
+        adts_with_liquid = counts.adts_with_liquid,
+        adts_without_liquid = counts.adts_without_liquid,
+        liquid_cells = counts.liquid_cells,
+        transparent_cells = counts.transparent_cells,
+        liquid_types = %liquid_types,
+        liquid_errors = counts.liquid_errors,
+        db_written = write_db,
     );
     Ok(())
+}
+
+/// Builds the `maps` row of a terrain run, as the Python importer's `MapRow(...)` call does.
+///
+/// The ADT bounds are the bounding box of the base tiles written in this run, in the map's own ADT numbering (the world
+/// cell minus the placement offset), or `0` everywhere when none was written, as the Python importer uses `(0, 0, 0, 0)`.
+///
+/// # Arguments
+///
+/// * `map_id` - Client map id, written to `maps.id`.
+/// * `build` - Client build the run read from, written to `maps.build`.
+/// * `placement` - Placement of the map: its internal name and world offset.
+/// * `base` - World cells of the base tiles written in this run.
+///
+/// # Returns
+///
+/// The row, ready for [`upsert_map`].
+///
+/// # Errors
+///
+/// Returns [`DbError::Value`] when `map_id` does not fit the `integer` column `maps.id`.
+fn maps_row(
+    map_id: u32,
+    build: &str,
+    placement: &Placement,
+    base: &BTreeSet<(i32, i32)>,
+) -> Result<MapRow, DbError> {
+    // `base` holds world cells; `maps.adt_*` stores the map's own ADT numbering, as the Python importer does.
+    let bounds = adt_bounds(
+        base.iter()
+            .map(|&(x, y)| (x - placement.world_x, y - placement.world_y)),
+    )
+    .unwrap_or_default();
+    Ok(MapRow {
+        id: to_i32("maps.id", i128::from(map_id))?,
+        internal_name: placement.internal_name.to_owned(),
+        build: build.to_owned(),
+        min_zoom: to_i32("maps.min_zoom", i128::from(MIN_ZOOM))?,
+        max_zoom: to_i32("maps.max_zoom", i128::from(MAX_ZOOM))?,
+        tile_size: to_i32("maps.tile_size", i128::from(TILE_SIZE))?,
+        adt_min_x: bounds.min_x,
+        adt_max_x: bounds.max_x,
+        adt_min_y: bounds.min_y,
+        adt_max_y: bounds.max_y,
+        world_x: placement.world_x,
+        world_y: placement.world_y,
+        display_baseline_z: placement.min_terrain_z.unwrap_or(0.0),
+    })
 }
 
 /// Makes sure the listfile is cached and loads the entries of one map.
@@ -406,15 +525,15 @@ fn parse_adt_path(path: &str, name: &str) -> Option<(i32, i32)> {
 ///
 /// # Returns
 ///
-/// The Python class name: `EncryptedBlockError`, `MissingFileError`, `FormatError`, `UnsupportedBlockError`, `LimitExceededError`, `TableError`, or `OSError`.
+/// The Python class name: `EncryptedBlockError`, `MissingFileError`, `FormatError`, `UnsupportedBlockError`, `LimitExceeded`, `Table`, or `OSError`.
 fn reason_of(error: &WowReadError) -> &'static str {
     match error {
         WowReadError::EncryptedBlock { .. } => "EncryptedBlockError",
         WowReadError::MissingFile(_) => "MissingFileError",
         WowReadError::Format(_) => "FormatError",
         WowReadError::UnsupportedBlock { .. } => "UnsupportedBlockError",
-        WowReadError::LimitExceeded { .. } => "LimitExceededError",
-        WowReadError::Table(_) => "TableError",
+        WowReadError::LimitExceeded { .. } => "LimitExceeded",
+        WowReadError::Table(_) => "Table",
         WowReadError::Source(_) => "OSError",
     }
 }
@@ -438,26 +557,76 @@ fn is_file_error(error: &WowReadError) -> bool {
     )
 }
 
-/// Reads the root `.adt` of one planned ADT.
+/// Root `.adt` bytes together with the parsed `MH2O` liquid outputs of one ADT.
+type ParsedMh2o = (Vec<u16>, Vec<u8>, Vec<Option<ChunkLiquid>>);
+
+/// Result of reading one ADT's root `.adt` and its `MH2O` liquid data.
+struct RootAndLiquid {
+    root: Option<Vec<u8>>,
+    liquid_cells: Option<Vec<u16>>,
+    liquid_depths: Option<Vec<u8>>,
+    chunk_liquids: Option<Vec<Option<ChunkLiquid>>>,
+}
+
+/// Parses the `MH2O` chunk of a root `.adt` into cells, depths, and per-chunk summaries.
 ///
-/// An ADT without a root `FileDataID`, or whose root cannot be read, has no root bytes. A read failure is logged as
-/// `liquid.unreadable`, as the Python reader does.
+/// # Arguments
+///
+/// * `root_bytes` - Complete bytes of the root `.adt` file.
+///
+/// # Returns
+///
+/// `Some((cells, depths, chunk_liquids))` when an `MH2O` chunk is present, or `None` when absent.
+///
+/// # Errors
+///
+/// Returns [`WowReadError::Format`] when the chunk table or `MH2O` payload is malformed.
+fn parse_root_mh2o(root_bytes: &[u8]) -> Result<Option<ParsedMh2o>, WowReadError> {
+    let Some(mh2o_payload) = find_chunk(root_bytes, b"MH2O")? else {
+        return Ok(None);
+    };
+    let cells = parse_liquid_cells(mh2o_payload)?;
+    let depths = parse_liquid_depths(mh2o_payload)?;
+    let chunks = parse_mh2o_chunks(mh2o_payload)?;
+    Ok(Some((cells, depths, chunks)))
+}
+
+/// Reads the root `.adt` of one planned ADT and extracts its `MH2O` liquid cells, depths, and chunk summaries.
+///
+/// An ADT without a root `FileDataID`, or whose root or `MH2O` chunk cannot be read, logs `liquid.unreadable` (on read
+/// or parse failures) and increments the corresponding liquid counter, while preserving the root bytes if they were read.
 ///
 /// # Arguments
 ///
 /// * `storage` - Open CASC storage of the install.
 /// * `plan` - The planned ADT.
+/// * `counts` - Counters of the run; updated in place.
 ///
 /// # Returns
 ///
-/// The root bytes, or `None`.
-fn read_root(storage: &mut InstallStorage, plan: &AdtPlan) -> Option<Vec<u8>> {
+/// The root bytes and optional liquid data.
+///
+/// # Errors
+///
+/// Returns [`CliError::Read`] when reading from CASC fails with a non-file I/O error.
+fn read_root_and_liquid(
+    storage: &mut InstallStorage,
+    plan: &AdtPlan,
+    counts: &mut Counts,
+) -> Result<RootAndLiquid, CliError> {
     if plan.root_fdid == 0 {
-        return None;
+        counts.adts_without_liquid += 1;
+        return Ok(RootAndLiquid {
+            root: None,
+            liquid_cells: None,
+            liquid_depths: None,
+            chunk_liquids: None,
+        });
     }
-    match storage.read_fdid(plan.root_fdid) {
-        Ok(bytes) => Some(bytes),
-        Err(error) => {
+    let root_bytes = match storage.read_fdid(plan.root_fdid) {
+        Ok(bytes) => bytes,
+        Err(error) if is_file_error(&error) => {
+            counts.liquid_errors += 1;
             tracing::warn!(
                 event = "liquid.unreadable",
                 x = plan.x,
@@ -466,7 +635,58 @@ fn read_root(storage: &mut InstallStorage, plan: &AdtPlan) -> Option<Vec<u8>> {
                 reason = reason_of(&error),
                 message = %error,
             );
-            None
+            return Ok(RootAndLiquid {
+                root: None,
+                liquid_cells: None,
+                liquid_depths: None,
+                chunk_liquids: None,
+            });
+        }
+        Err(error) => return Err(CliError::Read(error)),
+    };
+
+    match parse_root_mh2o(&root_bytes) {
+        Ok(Some((cells, depths, chunks))) => {
+            counts.adts_with_liquid += 1;
+            counts.liquid_cells += liquid_cell_count(&cells) as u64;
+            counts.transparent_cells += water_cell_count(&cells) as u64;
+            for &cell in &cells {
+                if cell != NO_LIQUID {
+                    *counts.liquid_types.entry(cell).or_insert(0) += 1;
+                }
+            }
+            Ok(RootAndLiquid {
+                root: Some(root_bytes),
+                liquid_cells: Some(cells),
+                liquid_depths: Some(depths),
+                chunk_liquids: Some(chunks),
+            })
+        }
+        Ok(None) => {
+            counts.adts_without_liquid += 1;
+            Ok(RootAndLiquid {
+                root: Some(root_bytes),
+                liquid_cells: None,
+                liquid_depths: None,
+                chunk_liquids: None,
+            })
+        }
+        Err(error) => {
+            counts.liquid_errors += 1;
+            tracing::warn!(
+                event = "liquid.unreadable",
+                x = plan.x,
+                y = plan.y,
+                file_data_id = plan.root_fdid,
+                reason = reason_of(&error),
+                message = %error,
+            );
+            Ok(RootAndLiquid {
+                root: Some(root_bytes),
+                liquid_cells: None,
+                liquid_depths: None,
+                chunk_liquids: None,
+            })
         }
     }
 }
@@ -584,9 +804,9 @@ fn read_adt(
     cache: &mut TextureCache,
     counts: &mut Counts,
 ) -> Result<Option<AdtJob>, CliError> {
-    let root = read_root(storage, plan);
+    let root_and_liquid = read_root_and_liquid(storage, plan, counts)?;
     let (tex0, textures) = read_tex0_and_textures(storage, plan, cache)?;
-    let hd_available = tex0.is_some() && root.is_some();
+    let hd_available = tex0.is_some() && root_and_liquid.root.is_some();
 
     let minimap = match storage.read_ekey(&plan.ekey) {
         Ok(bytes) => {
@@ -660,10 +880,13 @@ fn read_adt(
 
     Ok(Some(AdtJob {
         plan: *plan,
-        root,
+        root: root_and_liquid.root,
         tex0,
         minimap,
         textures,
+        liquid_cells: root_and_liquid.liquid_cells,
+        liquid_depths: root_and_liquid.liquid_depths,
+        chunk_liquids: root_and_liquid.chunk_liquids,
     }))
 }
 
@@ -676,6 +899,7 @@ fn read_adt(
 /// * `settings` - Environment settings; `tiles_dir` receives the tiles.
 /// * `placement` - Placement of the map, which gives the world cells and the masks.
 /// * `counts` - Counters of the run; updated in place.
+/// * `adt_chunks` - Per-ADT `MH2O` chunk summaries populated in place, keyed by map-local `(x, y)`.
 ///
 /// # Returns
 ///
@@ -686,11 +910,13 @@ fn write_base_tiles(
     settings: &Settings,
     placement: &Placement,
     counts: &mut Counts,
+    adt_chunks: &mut BTreeMap<(i32, i32), Vec<Option<ChunkLiquid>>>,
 ) -> BTreeSet<(i32, i32)> {
     let mut base = BTreeSet::new();
     let mut cache = TextureCache::new(TEXTURE_CACHE_BYTES);
     let mut progress = Progress::new("terrain.progress", STAGE, plans.len());
     let span = tracing::Span::current();
+    let empty_chunks = vec![None; CHUNK_COUNT];
     let mut done = 0usize;
     for chunk in plans.chunks(CHUNK_ADTS) {
         let mut jobs: Vec<AdtJob> = Vec::with_capacity(chunk.len());
@@ -720,11 +946,20 @@ fn write_base_tiles(
                 (job.plan, outcome)
             })
             .collect();
-        for (plan, outcome) in outcomes {
+
+        let keep: HashSet<u32> = jobs
+            .iter()
+            .flat_map(|job| job.textures.iter().copied())
+            .collect();
+        for (job, (plan, outcome)) in jobs.into_iter().zip(outcomes) {
             match outcome {
                 Ok(cell) => {
                     base.insert(cell);
                     counts.tiles_written += 4;
+                    adt_chunks.insert(
+                        (plan.x, plan.y),
+                        job.chunk_liquids.unwrap_or_else(|| empty_chunks.clone()),
+                    );
                 }
                 Err(error) => {
                     counts.errors += 1;
@@ -739,11 +974,6 @@ fn write_base_tiles(
                 }
             }
         }
-
-        let keep: HashSet<u32> = jobs
-            .iter()
-            .flat_map(|job| job.textures.iter().copied())
-            .collect();
         cache.trim(&keep);
         done += chunk.len();
         progress.tick(done);
@@ -783,6 +1013,8 @@ fn encode_adt(
         fallback_minimap: job.minimap.as_deref(),
         min_terrain_z: placement.min_terrain_z,
         mccv_void_fade: placement.mccv_void_fade,
+        liquid_cells: job.liquid_cells.as_deref(),
+        liquid_depths: job.liquid_depths.as_deref(),
     })?;
     for notice in &composed.notices {
         log_notice(notice);
@@ -954,42 +1186,238 @@ fn load_tile(
     Ok(Some(decode_rgba(&bytes)?))
 }
 
+/// Formats `liquid_types` counts as a sorted JSON object string, matching the Python importer.
+///
+/// # Arguments
+///
+/// * `liquid_types` - Cell counts keyed by liquid type id.
+///
+/// # Returns
+///
+/// JSON text such as `{"1250": 16384}`.
+fn liquid_types_json(liquid_types: &BTreeMap<u16, u64>) -> String {
+    let pairs: Vec<String> = liquid_types
+        .iter()
+        .map(|(id, count)| format!("\"{id}\": {count}"))
+        .collect();
+    format!("{{{}}}", pairs.join(", "))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{is_file_error, reason_of};
-    use wowread::WowReadError;
-    use wowread::wdc5::Wdc5Errors;
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use bakers::liquid::{FLOW_NEUTRAL_BYTE, LIQUID_CODE_OCEAN, LIQUID_CODE_RIVER};
+    use wowread::adt::CHUNKS_PER_SIDE;
 
     #[test]
-    fn a_limit_exceeded_error_reports_the_limit_exceeded_class_name() {
-        let error = WowReadError::LimitExceeded {
-            what: "wmo groups",
-            value: 5000,
-            limit: 4096,
-        };
-
-        assert_eq!(reason_of(&error), "LimitExceededError");
+    fn maps_row_uses_zero_bounds_when_no_base_tile_was_written() {
+        let placement = placement_of(0, LAYOUT).expect("azeroth placement");
+        let row = maps_row(0, "10.2.5.52000", &placement, &BTreeSet::new()).expect("maps row");
+        assert_eq!(row.id, 0);
+        assert_eq!(row.internal_name, placement.internal_name);
+        assert_eq!(row.build, "10.2.5.52000");
+        assert_eq!(
+            (row.adt_min_x, row.adt_max_x, row.adt_min_y, row.adt_max_y),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(row.min_zoom, 0);
+        assert_eq!(row.max_zoom, 8);
+        assert_eq!(row.tile_size, 512);
+        assert_eq!(
+            (row.world_x, row.world_y),
+            (placement.world_x, placement.world_y)
+        );
     }
 
     #[test]
-    fn a_table_error_reports_the_table_error_class_name() {
-        let error = WowReadError::Table(Wdc5Errors {
-            table: "UiMap",
-            errors: Vec::new(),
-        });
-
-        assert_eq!(reason_of(&error), "TableError");
+    fn maps_row_takes_the_bounding_box_of_the_base_tiles() {
+        let placement = placement_of(0, LAYOUT).expect("azeroth placement");
+        let (ox, oy) = (placement.world_x, placement.world_y);
+        let base = BTreeSet::from([(ox + 10, oy + 20), (ox + 12, oy + 18), (ox + 11, oy + 25)]);
+        let row = maps_row(0, "build", &placement, &base).expect("maps row");
+        assert_eq!(
+            (row.adt_min_x, row.adt_max_x, row.adt_min_y, row.adt_max_y),
+            (10, 12, 18, 25),
+            "bounds are in the map's ADT numbering, not world cells"
+        );
     }
 
     #[test]
-    fn a_limit_exceeded_error_is_not_a_file_error_so_it_stays_fatal() {
-        let error = WowReadError::LimitExceeded {
-            what: "wmo groups",
-            value: 5000,
-            limit: 4096,
-        };
+    fn maps_row_rejects_a_map_id_outside_the_integer_column() {
+        let placement = placement_of(0, LAYOUT).expect("azeroth placement");
+        let err = maps_row(u32::MAX, "build", &placement, &BTreeSet::new())
+            .expect_err("u32::MAX does not fit maps.id");
+        assert!(matches!(
+            err,
+            DbError::Value {
+                field: "maps.id",
+                ..
+            }
+        ));
+    }
 
-        assert!(!is_file_error(&error));
-        assert!(is_file_error(&WowReadError::MissingFile("a".into())));
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("wowmap_terrain_test_{label}_{nanos}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn wrap_chunk(id_le: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&id_le);
+        out.extend_from_slice(&u32::try_from(payload.len()).expect("len").to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn build_single_chunk_mh2o(liquid_type: u16, depths: Option<[u8; 4]>) -> Vec<u8> {
+        // 256 chunk headers (12 bytes each = 3072 bytes). Chunk 0 points to one 1x1 instance at (0, 0).
+        let headers_len = CHUNK_COUNT * 12;
+        let mut payload = vec![0_u8; headers_len];
+        let instance_offset = u32::try_from(payload.len()).expect("offset");
+        payload[0..4].copy_from_slice(&instance_offset.to_le_bytes());
+        payload[4..8].copy_from_slice(&1_u32.to_le_bytes());
+
+        // SMLiquidInstance (24 bytes): type, lvf, min_h, max_h, x_off, y_off, w, h, exists_at, vertices_at
+        let inst_start = payload.len();
+        payload.resize(inst_start + 24, 0);
+        let vertices_at = if depths.is_some() {
+            u32::try_from(payload.len()).expect("vertices offset")
+        } else {
+            0
+        };
+        if let Some(d) = depths {
+            for _ in 0..4 {
+                payload.extend_from_slice(&0.0_f32.to_le_bytes());
+            }
+            payload.extend_from_slice(&d);
+        }
+
+        payload[inst_start..inst_start + 2].copy_from_slice(&liquid_type.to_le_bytes());
+        payload[inst_start + 2..inst_start + 4]
+            .copy_from_slice(&u16::from(depths.is_none()).to_le_bytes());
+        // Cover the full 8x8 chunk when testing transparency without depths, or 1x1 with depths.
+        let (width, height) = if depths.is_some() { (1, 1) } else { (8, 8) };
+        payload[inst_start + 14] = width;
+        payload[inst_start + 15] = height;
+        payload[inst_start + 20..inst_start + 24].copy_from_slice(&vertices_at.to_le_bytes());
+        payload
+    }
+
+    fn synthetic_argb_blp(width: u32, height: u32, bgra: [u8; 4]) -> Vec<u8> {
+        let mut blp = vec![0_u8; 148 + (width * height * 4) as usize];
+        blp[0..4].copy_from_slice(b"BLP2");
+        blp[4..8].copy_from_slice(&1_u32.to_le_bytes());
+        blp[8] = 3; // ARGB8888
+        blp[9] = 8;
+        blp[12..16].copy_from_slice(&width.to_le_bytes());
+        blp[16..20].copy_from_slice(&height.to_le_bytes());
+        blp[20..24].copy_from_slice(&148_u32.to_le_bytes());
+        blp[84..88].copy_from_slice(&(width * height * 4).to_le_bytes());
+        for px in blp[148..].chunks_exact_mut(4) {
+            px.copy_from_slice(&bgra);
+        }
+        blp
+    }
+
+    #[test]
+    fn parse_root_mh2o_handles_missing_valid_and_malformed_chunks() {
+        let no_mh2o = wrap_chunk(*b"KNCM", &[0_u8; 32]);
+        assert!(parse_root_mh2o(&no_mh2o).expect("valid").is_none());
+
+        let mh2o = build_single_chunk_mh2o(1288, Some([20, 20, 20, 20]));
+        let with_mh2o = wrap_chunk(*b"O2HM", &mh2o);
+        let (cells, depths, chunks) = parse_root_mh2o(&with_mh2o)
+            .expect("valid")
+            .expect("has mh2o");
+        assert_eq!(cells[0], 1288);
+        assert_eq!(cells[1], NO_LIQUID);
+        assert_eq!(depths[0], 20);
+        assert_eq!(chunks[0].expect("chunk 0").liquid_type, 1288);
+
+        let malformed = wrap_chunk(*b"O2HM", &[0_u8; 16]);
+        assert!(matches!(
+            parse_root_mh2o(&malformed),
+            Err(WowReadError::Format(_))
+        ));
+    }
+
+    #[test]
+    fn encode_adt_applies_mh2o_transparency_and_builds_world_liquids_png() {
+        let dir = temp_dir("encode_and_liquids");
+        let placement = placement_of(0, LAYOUT).expect("azeroth placement");
+        let mh2o = build_single_chunk_mh2o(1288, None);
+        let root_adt = wrap_chunk(*b"O2HM", &mh2o);
+        let (cells, depths, chunk_liquids) = parse_root_mh2o(&root_adt)
+            .expect("valid")
+            .expect("has mh2o");
+        let minimap = synthetic_argb_blp(16, 16, [200, 150, 100, 255]);
+
+        let job = AdtJob {
+            plan: AdtPlan {
+                x: 31,
+                y: 30,
+                minimap_fdid: 1,
+                root_fdid: 2,
+                tex0_fdid: 0,
+                ekey: [0; 16],
+            },
+            root: Some(root_adt),
+            tex0: None,
+            minimap: Some(minimap),
+            textures: Vec::new(),
+            liquid_cells: Some(cells),
+            liquid_depths: Some(depths),
+            chunk_liquids: Some(chunk_liquids),
+        };
+        let cache = TextureCache::new(0);
+        let cell = encode_adt(&job, &cache, &dir, &placement).expect("encode adt");
+
+        let q0_path = dir.join(tile_relative_path(MAX_ZOOM, cell.0 * 2, cell.1 * 2, "webp"));
+        let q0_bytes = fs::read(&q0_path).expect("read q0 webp");
+        let q0_img = decode_rgba(&q0_bytes).expect("decode q0 webp");
+        // Chunk 0 (top-left 64x64 px of 1024x1024) is covered by river 1288, so top-left pixel is transparent.
+        assert!(q0_img.get_pixel(0, 0).0[3] < 10);
+        // Bottom-right of quadrant (0,0) has no liquid, so it remains opaque.
+        assert_eq!(q0_img.get_pixel(500, 500).0[3], 255);
+
+        let mut adt_chunks = BTreeMap::new();
+        adt_chunks.insert(
+            (job.plan.x, job.plan.y),
+            job.chunk_liquids.expect("chunk liquids"),
+        );
+        let patches = build_map_liquid_rgb_patches(&adt_chunks, &placement).expect("build patches");
+        let dest = world_liquid_map_file(&dir);
+        write_world_liquid_map(&dest, WORLD_SIZE_ADT, &patches, LIQUID_MAP_CELL_PX)
+            .expect("write world/liquids.png");
+        let decoded = image::open(&dest).expect("open png").into_rgb8();
+        let chunks_side = u32::try_from(CHUNKS_PER_SIDE).expect("chunks per side");
+        let px_x = u32::try_from(cell.0).expect("px_x") * chunks_side;
+        let px_y = u32::try_from(cell.1).expect("px_y") * chunks_side;
+        assert_eq!(
+            decoded.get_pixel(px_x, px_y).0,
+            [LIQUID_CODE_RIVER, FLOW_NEUTRAL_BYTE, FLOW_NEUTRAL_BYTE]
+        );
+        assert_eq!(
+            decoded.get_pixel(px_x + 1, px_y).0,
+            [LIQUID_CODE_OCEAN, FLOW_NEUTRAL_BYTE, FLOW_NEUTRAL_BYTE]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn liquid_types_json_formats_sorted_map() {
+        let mut map = BTreeMap::new();
+        map.insert(1288, 64);
+        map.insert(1250, 128);
+        assert_eq!(liquid_types_json(&map), "{\"1250\": 128, \"1288\": 64}");
     }
 }

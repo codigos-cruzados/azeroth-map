@@ -12,14 +12,18 @@ path = "src/main.rs"
 
 [dependencies]
 bakers = { workspace = true }
+basis = { workspace = true }
 clap = { workspace = true }
+impostor = { workspace = true }
 image = { workspace = true }
 navmesh = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }
+postgres = { workspace = true }
 rayon = { workspace = true }
 routedata = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true }

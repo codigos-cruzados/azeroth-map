@@ -1,13 +1,13 @@
 # AGENTS.md (crates)
 
-Rust Cargo workspace of the importer and route planner: `wowread` (pure parsers), `bakers` (pure transforms and encoders), `navmesh` (pure Recast and Detour adapter), `routedata` (pure route-data formats), `router` (pure route planner), `cli`
+Rust Cargo workspace of the importer and route planner: `wowread` (pure parsers), `bakers` (pure transforms and encoders), `navmesh` (pure Recast and Detour adapter), `routedata` (pure route-data formats), `router` (pure route planner), `impostor` (headless wgpu impostor baker), `basis` (safe Basis Universal UASTC encoder), `cli`
 (binary `wowmap-import`, importer I/O) and `routerd` (binary `routerd`, router daemon I/O, threads, HTTP, logs). The root `AGENTS.md` rules apply here too.
 
 Docs: `docs/webgpu-architecture.md` (sections 2 and 14), `docs/tech-stack.md`.
 
 ## Commands (run from the repository root)
 - `mise run rust:check`: rustfmt check and clippy pedantic, warnings as errors.
-- `mise run crates:check`: crate graph. `wowread`, `navmesh` and `routedata` depend on no workspace crate, `bakers` on `wowread` and `navmesh`, `router` on `navmesh` and `routedata`, `routerd` on `router`, `navmesh` and `routedata`, `cli` on `wowread`, `bakers`, `navmesh` and `routedata`; only `navmesh` declares `navmesh-rs`.
+- `mise run crates:check`: crate graph. `wowread`, `navmesh` and `routedata` depend on no workspace crate, `bakers` on `wowread` and `navmesh`, `impostor` on `bakers`, `basis` on `impostor`, `router` on `navmesh` and `routedata`, `routerd` on `router`, `navmesh` and `routedata`, `cli` on `wowread`, `bakers`, `navmesh`, `routedata`, `impostor` and `basis`; only `navmesh` declares `navmesh-rs`.
 - `mise run coverage`: line coverage of `navmesh` and `routedata`, 90% minimum each (`mise run test` runs it).
 - `mise run deny`: cargo-deny (licences, advisories, banned crates, sources).
 - `mise run test`: cargo tests and the importer tests.

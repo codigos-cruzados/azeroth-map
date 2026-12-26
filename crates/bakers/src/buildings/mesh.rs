@@ -8,11 +8,11 @@ use std::collections::HashMap;
 use wowread::m2::{M2Header, M2SkinMesh, MddfEntry, mddf_to_world_coords};
 use wowread::wmo::{ADT_SIZE_YARDS, ModfEntry, modf_to_world_coords};
 
+pub use super::wmb::{CellChunk, encode_tile, encode_tile_v3, encode_wmb, encode_wmb_v3};
 use super::{
     BUILDING_TEX_MAX_SIZE, CLUSTERING_MIN_TRIANGLES, DEFAULT_CLUSTER_CELL_YARDS,
     MEGA_WMO_EXTENT_YARDS, MIN_BUILDING_Z_YARDS, TERRAIN_EXAGGERATION_COMPENSATION,
 };
-pub use super::wmb::{CellChunk, encode_tile, encode_tile_v3, encode_wmb, encode_wmb_v3};
 use crate::error::EncodeError;
 use crate::world::WORLD_SIZE_ADT;
 
@@ -92,7 +92,13 @@ pub fn compensate_vertical_height(z: &[f32], anchor_z: f64) -> Vec<f32> {
     let anchor = anchor_z as f32;
     let inverse = (1.0 / TERRAIN_EXAGGERATION_COMPENSATION) as f32;
     z.iter()
-        .map(|value| if *value > anchor { anchor + (*value - anchor) * inverse } else { *value })
+        .map(|value| {
+            if *value > anchor {
+                anchor + (*value - anchor) * inverse
+            } else {
+                *value
+            }
+        })
         .collect()
 }
 
@@ -131,10 +137,9 @@ pub fn np_maximum(a: f32, b: f32) -> f32 {
 ///
 /// Returns [`EncodeError::InvalidInput`] when the index is outside the table.
 fn fetch<T: Copy>(table: &[T], index: u32) -> Result<T, EncodeError> {
-    table
-        .get(index as usize)
-        .copied()
-        .ok_or_else(|| EncodeError::InvalidInput(format!("index {index} is outside {} vertices", table.len())))
+    table.get(index as usize).copied().ok_or_else(|| {
+        EncodeError::InvalidInput(format!("index {index} is outside {} vertices", table.len()))
+    })
 }
 
 /// Expands indexed triangles into their three corner values.
@@ -151,10 +156,19 @@ fn fetch<T: Copy>(table: &[T], index: u32) -> Result<T, EncodeError> {
 /// # Errors
 ///
 /// Returns [`EncodeError::InvalidInput`] when an index is outside the table.
-pub fn gather_corners<T: Copy>(table: &[T], triangles: &[[u32; 3]]) -> Result<Vec<[T; 3]>, EncodeError> {
+pub fn gather_corners<T: Copy>(
+    table: &[T],
+    triangles: &[[u32; 3]],
+) -> Result<Vec<[T; 3]>, EncodeError> {
     triangles
         .iter()
-        .map(|triangle| Ok([fetch(table, triangle[0])?, fetch(table, triangle[1])?, fetch(table, triangle[2])?]))
+        .map(|triangle| {
+            Ok([
+                fetch(table, triangle[0])?,
+                fetch(table, triangle[1])?,
+                fetch(table, triangle[2])?,
+            ])
+        })
         .collect()
 }
 
@@ -188,7 +202,9 @@ pub fn simplify_mesh_clustering(
     cell_yards: f64,
 ) -> Result<Simplified, EncodeError> {
     if cell_yards <= 0.0 {
-        return Err(EncodeError::InvalidInput(format!("cell_yards must be positive, got {cell_yards}")));
+        return Err(EncodeError::InvalidInput(format!(
+            "cell_yards must be positive, got {cell_yards}"
+        )));
     }
     if uvs.len() != vertices.len() {
         return Err(EncodeError::InvalidInput(format!(
@@ -213,7 +229,8 @@ pub fn simplify_mesh_clustering(
     let mut counts: Vec<f64> = Vec::new();
     let mut inverse: Vec<usize> = Vec::with_capacity(vertices.len());
     for vertex in vertices {
-        let key = [0, 1, 2].map(|axis| (f64::from(vertex[axis]) / cell_yards).round_ties_even() as i64);
+        let key =
+            [0, 1, 2].map(|axis| (f64::from(vertex[axis]) / cell_yards).round_ties_even() as i64);
         let cell = match cell_of.get(&key) {
             Some(cell) => *cell,
             None => {
@@ -239,21 +256,38 @@ pub fn simplify_mesh_clustering(
     for (triangle, material) in triangles.iter().zip(materials) {
         let corner_cells = [
             *inverse.get(triangle[0] as usize).ok_or_else(|| {
-                EncodeError::InvalidInput(format!("index {} is outside {} vertices", triangle[0], vertices.len()))
+                EncodeError::InvalidInput(format!(
+                    "index {} is outside {} vertices",
+                    triangle[0],
+                    vertices.len()
+                ))
             })?,
             *inverse.get(triangle[1] as usize).ok_or_else(|| {
-                EncodeError::InvalidInput(format!("index {} is outside {} vertices", triangle[1], vertices.len()))
+                EncodeError::InvalidInput(format!(
+                    "index {} is outside {} vertices",
+                    triangle[1],
+                    vertices.len()
+                ))
             })?,
             *inverse.get(triangle[2] as usize).ok_or_else(|| {
-                EncodeError::InvalidInput(format!("index {} is outside {} vertices", triangle[2], vertices.len()))
+                EncodeError::InvalidInput(format!(
+                    "index {} is outside {} vertices",
+                    triangle[2],
+                    vertices.len()
+                ))
             })?,
         ];
         let [c0, c1, c2] = corner_cells;
         if c0 == c1 || c1 == c2 || c0 == c2 {
             continue;
         }
-        out.positions.push([simplified[c0], simplified[c1], simplified[c2]]);
-        out.uvs.push([fetch(uvs, triangle[0])?, fetch(uvs, triangle[1])?, fetch(uvs, triangle[2])?]);
+        out.positions
+            .push([simplified[c0], simplified[c1], simplified[c2]]);
+        out.uvs.push([
+            fetch(uvs, triangle[0])?,
+            fetch(uvs, triangle[1])?,
+            fetch(uvs, triangle[2])?,
+        ]);
         out.materials.push(*material);
     }
     Ok(out)
@@ -276,7 +310,10 @@ pub fn simplify_mesh_clustering(
 /// # Errors
 ///
 /// Returns [`EncodeError::InvalidInput`] when an index is outside `positions`.
-pub fn compute_flat_face_normals(positions: &[[f32; 3]], triangles: &[[u32; 3]]) -> Result<Vec<[f32; 3]>, EncodeError> {
+pub fn compute_flat_face_normals(
+    positions: &[[f32; 3]],
+    triangles: &[[u32; 3]],
+) -> Result<Vec<[f32; 3]>, EncodeError> {
     let mirrored: Vec<[f64; 3]> = positions
         .iter()
         .map(|p| [f64::from(p[0]), -f64::from(p[1]), f64::from(p[2])])
@@ -366,7 +403,10 @@ pub fn place_triangles(
     if tri_count == 0 {
         return Ok(Vec::new());
     }
-    if local.uvs.len() != tri_count || local.colors.len() != tri_count || local.fdids.len() != tri_count {
+    if local.uvs.len() != tri_count
+        || local.colors.len() != tri_count
+        || local.fdids.len() != tri_count
+    {
         return Err(EncodeError::InvalidInput(format!(
             "expected {tri_count} uvs, colours and FileDataIDs, got {}, {}, {}",
             local.uvs.len(),
@@ -384,12 +424,24 @@ pub fn place_triangles(
 
     let world_x_off = frame.world_x_off as f32;
     let world_y_off = frame.world_y_off as f32;
-    let wx: Vec<f32> = coords.adt_x.iter().map(|value| value + world_x_off).collect();
-    let wy: Vec<f32> = coords.adt_y.iter().map(|value| value + world_y_off).collect();
+    let wx: Vec<f32> = coords
+        .adt_x
+        .iter()
+        .map(|value| value + world_x_off)
+        .collect();
+    let wy: Vec<f32> = coords
+        .adt_y
+        .iter()
+        .map(|value| value + world_y_off)
+        .collect();
 
     let pos_z = position[1] - frame.z_offset;
     let z_offset = frame.z_offset as f32;
-    let mut z_rel: Vec<f32> = coords.z_yards.iter().map(|value| value - z_offset).collect();
+    let mut z_rel: Vec<f32> = coords
+        .z_yards
+        .iter()
+        .map(|value| value - z_offset)
+        .collect();
     let z_adj: Vec<f32> = if is_mega {
         let lift_wmo = match anchor {
             Anchor::Wmo(entry) => pos_z < 0.0 && (entry.bounds_max[1] - frame.z_offset) < 0.0,
@@ -400,7 +452,10 @@ pub fn place_triangles(
                 *value += (-pos_z) as f32;
             }
         }
-        z_rel.iter().map(|value| np_maximum(*value, MIN_BUILDING_Z_YARDS)).collect()
+        z_rel
+            .iter()
+            .map(|value| np_maximum(*value, MIN_BUILDING_Z_YARDS))
+            .collect()
     } else {
         let anchor_z = if pos_z < 0.0 {
             for value in &mut z_rel {
@@ -410,7 +465,10 @@ pub fn place_triangles(
         } else {
             pos_z
         };
-        let clamped: Vec<f32> = z_rel.iter().map(|value| np_maximum(*value, MIN_BUILDING_Z_YARDS)).collect();
+        let clamped: Vec<f32> = z_rel
+            .iter()
+            .map(|value| np_maximum(*value, MIN_BUILDING_Z_YARDS))
+            .collect();
         compensate_vertical_height(&clamped, anchor_z)
     };
 
@@ -428,7 +486,13 @@ pub fn place_triangles(
 
     let world_extent = frame.world_extent as f32;
     let pos_norm_z: Vec<[f32; 3]> = (0..vertex_count)
-        .map(|index| [wx[index] / world_extent, wy[index] / world_extent, z_adj[index]])
+        .map(|index| {
+            [
+                wx[index] / world_extent,
+                wy[index] / world_extent,
+                z_adj[index],
+            ]
+        })
         .collect();
 
     let mut tile_of: Vec<(i32, i32)> = Vec::with_capacity(tri_count);
@@ -464,7 +528,9 @@ pub fn place_triangles(
             };
             for &triangle in &order[run_start..position_in_order] {
                 let base = triangle * 3;
-                chunk.positions.extend_from_slice(&pos_norm_z[base..base + 3]);
+                chunk
+                    .positions
+                    .extend_from_slice(&pos_norm_z[base..base + 3]);
                 chunk.uvs.extend_from_slice(&local.uvs[triangle]);
                 let normal = face_normals[triangle];
                 chunk.normals.extend_from_slice(&[normal, normal, normal]);
@@ -527,7 +593,13 @@ pub fn group_triangles(
         return Ok(GroupTriangles::default());
     }
     if is_lod0 && triangles.len() > CLUSTERING_MIN_TRIANGLES {
-        let simplified = simplify_mesh_clustering(vertices, uvs, triangles, material_ids, DEFAULT_CLUSTER_CELL_YARDS)?;
+        let simplified = simplify_mesh_clustering(
+            vertices,
+            uvs,
+            triangles,
+            material_ids,
+            DEFAULT_CLUSTER_CELL_YARDS,
+        )?;
         return Ok(GroupTriangles {
             positions: simplified.positions,
             uvs: simplified.uvs,
@@ -554,7 +626,10 @@ pub fn group_triangles(
 /// # Returns
 ///
 /// `(colours, fdids)`, one entry per triangle.
-pub fn palette_for_materials(materials: &[u8], palette: &[([u8; 3], u32)]) -> (Vec<[u8; 3]>, Vec<u32>) {
+pub fn palette_for_materials(
+    materials: &[u8],
+    palette: &[([u8; 3], u32)],
+) -> (Vec<[u8; 3]>, Vec<u32>) {
     let mut colors = Vec::with_capacity(materials.len());
     let mut fdids = vec![0_u32; materials.len()];
     if materials.is_empty() {
@@ -641,7 +716,10 @@ pub fn m2_triangle_geometry(
 /// # Errors
 ///
 /// Returns [`EncodeError::InvalidInput`] when an index is outside the vertices.
-pub fn referenced_extent(vertices: &[[f32; 3]], triangles: &[[u32; 3]]) -> Result<f64, EncodeError> {
+pub fn referenced_extent(
+    vertices: &[[f32; 3]],
+    triangles: &[[u32; 3]],
+) -> Result<f64, EncodeError> {
     if triangles.is_empty() {
         return Ok(0.0);
     }
@@ -656,7 +734,9 @@ pub fn referenced_extent(vertices: &[[f32; 3]], triangles: &[[u32; 3]]) -> Resul
             }
         }
     }
-    let extent = (0..3).map(|axis| high[axis] - low[axis]).fold(f32::NEG_INFINITY, f32::max);
+    let extent = (0..3)
+        .map(|axis| high[axis] - low[axis])
+        .fold(f32::NEG_INFINITY, f32::max);
     Ok(f64::from(extent))
 }
 

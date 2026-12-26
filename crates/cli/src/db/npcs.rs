@@ -8,8 +8,7 @@ use super::{DbError, connect, ensure_tables, to_i32, to_i64};
 use wowread::addon_questiedb::NpcRecord;
 
 /// Table check of the `npcs` write. Python raises `MigrationMissingError` with this text when either table is missing.
-const NPCS_TABLES_CHECK: &str =
-    "SELECT to_regclass('public.npcs') IS NOT NULL AND to_regclass('public.map_points') IS NOT NULL";
+const NPCS_TABLES_CHECK: &str = "SELECT to_regclass('public.npcs') IS NOT NULL AND to_regclass('public.map_points') IS NOT NULL";
 
 /// Message raised when `npcs` or `map_points` is missing.
 const NPCS_MISSING_MESSAGE: &str = "npcs/map_points tables missing; run DB migrations first.";
@@ -62,10 +61,36 @@ pub struct MapPointRecord {
     pub lat: f64,
 }
 
-/// Upserts NPC rows and inserts map points in one transaction.
+impl From<&bakers::points::MapPoint> for MapPointRecord {
+    /// Converts a decoded point into its database row.
+    ///
+    /// # Arguments
+    ///
+    /// * `point` - The decoded point.
+    ///
+    /// # Returns
+    ///
+    /// The row, with the map id narrowed to `i32` (row ids are well inside that range).
+    fn from(point: &bakers::points::MapPoint) -> Self {
+        Self {
+            layer: point.layer.clone(),
+            kind: point.kind.clone(),
+            icon: point.icon.clone(),
+            map_id: i32::try_from(point.map_id).unwrap_or(i32::MAX),
+            npc_id: point.npc_id,
+            label: point.label.clone(),
+            sublabel: point.sublabel.clone(),
+            meta: point.meta.clone(),
+            lng: point.lng,
+            lat: point.lat,
+        }
+    }
+}
+
+/// Upserts NPC rows and replaces the imported map points in one transaction.
 ///
-/// NPCs are upserted by id. Points are plain inserts. The Python importer's `run_npcs_import` passes no points, so a run
-/// writes only `npcs`. Empty slices skip their statement, as the Python code does. The connection string is never logged.
+/// NPCs are upserted by id. Before the points are inserted, every row of each imported layer is deleted, as the Python
+/// importer does, so a repeated run does not duplicate them; the `user` layer is never touched. The connection string is never logged.
 ///
 /// # Arguments
 ///
@@ -87,7 +112,12 @@ pub fn upsert_npcs_and_points(
     npcs: &[NpcRecord],
     points: &[MapPointRecord],
 ) -> Result<(usize, usize), DbError> {
-    let _span = info_span!("db", operation = "upsert_npcs_and_points", table = "npcs,map_points").entered();
+    let _span = info_span!(
+        "db",
+        operation = "upsert_npcs_and_points",
+        table = "npcs,map_points"
+    )
+    .entered();
     let mut client = connect(database_url)?;
     let mut transaction = client.transaction().map_err(DbError::Statement)?;
     ensure_tables(&mut transaction, NPCS_TABLES_CHECK, NPCS_MISSING_MESSAGE)?;
@@ -96,7 +126,16 @@ pub fn upsert_npcs_and_points(
         let statement = transaction
             .prepare_typed(
                 UPSERT_NPC_SQL,
-                &[Type::INT4, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::INT4, Type::INT8],
+                &[
+                    Type::INT4,
+                    Type::TEXT,
+                    Type::TEXT,
+                    Type::TEXT,
+                    Type::TEXT,
+                    Type::TEXT,
+                    Type::INT4,
+                    Type::INT8,
+                ],
             )
             .map_err(DbError::Statement)?;
         for npc in npcs {
@@ -115,11 +154,25 @@ pub fn upsert_npcs_and_points(
                 &rank,
                 &npc_flags,
             ];
-            transaction.execute(&statement, &params).map_err(DbError::Statement)?;
+            transaction
+                .execute(&statement, &params)
+                .map_err(DbError::Statement)?;
         }
     }
 
     if !points.is_empty() {
+        let mut layers: Vec<String> = points
+            .iter()
+            .filter(|point| point.layer != "user")
+            .map(|point| point.layer.clone())
+            .collect();
+        layers.sort();
+        layers.dedup();
+        if !layers.is_empty() {
+            transaction
+                .execute("DELETE FROM map_points WHERE layer = ANY($1)", &[&layers])
+                .map_err(DbError::Statement)?;
+        }
         let statement = transaction
             .prepare_typed(
                 INSERT_POINT_SQL,
@@ -155,7 +208,9 @@ pub fn upsert_npcs_and_points(
                 &point.lng,
                 &point.lat,
             ];
-            transaction.execute(&statement, &params).map_err(DbError::Statement)?;
+            transaction
+                .execute(&statement, &params)
+                .map_err(DbError::Statement)?;
         }
     }
 

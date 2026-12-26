@@ -47,6 +47,17 @@ impl Listfile {
         Self { fdid_by_path }
     }
 
+    /// Iterates every kept entry as `(path, FileDataID)`, in no particular order.
+    ///
+    /// # Returns
+    ///
+    /// The entries.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, u32)> {
+        self.fdid_by_path
+            .iter()
+            .map(|(path, fdid)| (path.as_str(), *fdid))
+    }
+
     /// Returns how many paths the listfile holds.
     ///
     /// # Returns

@@ -1,8 +1,9 @@
 # Cargo workspace of the Rust importer (`wowmap-import`) and route planner daemon (`routerd`).
 #
 # Crates: `wowread` (pure parsers), `bakers` (pure transforms and encoders), `navmesh` (pure adapter over the Recast
-# and Detour port), `routedata` (pure route-data formats), `router` (pure route planner), `cli` (importer I/O,
-# threads, logs), `routerd` (router daemon I/O, threads, HTTP, logs).
+# and Detour port), `routedata` (pure route-data formats), `router` (pure route planner), `impostor` (headless wgpu
+# foliage baker), `basis` (safe Basis Universal encoder), `cli` (importer I/O, threads, logs), `routerd` (router daemon
+# I/O, threads, HTTP, logs).
 # Dependency rules and lint policy: docs/webgpu-architecture.md, sections 2, 14 and 19.
 
 [workspace]
@@ -13,6 +14,8 @@ members = [
     "crates/navmesh",
     "crates/routedata",
     "crates/router",
+    "crates/impostor",
+    "crates/basis",
     "crates/routerd",
     "crates/cli",
 ]
@@ -26,18 +29,23 @@ publish = false
 [workspace.dependencies]
 # Internal crates
 bakers = { path = "crates/bakers" }
+basis = { path = "crates/basis" }
+impostor = { path = "crates/impostor" }
 navmesh = { path = "crates/navmesh" }
 router = { path = "crates/router" }
 routedata = { path = "crates/routedata" }
 wowread = { path = "crates/wowread" }
 
 # External crates (versions as checked against Context7 where indexed; see the report for the unindexed ones)
+blake2 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
 flate2 = "1"
+half = "2"
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 navmesh-rs = { version = "=0.2.6", default-features = false, features = ["std", "recast", "detour", "polyref64"] }
 opentelemetry = "0.30"
 opentelemetry_sdk = "0.30"
+postgres = "0.19"
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

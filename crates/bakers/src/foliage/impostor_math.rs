@@ -26,7 +26,16 @@ pub const ALPHA_CLAMP: f64 = 0.5;
 pub const KTX2_ZSTD_LEVEL: i32 = crate::foliage::repack::DEFAULT_ZSTD_LEVEL;
 
 /// Neighbour offsets `(dy, dx)` of the dilation, in the order the Python loop visits them.
-const DILATE_OFFSETS: [(isize, isize); 8] = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)];
+const DILATE_OFFSETS: [(isize, isize); 8] = [
+    (-1, -1),
+    (-1, 0),
+    (-1, 1),
+    (0, -1),
+    (0, 1),
+    (1, -1),
+    (1, 0),
+    (1, 1),
+];
 
 /// Builds an [`EncodeError::InvalidInput`] from a message.
 ///
@@ -66,7 +75,11 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 ///
 /// `a × b`.
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 
 /// Euclidean length of an `f64` vector.
@@ -250,7 +263,11 @@ pub fn dilate(
         )));
     }
     let mut work: Vec<Vec<f64>> = (0..channels)
-        .map(|channel| (0..pixel_count).map(|pixel| f64::from(pixels[pixel * stride + channel])).collect())
+        .map(|channel| {
+            (0..pixel_count)
+                .map(|pixel| f64::from(pixels[pixel * stride + channel]))
+                .collect()
+        })
         .collect();
     let mut current = mask.to_vec();
     for _ in 0..iterations {
@@ -276,7 +293,9 @@ pub fn dilate(
                 }
             }
         }
-        let grow: Vec<bool> = (0..pixel_count).map(|pixel| !current[pixel] && counts[pixel] > 0.0).collect();
+        let grow: Vec<bool> = (0..pixel_count)
+            .map(|pixel| !current[pixel] && counts[pixel] > 0.0)
+            .collect();
         for (channel, values) in work.iter_mut().enumerate() {
             for pixel in 0..pixel_count {
                 if grow[pixel] {
@@ -344,7 +363,11 @@ impl Grid {
                 cells.push(self.cells[y * self.width + x]);
             }
         }
-        Grid { width, height, cells }
+        Grid {
+            width,
+            height,
+            cells,
+        }
     }
 
     /// Converts the grid back to an 8-bit RGBA image, clipping every channel to `[0, 255]`.
@@ -357,10 +380,17 @@ impl Grid {
     ///
     /// Returns [`EncodeError::InvalidInput`] when the cell count does not match the dimensions.
     fn to_rgba(&self) -> Result<RgbaImage, EncodeError> {
-        let bytes: Vec<u8> = self.cells.iter().flat_map(|cell| cell.map(clip_to_byte)).collect();
-        let width = u32::try_from(self.width).map_err(|_| invalid("mip width does not fit in u32"))?;
-        let height = u32::try_from(self.height).map_err(|_| invalid("mip height does not fit in u32"))?;
-        RgbaImage::from_raw(width, height, bytes).ok_or_else(|| invalid("mip buffer does not match its dimensions"))
+        let bytes: Vec<u8> = self
+            .cells
+            .iter()
+            .flat_map(|cell| cell.map(clip_to_byte))
+            .collect();
+        let width =
+            u32::try_from(self.width).map_err(|_| invalid("mip width does not fit in u32"))?;
+        let height =
+            u32::try_from(self.height).map_err(|_| invalid("mip height does not fit in u32"))?;
+        RgbaImage::from_raw(width, height, bytes)
+            .ok_or_else(|| invalid("mip buffer does not match its dimensions"))
     }
 }
 
@@ -433,7 +463,11 @@ pub fn alpha_weighted_mips(
         let width = current_albedo.width / 2 * 2;
         current_albedo = current_albedo.crop(height, width);
         current_surface = current_surface.crop(height, width);
-        let alpha: Vec<f64> = current_albedo.cells.iter().map(|cell| cell[3] / 255.0).collect();
+        let alpha: Vec<f64> = current_albedo
+            .cells
+            .iter()
+            .map(|cell| cell[3] / 255.0)
+            .collect();
         let half_height = height / 2;
         let half_width = width / 2;
         let mut next_albedo = Vec::with_capacity(half_height * half_width);
@@ -443,17 +477,27 @@ pub fn alpha_weighted_mips(
                 let cells = block(width, i, j);
 
                 let pooled_alpha = sum4(cells.map(|cell| alpha[cell])) * 0.25;
-                let safe_alpha = if pooled_alpha > 1e-5 { pooled_alpha } else { 1.0 };
+                let safe_alpha = if pooled_alpha > 1e-5 {
+                    pooled_alpha
+                } else {
+                    1.0
+                };
                 let mut albedo_cell = [0.0_f64; 4];
                 for (channel, out) in albedo_cell.iter_mut().take(3).enumerate() {
-                    let pooled = sum4(cells.map(|cell| current_albedo.cells[cell][channel] * alpha[cell])) * 0.25;
+                    let pooled =
+                        sum4(cells.map(|cell| current_albedo.cells[cell][channel] * alpha[cell]))
+                            * 0.25;
                     *out = (pooled / safe_alpha).clamp(0.0, 255.0);
                 }
                 albedo_cell[3] = pooled_alpha * 255.0;
                 next_albedo.push(albedo_cell);
 
                 let normal_weight = sum4(cells.map(|cell| alpha[cell])) * 0.25;
-                let safe_weight = if normal_weight > 1e-5 { normal_weight } else { 1.0 };
+                let safe_weight = if normal_weight > 1e-5 {
+                    normal_weight
+                } else {
+                    1.0
+                };
                 let average = |value: &dyn Fn(usize) -> f64| -> f64 {
                     let total = sum4(cells.map(|cell| value(cell) * alpha[cell]));
                     total * 0.25 / safe_weight
@@ -468,7 +512,8 @@ pub fn alpha_weighted_mips(
                 let average_x = average(&nx);
                 let average_y = average(&ny);
                 let average_z = average(&nz);
-                let length = (average_x * average_x + average_y * average_y + average_z * average_z).sqrt();
+                let length =
+                    (average_x * average_x + average_y * average_y + average_z * average_z).sqrt();
                 let length = if length > 1e-6 { length } else { 1.0 };
                 let surface_cell = [
                     (average_x / length * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0,
@@ -479,8 +524,16 @@ pub fn alpha_weighted_mips(
                 next_surface.push(surface_cell);
             }
         }
-        current_albedo = Grid { width: half_width, height: half_height, cells: next_albedo };
-        current_surface = Grid { width: half_width, height: half_height, cells: next_surface };
+        current_albedo = Grid {
+            width: half_width,
+            height: half_height,
+            cells: next_albedo,
+        };
+        current_surface = Grid {
+            width: half_width,
+            height: half_height,
+            cells: next_surface,
+        };
         albedo_levels.push(current_albedo.to_rgba()?);
         surface_levels.push(current_surface.to_rgba()?);
     }
@@ -508,8 +561,8 @@ pub struct CombinedTextures {
 /// # Arguments
 ///
 /// * `tri_uvs` - Per-triangle UVs, three per triangle.
-/// * `tri_fdids` - Effective texture FileDataID of each triangle, aligned with `tri_uvs`.
-/// * `textures` - Decoded RGBA textures by FileDataID.
+/// * `tri_fdids` - Effective texture `FileDataID` of each triangle, aligned with `tri_uvs`.
+/// * `textures` - Decoded RGBA textures by `FileDataID`.
 ///
 /// # Returns
 ///
@@ -525,9 +578,15 @@ pub fn combine_textures(
     textures: &BTreeMap<u32, RgbaImage>,
 ) -> Result<CombinedTextures, EncodeError> {
     if tri_uvs.len() != tri_fdids.len() {
-        return Err(invalid("one UV triple and one texture id per triangle are required"));
+        return Err(invalid(
+            "one UV triple and one texture id per triangle are required",
+        ));
     }
-    let present: BTreeSet<u32> = tri_fdids.iter().copied().filter(|fdid| textures.contains_key(fdid)).collect();
+    let present: BTreeSet<u32> = tri_fdids
+        .iter()
+        .copied()
+        .filter(|fdid| textures.contains_key(fdid))
+        .collect();
     if present.is_empty() {
         return Err(invalid("species has no available textures"));
     }
@@ -560,14 +619,27 @@ pub fn combine_textures(
             resized = resize(image, size, size, FilterType::Lanczos3);
             &resized
         };
-        replace(&mut atlas, source, i64::from(column as u32 * size), i64::from(row as u32 * size));
+        replace(
+            &mut atlas,
+            source,
+            i64::from(column as u32 * size),
+            i64::from(row as u32 * size),
+        );
     }
     let tri_cells = if grid >= 2 {
-        tri_fdids.iter().map(|fdid| cells.get(fdid).copied().unwrap_or(0)).collect()
+        tri_fdids
+            .iter()
+            .map(|fdid| cells.get(fdid).copied().unwrap_or(0))
+            .collect()
     } else {
         vec![0_u8; tri_fdids.len()]
     };
-    Ok(CombinedTextures { atlas, uvs: tri_uvs.to_vec(), grid: grid as u8, tri_cells })
+    Ok(CombinedTextures {
+        atlas,
+        uvs: tri_uvs.to_vec(),
+        grid: grid as u8,
+        tri_cells,
+    })
 }
 
 /// The M2 data and textures a species mesh is built from, all already read.
@@ -579,9 +651,9 @@ pub struct SpeciesMeshParts<'a> {
     pub uvs: &'a [[f32; 2]],
     /// Triangles of the selected skin as vertex indices (`skin.triangles`).
     pub triangles: &'a [[u32; 3]],
-    /// Effective texture FileDataID of each triangle after material resolution, `0` when there is none.
+    /// Effective texture `FileDataID` of each triangle after material resolution, `0` when there is none.
     pub effective_fdids: &'a [u32],
-    /// Decoded RGBA textures by FileDataID; only the textures that could be read locally.
+    /// Decoded RGBA textures by `FileDataID`; only the textures that could be read locally.
     pub textures: &'a BTreeMap<u32, RgbaImage>,
 }
 
@@ -636,10 +708,20 @@ pub fn species_mesh_from_parts(parts: &SpeciesMeshParts<'_>) -> Result<SpeciesMe
     }
 
     let combined = combine_textures(&tri_uvs, &tri_fdids, parts.textures)?;
-    let corner_cells: Vec<u8> = combined.tri_cells.iter().flat_map(|cell| [*cell; 3]).collect();
+    let corner_cells: Vec<u8> = combined
+        .tri_cells
+        .iter()
+        .flat_map(|cell| [*cell; 3])
+        .collect();
 
-    let flat: Vec<[f32; 3]> = tri_positions.iter().flat_map(|triangle| triangle.iter().copied()).collect();
-    let first = flat.first().copied().ok_or_else(|| invalid("species has no corners"))?;
+    let flat: Vec<[f32; 3]> = tri_positions
+        .iter()
+        .flat_map(|triangle| triangle.iter().copied())
+        .collect();
+    let first = flat
+        .first()
+        .copied()
+        .ok_or_else(|| invalid("species has no corners"))?;
     let mut minimum = first;
     let mut maximum = first;
     for point in &flat {
@@ -648,10 +730,19 @@ pub fn species_mesh_from_parts(parts: &SpeciesMeshParts<'_>) -> Result<SpeciesMe
             maximum[axis] = maximum[axis].max(point[axis]);
         }
     }
-    let center_xy = [(minimum[0] + maximum[0]) * 0.5, (minimum[1] + maximum[1]) * 0.5];
+    let center_xy = [
+        (minimum[0] + maximum[0]) * 0.5,
+        (minimum[1] + maximum[1]) * 0.5,
+    ];
     let positions: Vec<[f32; 3]> = flat
         .iter()
-        .map(|point| [point[0] - center_xy[0], point[1] - center_xy[1], point[2] - minimum[2]])
+        .map(|point| {
+            [
+                point[0] - center_xy[0],
+                point[1] - center_xy[1],
+                point[2] - minimum[2],
+            ]
+        })
         .collect();
 
     let mut normals: Vec<[f32; 3]> = Vec::with_capacity(tri_positions.len());
@@ -696,7 +787,11 @@ pub fn species_mesh_from_parts(parts: &SpeciesMeshParts<'_>) -> Result<SpeciesMe
         texture_width: f64::from(atlas_width),
         texture_height: f64::from(atlas_height),
     };
-    let uvs: Vec<[f32; 2]> = combined.uvs.iter().flat_map(|triangle| triangle.iter().copied()).collect();
+    let uvs: Vec<[f32; 2]> = combined
+        .uvs
+        .iter()
+        .flat_map(|triangle| triangle.iter().copied())
+        .collect();
     let colors = vec![[1.0_f32; 4]; positions.len()];
     Ok(SpeciesMesh {
         positions,
@@ -729,10 +824,11 @@ pub fn species_mesh_from_parts(parts: &SpeciesMeshParts<'_>) -> Result<SpeciesMe
 ///
 /// Returns [`EncodeError::InvalidInput`] when the index is past the end of the table.
 fn gather<T: Copy>(table: &[T], index: u32, what: &str) -> Result<T, EncodeError> {
-    table
-        .get(index as usize)
-        .copied()
-        .ok_or_else(|| invalid(format!("triangle index {index} is outside the M2 {what} table")))
+    table.get(index as usize).copied().ok_or_else(|| {
+        invalid(format!(
+            "triangle index {index} is outside the M2 {what} table"
+        ))
+    })
 }
 
 /// Subtracts two `f32` vectors.
@@ -760,7 +856,11 @@ fn sub3_f32(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 ///
 /// `a × b`, every product and difference rounded to `f32`.
 fn cross3_f32(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 
 /// Euclidean length of an `f32` vector, `sqrt(x² + y² + z²)` evaluated in `f32`.

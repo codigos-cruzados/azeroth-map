@@ -18,13 +18,19 @@ use crate::chunk::find_chunk;
 use crate::error::{Result, format_error, le_u32_at};
 
 /// Map chunks per side of one ADT.
-const CHUNKS_PER_SIDE: usize = 16;
+pub const CHUNKS_PER_SIDE: usize = 16;
 
 /// Number of map chunks in one ADT.
 const CHUNK_COUNT: usize = CHUNKS_PER_SIDE * CHUNKS_PER_SIDE;
 
-/// Liquid cells per side of one map chunk.
-const CELLS_PER_SIDE: u16 = 8;
+/// Liquid tiles per side of one map chunk.
+pub const TILES_PER_CHUNK_SIDE: usize = 8;
+
+/// Liquid cells per side of one ADT (`16 * 8 = 128`).
+pub const CELLS_PER_SIDE: usize = CHUNKS_PER_SIDE * TILES_PER_CHUNK_SIDE;
+
+/// Liquid cells per side of one map chunk as `u16`, used for bounds checks.
+const CELLS_PER_SIDE_U16: u16 = 8;
 
 /// Size in bytes of one chunk header: instances offset, layer count and attributes offset, three `u32`.
 const HEADER_SIZE: usize = 12;
@@ -35,11 +41,47 @@ const INSTANCE_SIZE: usize = 24;
 /// Size in bytes of the attribute block: the fishable and the deep mask, two `u64`.
 const ATTRIBUTES_SIZE: usize = 16;
 
+/// Size in bytes of one 64-bit exists bitmap.
+const EXISTS_BITMAP_SIZE: usize = 8;
+
+/// Minimum determinant magnitude for a non-degenerate least-squares plane fit.
+const MIN_PLANE_DET: f64 = 1e-9;
+
+/// Minimum height span (in yards) required before computing a surface gradient.
+const MIN_GRADIENT_SPAN: f64 = 0.01;
+
+/// Liquid type ids classified as rivers for chunk summary priority.
+const RIVER_LIQUID_TYPES: &[u16] = &[1288];
+
+/// Liquid type ids classified as lakes and springs for chunk summary priority.
+const LAKE_LIQUID_TYPES: &[u16] = &[5, 1240, 1306, 1319, 1320, 1324, 1325, 1337, 1343];
+
+/// Liquid type ids classified as ocean for chunk summary priority.
+const OCEAN_LIQUID_TYPES: &[u16] = &[1250];
+
+/// Liquid type ids classified as special liquids (highest priority in chunk summaries).
+const SPECIAL_LIQUID_TYPES: &[u16] = &[
+    7, 1267, 1268, 1269, 1284, 1297, 1313, 1338, 1339, 1340, 1345, 1347, 1348, 1349,
+];
+
 /// First value of the second instance field that is a `LiquidObject` id instead of a vertex format.
 const FIRST_LIQUID_OBJECT_ID: u16 = 42;
 
 /// Liquid type value that marks "no liquid" and is rejected.
-const NO_LIQUID: u16 = 0xFFFF;
+pub const NO_LIQUID: u16 = 0xFFFF;
+
+/// Predominant `MH2O` liquid summary for one `MCNK` map chunk.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChunkLiquid {
+    /// Predominant liquid type id (`u16`) in the chunk.
+    pub liquid_type: u16,
+    /// Mean surface height in yards from active vertices or instance header bounds.
+    pub mean_height: f64,
+    /// Downhill gradient X component (`-dh/dx`, positive = East) in yards per liquid tile.
+    pub grad_x: f64,
+    /// Downhill gradient Y component (`-dh/dy`, positive = South) in yards per liquid tile.
+    pub grad_y: f64,
+}
 
 /// Rectangle of a full chunk: `x, y, w, h`.
 const FULL_RECT: [u8; 4] = [0, 0, 8, 8];
@@ -379,7 +421,7 @@ fn read_chunks(payload: &[u8]) -> Result<(Vec<RawChunk>, BTreeSet<usize>)> {
 /// Returns [`crate::WowReadError::Format`] when the rectangle leaves its 8 x 8 chunk or the liquid type is `0xFFFF`.
 fn check_instance(chunk_index: usize, instance: &RawInstance) -> Result<()> {
     let [x, y, width, height] = instance.rect.map(u16::from);
-    let leaves_chunk = x + width > CELLS_PER_SIDE || y + height > CELLS_PER_SIDE;
+    let leaves_chunk = x + width > CELLS_PER_SIDE_U16 || y + height > CELLS_PER_SIDE_U16;
     if leaves_chunk {
         return Err(format_error(format!(
             "MH2O instance of chunk {chunk_index} leaves its 8 x 8 cells"
@@ -686,6 +728,442 @@ fn build_instance(
     })
 }
 
+/// Reads an optional 64-bit exists bitmap using chunk-relative bit indexing (`row * 8 + col`), matching the Python
+/// terrain/liquid bake reader (`wowread/adt.py`).
+///
+/// The collision reader [`parse_mh2o`] uses rect-relative bit indexing in `read_exists`; these terrain-bake summary
+/// helpers keep chunk-relative indexing until real-data parity confirms whether any partial rectangle differs.
+///
+/// # Arguments
+///
+/// * `payload` - The `MH2O` chunk payload.
+/// * `exists_at` - Payload offset of the 64-bit bitmap, or `0` when absent.
+///
+/// # Returns
+///
+/// The raw 64-bit bitmap, or `None` when absent.
+///
+/// # Errors
+///
+/// Returns [`crate::WowReadError::Format`] when the bitmap runs past the payload.
+fn read_raw_exists_mask(payload: &[u8], exists_at: usize) -> Result<Option<u64>> {
+    if exists_at == 0 {
+        return Ok(None);
+    }
+    if exists_at.saturating_add(EXISTS_BITMAP_SIZE) > payload.len() {
+        return Err(format_error("MH2O exists bitmap runs past the payload"));
+    }
+    Ok(Some(le_u64_at(payload, exists_at)?))
+}
+
+/// Checks whether a chunk-local tile is active under a chunk-relative exists mask.
+fn tile_exists_chunk_relative(exists: Option<u64>, tile_x: usize, tile_y: usize) -> bool {
+    match exists {
+        None => true,
+        Some(mask) => ((mask >> (tile_y * TILES_PER_CHUNK_SIDE + tile_x)) & 1) != 0,
+    }
+}
+
+/// Returns the layer priority tier of a liquid type: special > river > lake/spring > ocean > unknown.
+fn liquid_priority(liquid_type: u16) -> u8 {
+    if SPECIAL_LIQUID_TYPES.contains(&liquid_type) {
+        4
+    } else if RIVER_LIQUID_TYPES.contains(&liquid_type) {
+        3
+    } else if LAKE_LIQUID_TYPES.contains(&liquid_type) {
+        2
+    } else {
+        u8::from(OCEAN_LIQUID_TYPES.contains(&liquid_type))
+    }
+}
+
+/// Resolves the vertex format of an instance for the terrain-bake helpers using block-start distances.
+fn infer_summary_format(
+    raw: &RawInstance,
+    vertex_count: usize,
+    block_starts: &BTreeSet<usize>,
+) -> Option<VertexFormat> {
+    if raw.format_or_object < FIRST_LIQUID_OBJECT_ID {
+        return VertexFormat::from_number(raw.format_or_object);
+    }
+    if raw.vertices_at == 0 || vertex_count == 0 {
+        return None;
+    }
+    let next = block_starts.range(raw.vertices_at + 1..).next().copied()?;
+    let block_bytes = next - raw.vertices_at;
+    if block_bytes % vertex_count != 0 {
+        return None;
+    }
+    VertexFormat::from_vertex_size(block_bytes / vertex_count)
+}
+
+/// Returns the `(width + 1) * (height + 1)` depth byte slice of one instance, or `None` when absent or truncated.
+fn instance_depth_map<'a>(
+    payload: &'a [u8],
+    raw: &RawInstance,
+    block_starts: &BTreeSet<usize>,
+) -> Option<&'a [u8]> {
+    if raw.vertices_at == 0 {
+        return None;
+    }
+    let [_, _, width, height] = raw.rect.map(usize::from);
+    let nv = (width + 1) * (height + 1);
+    if nv == 0 {
+        return None;
+    }
+    let format = infer_summary_format(raw, nv, block_starts)?;
+    let multiplier: usize = match format {
+        VertexFormat::HeightDepth => 4,
+        VertexFormat::DepthOnly => 0,
+        VertexFormat::HeightUvDepth => 8,
+        VertexFormat::HeightUv => return None,
+    };
+    let depth_at = raw.vertices_at.checked_add(multiplier.checked_mul(nv)?)?;
+    let block_end = block_starts
+        .range(raw.vertices_at + 1..)
+        .next()
+        .copied()
+        .unwrap_or(payload.len())
+        .min(payload.len());
+    let depth_end = depth_at.checked_add(nv)?;
+    if depth_end > block_end {
+        return None;
+    }
+    payload.get(depth_at..depth_end)
+}
+
+/// Sums floats with Neumaier compensated summation, matching `CPython` 3.12's `sum`.
+fn neumaier_sum(values: impl IntoIterator<Item = f64>) -> f64 {
+    let mut total = 0.0_f64;
+    let mut compensation = 0.0_f64;
+    for value in values {
+        let next = total + value;
+        if total.abs() >= value.abs() {
+            compensation += (total - next) + value;
+        } else {
+            compensation += (value - next) + total;
+        }
+        total = next;
+    }
+    if compensation != 0.0 && compensation.is_finite() {
+        total += compensation;
+    }
+    total
+}
+
+/// Fits the plane `h(x, y) = a*x + b*y + c` by least squares on active vertex heights.
+fn fit_plane_gradient(points: &[(f64, f64, f64)]) -> Option<(f64, f64)> {
+    let count = points.len();
+    if count < 3 {
+        return None;
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "an MH2O chunk has at most 81 vertices"
+    )]
+    let n = count as f64;
+    let mx = neumaier_sum(points.iter().map(|p| p.0)) / n;
+    let my = neumaier_sum(points.iter().map(|p| p.1)) / n;
+    let mh = neumaier_sum(points.iter().map(|p| p.2)) / n;
+    let sxx = neumaier_sum(points.iter().map(|p| (p.0 - mx) * (p.0 - mx)));
+    let syy = neumaier_sum(points.iter().map(|p| (p.1 - my) * (p.1 - my)));
+    let sxy = neumaier_sum(points.iter().map(|p| (p.0 - mx) * (p.1 - my)));
+    let sxh = neumaier_sum(points.iter().map(|p| (p.0 - mx) * (p.2 - mh)));
+    let syh = neumaier_sum(points.iter().map(|p| (p.1 - my) * (p.2 - mh)));
+    let det = sxx * syy - sxy * sxy;
+    if det.abs() < MIN_PLANE_DET {
+        return None;
+    }
+    Some(((sxh * syy - syh * sxy) / det, (syh * sxx - sxh * sxy) / det))
+}
+
+/// Summarizes one raw `MH2O` instance into its active tile count, mean surface height, and downhill gradient.
+fn summarize_raw_instance(
+    payload: &[u8],
+    raw: &RawInstance,
+    block_starts: &BTreeSet<usize>,
+) -> Result<Option<(usize, ChunkLiquid)>> {
+    let exists = read_raw_exists_mask(payload, raw.exists_at)?;
+    let [x_off, y_off, width, height] = raw.rect.map(usize::from);
+    let mut active_verts = BTreeSet::new();
+    let mut active_count = 0usize;
+    for ty in y_off..y_off + height {
+        for tx in x_off..x_off + width {
+            if !tile_exists_chunk_relative(exists, tx, ty) {
+                continue;
+            }
+            active_count += 1;
+            let lx = tx - x_off;
+            let ly = ty - y_off;
+            active_verts.insert((lx, ly));
+            active_verts.insert((lx + 1, ly));
+            active_verts.insert((lx, ly + 1));
+            active_verts.insert((lx + 1, ly + 1));
+        }
+    }
+    if active_count == 0 {
+        return Ok(None);
+    }
+
+    let min_h = f64::from(raw.min_height);
+    let max_h = f64::from(raw.max_height);
+    let safe_min = if min_h.is_finite() { min_h } else { 0.0 };
+    let safe_max = if max_h.is_finite() { max_h } else { safe_min };
+    let mut mean_height = (safe_min + safe_max) * 0.5;
+    let mut grad_x = 0.0_f64;
+    let mut grad_y = 0.0_f64;
+
+    let nv = (width + 1) * (height + 1);
+    let format = infer_summary_format(raw, nv, block_starts);
+    if raw.vertices_at != 0
+        && nv > 0
+        && format.is_some_and(VertexFormat::has_heights)
+        && raw.vertices_at.saturating_add(nv * 4) <= payload.len()
+    {
+        let mut points = Vec::with_capacity(active_verts.len());
+        let mut h_min = f64::INFINITY;
+        let mut h_max = f64::NEG_INFINITY;
+        for &(vx, vy) in &active_verts {
+            let index = vy * (width + 1) + vx;
+            let height_val = f64::from(le_f32_at(payload, raw.vertices_at + index * 4)?);
+            if height_val.is_finite() {
+                h_min = h_min.min(height_val);
+                h_max = h_max.max(height_val);
+                #[allow(
+                    clippy::cast_precision_loss,
+                    reason = "chunk vertex coordinates are in 0..=8"
+                )]
+                points.push((vx as f64, vy as f64, height_val));
+            }
+        }
+        if !points.is_empty() {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "an MH2O chunk has at most 81 vertices"
+            )]
+            let count_f = points.len() as f64;
+            mean_height = neumaier_sum(points.iter().map(|p| p.2)) / count_f;
+            if (safe_max - safe_min) > MIN_GRADIENT_SPAN || (h_max - h_min) > MIN_GRADIENT_SPAN {
+                if let Some((dh_dx, dh_dy)) = fit_plane_gradient(&points) {
+                    grad_x = -dh_dx;
+                    grad_y = -dh_dy;
+                }
+            }
+        }
+    }
+
+    Ok(Some((
+        active_count,
+        ChunkLiquid {
+            liquid_type: raw.liquid_type,
+            mean_height,
+            grad_x,
+            grad_y,
+        },
+    )))
+}
+
+/// Parses an `MH2O` chunk payload into the `128 x 128` liquid type grid of one ADT.
+///
+/// Each cell holds [`NO_LIQUID`] or the liquid type id of the instance covering it. Later layers overwrite earlier
+/// layers when they overlap.
+///
+/// # Arguments
+///
+/// * `payload` - Raw `MH2O` chunk payload (bytes after its 8-byte header).
+///
+/// # Returns
+///
+/// `128 * 128` `u16` entries in row-major order (`y * 128 + x`).
+///
+/// # Errors
+///
+/// Returns [`crate::WowReadError::Format`] when headers, instances, or bitmaps are truncated or invalid.
+pub fn parse_liquid_cells(payload: &[u8]) -> Result<Vec<u16>> {
+    let (chunks, _) = read_chunks(payload)?;
+    let mut cells = vec![NO_LIQUID; CELLS_PER_SIDE * CELLS_PER_SIDE];
+    for (chunk_index, raw_chunk) in chunks.iter().enumerate() {
+        let chunk_x = chunk_index % CHUNKS_PER_SIDE;
+        let chunk_y = chunk_index / CHUNKS_PER_SIDE;
+        for raw in &raw_chunk.instances {
+            let exists = read_raw_exists_mask(payload, raw.exists_at)?;
+            let [x_off, y_off, width, height] = raw.rect.map(usize::from);
+            for ty in y_off..y_off + height {
+                for tx in x_off..x_off + width {
+                    if !tile_exists_chunk_relative(exists, tx, ty) {
+                        continue;
+                    }
+                    let x = chunk_x * TILES_PER_CHUNK_SIDE + tx;
+                    let y = chunk_y * TILES_PER_CHUNK_SIDE + ty;
+                    cells[y * CELLS_PER_SIDE + x] = raw.liquid_type;
+                }
+            }
+        }
+    }
+    Ok(cells)
+}
+
+/// Reads the `128 x 128` liquid type grid of a root `.adt` file.
+///
+/// # Arguments
+///
+/// * `root_adt` - Complete bytes of the root `.adt` file.
+///
+/// # Returns
+///
+/// `Ok(None)` when the file has no `MH2O` chunk, otherwise `128 * 128` liquid type ids.
+///
+/// # Errors
+///
+/// Returns [`crate::WowReadError::Format`] when chunk framing or `MH2O` payload data is malformed.
+pub fn read_liquid_cells(root_adt: &[u8]) -> Result<Option<Vec<u16>>> {
+    match find_chunk(root_adt, b"MH2O")? {
+        Some(payload) => Ok(Some(parse_liquid_cells(payload)?)),
+        None => Ok(None),
+    }
+}
+
+/// Parses an `MH2O` chunk payload into the `128 x 128` averaged vertex depth map (`0..=255`).
+///
+/// Active cells without depth data (`HeightUv`, missing vertices, or unknown format) receive `255`. Empty cells stay
+/// `0`. Later layers overwrite earlier layers when they overlap.
+///
+/// # Arguments
+///
+/// * `payload` - Raw `MH2O` chunk payload (bytes after its 8-byte header).
+///
+/// # Returns
+///
+/// `128 * 128` depth bytes in row-major order (`y * 128 + x`).
+///
+/// # Errors
+///
+/// Returns [`crate::WowReadError::Format`] when headers, instances, or bitmaps are truncated or invalid.
+pub fn parse_liquid_depths(payload: &[u8]) -> Result<Vec<u8>> {
+    let (chunks, block_starts) = read_chunks(payload)?;
+    let mut depths = vec![0_u8; CELLS_PER_SIDE * CELLS_PER_SIDE];
+    for (chunk_index, raw_chunk) in chunks.iter().enumerate() {
+        let chunk_x = chunk_index % CHUNKS_PER_SIDE;
+        let chunk_y = chunk_index / CHUNKS_PER_SIDE;
+        for raw in &raw_chunk.instances {
+            let exists = read_raw_exists_mask(payload, raw.exists_at)?;
+            let depth_map = instance_depth_map(payload, raw, &block_starts);
+            let [x_off, y_off, width, height] = raw.rect.map(usize::from);
+            let stride = width + 1;
+            for ty in y_off..y_off + height {
+                for tx in x_off..x_off + width {
+                    if !tile_exists_chunk_relative(exists, tx, ty) {
+                        continue;
+                    }
+                    let cell_depth = match depth_map {
+                        None => 255_u8,
+                        Some(map) => {
+                            let lx = tx - x_off;
+                            let ly = ty - y_off;
+                            let row0 = ly * stride + lx;
+                            let row1 = row0 + stride;
+                            let avg = (f64::from(map[row0])
+                                + f64::from(map[row0 + 1])
+                                + f64::from(map[row1])
+                                + f64::from(map[row1 + 1]))
+                                / 4.0;
+                            #[allow(
+                                clippy::cast_possible_truncation,
+                                clippy::cast_sign_loss,
+                                reason = "average of four u8 values is in 0.0..=255.0"
+                            )]
+                            {
+                                avg.round_ties_even() as u8
+                            }
+                        }
+                    };
+                    let x = chunk_x * TILES_PER_CHUNK_SIDE + tx;
+                    let y = chunk_y * TILES_PER_CHUNK_SIDE + ty;
+                    depths[y * CELLS_PER_SIDE + x] = cell_depth;
+                }
+            }
+        }
+    }
+    Ok(depths)
+}
+
+/// Reads the `128 x 128` liquid depth map of a root `.adt` file.
+///
+/// # Arguments
+///
+/// * `root_adt` - Complete bytes of the root `.adt` file.
+///
+/// # Returns
+///
+/// `Ok(None)` when the file has no `MH2O` chunk, otherwise `128 * 128` depth bytes.
+///
+/// # Errors
+///
+/// Returns [`crate::WowReadError::Format`] when chunk framing or `MH2O` payload data is malformed.
+pub fn read_liquid_depths(root_adt: &[u8]) -> Result<Option<Vec<u8>>> {
+    match find_chunk(root_adt, b"MH2O")? {
+        Some(payload) => Ok(Some(parse_liquid_depths(payload)?)),
+        None => Ok(None),
+    }
+}
+
+/// Parses an `MH2O` chunk payload into one predominant liquid summary per `MCNK` map chunk.
+///
+/// Priority tier order is special > river > lake/spring > ocean > unknown; ties break by active cell count, then by
+/// later layer index.
+///
+/// # Arguments
+///
+/// * `payload` - Raw `MH2O` chunk payload (bytes after its 8-byte header).
+///
+/// # Returns
+///
+/// 256 entries in row-major order (`chunk_y * 16 + chunk_x`).
+///
+/// # Errors
+///
+/// Returns [`crate::WowReadError::Format`] when headers, instances, or bitmaps are truncated or invalid.
+pub fn parse_mh2o_chunks(payload: &[u8]) -> Result<Vec<Option<ChunkLiquid>>> {
+    let (chunks, block_starts) = read_chunks(payload)?;
+    let mut out = vec![None; CHUNK_COUNT];
+    for (chunk_index, raw_chunk) in chunks.iter().enumerate() {
+        let mut best: Option<((u8, usize, usize), ChunkLiquid)> = None;
+        for (layer_idx, raw) in raw_chunk.instances.iter().enumerate() {
+            let Some((active_count, summary)) =
+                summarize_raw_instance(payload, raw, &block_starts)?
+            else {
+                continue;
+            };
+            let rank = (liquid_priority(raw.liquid_type), active_count, layer_idx);
+            if best.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
+                best = Some((rank, summary));
+            }
+        }
+        out[chunk_index] = best.map(|(_, summary)| summary);
+    }
+    Ok(out)
+}
+
+/// Reads the 256 per-chunk `MH2O` liquid summaries of a root `.adt` file.
+///
+/// # Arguments
+///
+/// * `root_adt` - Complete bytes of the root `.adt` file.
+///
+/// # Returns
+///
+/// `Ok(None)` when the file has no `MH2O` chunk, otherwise the 256 summaries of [`parse_mh2o_chunks`].
+///
+/// # Errors
+///
+/// Returns [`crate::WowReadError::Format`] when chunk framing or `MH2O` payload data is malformed.
+pub fn read_mh2o_chunks(root_adt: &[u8]) -> Result<Option<Vec<Option<ChunkLiquid>>>> {
+    match find_chunk(root_adt, b"MH2O")? {
+        Some(payload) => Ok(Some(parse_mh2o_chunks(payload)?)),
+        None => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{LiquidInstance, VertexFormat, parse_mh2o};
@@ -749,6 +1227,11 @@ mod tests {
         fn with_heights(mut self, min_height: f32, max_height: f32) -> Self {
             self.min_height = min_height;
             self.max_height = max_height;
+            self
+        }
+
+        fn with_liquid_type(mut self, liquid_type: u16) -> Self {
+            self.liquid_type = liquid_type;
             self
         }
     }
@@ -1523,5 +2006,162 @@ mod tests {
                 "popcount differs (seed {seed}, case {case})"
             );
         }
+    }
+
+    fn mh2o_payload(file: &[u8]) -> &[u8] {
+        &file[MVER_CHUNK_LEN + CHUNK_HEADER..]
+    }
+
+    #[test]
+    fn liquid_cells_and_readers_handle_absent_chunk_and_layer_overwrite() {
+        let no_mh2o = chunk("MVER", &18u32.to_le_bytes());
+        assert_eq!(super::read_liquid_cells(&no_mh2o).unwrap(), None);
+        assert_eq!(super::read_liquid_depths(&no_mh2o).unwrap(), None);
+        assert_eq!(super::read_mh2o_chunks(&no_mh2o).unwrap(), None);
+
+        // Two overlapping layers in chunk 0: layer 0 covers (0,0), layer 1 overwrites it.
+        let mask = 1_u64.to_le_bytes();
+        let file = mh2o(&[
+            InstanceSpec::full()
+                .with_liquid_type(1)
+                .with_rect([0, 0, 2, 2])
+                .with_exists(&mask),
+            InstanceSpec::full()
+                .with_liquid_type(4)
+                .with_rect([0, 0, 2, 2])
+                .with_exists(&mask),
+        ]);
+        let cells = super::parse_liquid_cells(mh2o_payload(&file)).unwrap();
+        assert_eq!(cells.len(), super::CELLS_PER_SIDE * super::CELLS_PER_SIDE);
+        assert_eq!(cells[0], 4);
+        assert_eq!(cells[1], super::NO_LIQUID);
+        assert_eq!(super::read_liquid_cells(&file).unwrap().unwrap(), cells);
+    }
+
+    #[test]
+    fn liquid_depths_average_vertices_and_default_missing_depth_to_255() {
+        // HeightDepth (0) on a 1x1 rect has 4 height floats (16 B) followed by 4 depth bytes.
+        let mut hd_vertices = vec![0u8; 16];
+        hd_vertices.extend_from_slice(&[10, 20, 30, 41]);
+        // HeightUv (1) carries no depth bytes -> active cell gets 255.
+        let uv_vertices = vec![0u8; 4 * 8];
+        // DepthOnly (2) has 4 depth bytes directly at offset 0.
+        let depth_only_vertices = vec![40u8, 40, 40, 40];
+
+        let mask = 1_u64.to_le_bytes();
+        let file = mh2o_chunks(&[
+            ChunkSpec {
+                chunk: 0,
+                instances: vec![
+                    InstanceSpec::full()
+                        .with_liquid_type(1)
+                        .with_format(0)
+                        .with_rect([0, 0, 1, 1])
+                        .with_exists(&mask)
+                        .with_vertices(hd_vertices),
+                ],
+                attributes: None,
+            },
+            ChunkSpec {
+                chunk: 1,
+                instances: vec![
+                    InstanceSpec::full()
+                        .with_liquid_type(1)
+                        .with_format(1)
+                        .with_rect([0, 0, 1, 1])
+                        .with_exists(&mask)
+                        .with_vertices(uv_vertices),
+                ],
+                attributes: None,
+            },
+            ChunkSpec {
+                chunk: 2,
+                instances: vec![
+                    InstanceSpec::full()
+                        .with_liquid_type(1)
+                        .with_format(2)
+                        .with_rect([0, 0, 1, 1])
+                        .with_exists(&mask)
+                        .with_vertices(depth_only_vertices),
+                ],
+                attributes: None,
+            },
+        ]);
+        let depths = super::parse_liquid_depths(mh2o_payload(&file)).unwrap();
+        assert_eq!(depths.len(), super::CELLS_PER_SIDE * super::CELLS_PER_SIDE);
+        // avg(10, 20, 30, 41) = 25.25 -> 25.
+        assert_eq!(depths[0], 25);
+        // chunk 1 starts at cell x = 8 -> HeightUv defaults to 255.
+        assert_eq!(depths[8], 255);
+        // chunk 2 starts at cell x = 16 -> DepthOnly averages to 40.
+        assert_eq!(depths[16], 40);
+        // Empty cell stays 0.
+        assert_eq!(depths[1], 0);
+        assert_eq!(super::read_liquid_depths(&file).unwrap().unwrap(), depths);
+    }
+
+    #[test]
+    fn mh2o_chunks_rank_priority_ties_and_fit_plane_gradient() {
+        // Sloped plane h(x, y) = 10.0 + 2.0 * x - 3.0 * y over a 1x1 rect (4 vertices).
+        let heights: [f32; 4] = [10.0, 12.0, 7.0, 9.0];
+        let mut verts = Vec::with_capacity(16 + 4);
+        for h in heights {
+            verts.extend_from_slice(&h.to_le_bytes());
+        }
+        verts.extend_from_slice(&[50u8; 4]);
+
+        let mask_2x2 = 0x0303_u64.to_le_bytes();
+        let mask_1x1 = 1_u64.to_le_bytes();
+        let file = mh2o_chunks(&[
+            ChunkSpec {
+                chunk: 0,
+                instances: vec![
+                    // Ocean (type 1250, priority 1) covering 4 cells.
+                    InstanceSpec::full()
+                        .with_liquid_type(1250)
+                        .with_rect([0, 0, 2, 2])
+                        .with_exists(&mask_2x2),
+                    // River (type 1288, priority 3) covering 1 cell -> wins over ocean.
+                    InstanceSpec::full()
+                        .with_liquid_type(1288)
+                        .with_format(0)
+                        .with_heights(7.0, 12.0)
+                        .with_rect([0, 0, 1, 1])
+                        .with_exists(&mask_1x1)
+                        .with_vertices(verts),
+                ],
+                attributes: None,
+            },
+            ChunkSpec {
+                chunk: 1,
+                instances: vec![
+                    // Same tier (type 1288), tie on active_count (1): later layer wins.
+                    InstanceSpec::full()
+                        .with_liquid_type(1288)
+                        .with_heights(5.0, 5.0)
+                        .with_rect([0, 0, 1, 1])
+                        .with_exists(&mask_1x1),
+                    InstanceSpec::full()
+                        .with_liquid_type(1288)
+                        .with_heights(9.0, 9.0)
+                        .with_rect([0, 0, 1, 1])
+                        .with_exists(&mask_1x1),
+                ],
+                attributes: None,
+            },
+        ]);
+        let chunks = super::parse_mh2o_chunks(mh2o_payload(&file)).unwrap();
+        assert_eq!(chunks.len(), 256);
+        let c0 = chunks[0].expect("chunk 0 has river");
+        assert_eq!(c0.liquid_type, 1288);
+        assert!((c0.mean_height - 9.5).abs() < 1e-6);
+        // grad_x = -dh/dx = -2.0, grad_y = -dh/dy = +3.0.
+        assert!((c0.grad_x - (-2.0)).abs() < 1e-5);
+        assert!((c0.grad_y - 3.0).abs() < 1e-5);
+
+        let c1 = chunks[1].expect("chunk 1 has winning later layer");
+        assert!((c1.mean_height - 9.0).abs() < 1e-6);
+        assert!(chunks[2].is_none());
+        assert_eq!(super::read_mh2o_chunks(&file).unwrap().unwrap(), chunks);
     }
 }

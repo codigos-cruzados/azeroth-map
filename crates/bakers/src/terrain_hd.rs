@@ -416,6 +416,10 @@ pub struct AdtInputs<'a> {
     pub min_terrain_z: Option<f64>,
     /// `(low, high)` luminance range of the dark `MCCV` rim fade. `None` disables the fade.
     pub mccv_void_fade: Option<(f64, f64)>,
+    /// The `128 x 128` `MH2O` liquid cells of the ADT, or `None` when the ADT has no liquid data.
+    pub liquid_cells: Option<&'a [u16]>,
+    /// The `128 x 128` liquid depths (`0..=255`), or `None` when absent.
+    pub liquid_depths: Option<&'a [u8]>,
 }
 
 /// The four quadrants of one composed ADT, ready for WebP, and the notices raised on the way.
@@ -427,11 +431,13 @@ pub struct ComposedAdt {
     pub notices: Vec<HdNotice>,
 }
 
-/// Composes the four quadrants of one ADT: the HD bake or the minimap fallback, then the masks, then the cut and bleed.
+/// Composes the four quadrants of one ADT: the HD bake or the minimap fallback, then water transparency, then the
+/// masks, then the cut and bleed.
 ///
 /// The HD bake runs only when both `tex0` and `root` are present. When it fails, or when either file is missing, the
-/// minimap is used. The holes mask needs the root file, and the altitude mask needs the root file and `min_terrain_z`.
-/// The `MCCV` fade needs a successful HD bake and `mccv_void_fade`. The black void fade always runs.
+/// minimap is used. Water transparency is applied when `liquid_cells` is present (with optional `liquid_depths`). The
+/// holes mask needs the root file, and the altitude mask needs the root file and `min_terrain_z`. The `MCCV` fade needs
+/// a successful HD bake and `mccv_void_fade`. The black void fade always runs.
 ///
 /// # Arguments
 ///
@@ -443,7 +449,8 @@ pub struct ComposedAdt {
 ///
 /// # Errors
 ///
-/// Returns [`WowReadError::Format`] when neither the HD bake nor the minimap can be produced.
+/// Returns [`WowReadError::Format`] when neither the HD bake nor the minimap can be produced, or when the liquid buffers
+/// do not match the expected dimensions.
 pub fn compose_adt(inputs: &AdtInputs<'_>) -> Result<ComposedAdt, WowReadError> {
     let mut notices = Vec::new();
     let mut hd: Option<HdBake> = None;
@@ -466,6 +473,10 @@ pub fn compose_adt(inputs: &AdtInputs<'_>) -> Result<ComposedAdt, WowReadError> 
     };
 
     let mut rgba = rgb_to_rgba(&map);
+    if let Some(cells) = inputs.liquid_cells {
+        crate::liquid::apply_water_transparency(&mut rgba, MAP_PX_U32, cells, inputs.liquid_depths)
+            .map_err(|error| WowReadError::Format(error.to_string()))?;
+    }
     if let Some(root) = inputs.root {
         match parse_root_holes(root) {
             Ok(holes) => mask_terrain_holes(&mut rgba, &holes),
@@ -1031,7 +1042,13 @@ fn transpose(data: &[u8], width: usize, height: usize) -> Vec<u8> {
 /// # Returns
 ///
 /// The blurred image, same size.
-fn gaussian_blur_l8(data: &[u8], width: usize, height: usize, radius: f32, passes: u16) -> Vec<u8> {
+pub(crate) fn gaussian_blur_l8(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    radius: f32,
+    passes: u16,
+) -> Vec<u8> {
     let box_radius = gaussian_blur_radius(radius, passes);
     if box_radius == 0.0 {
         return data.to_vec();

@@ -89,7 +89,10 @@ impl ImpostorBaker {
             seconds = started.elapsed().as_secs_f64(),
             "foliage.gpu_ready"
         );
-        Ok(Self { renderer, compressor })
+        Ok(Self {
+            renderer,
+            compressor,
+        })
     }
 
     /// Renders one species' views and generates its alpha-weighted mip chains (`bake_species_atlas` in Python).
@@ -111,7 +114,12 @@ impl ImpostorBaker {
     ///
     /// Returns the GPU errors of the renderer, or [`ImpostorError::InvalidInput`] when the layers disagree on the
     /// number of mip levels.
-    pub fn bake_species_atlas(&self, mesh: &SpeciesMesh, size: u32, views: u32) -> Result<SpeciesAtlas> {
+    pub fn bake_species_atlas(
+        &self,
+        mesh: &SpeciesMesh,
+        size: u32,
+        views: u32,
+    ) -> Result<SpeciesAtlas> {
         let started = Instant::now();
         let rendered = self.renderer.render_species(mesh, size, views)?;
         let layers = (views * views) as usize;
@@ -123,7 +131,9 @@ impl ImpostorBaker {
                 let start = layer * layer_bytes;
                 let mut albedo = rendered.albedo[start..start + layer_bytes].to_vec();
                 let mut surface = rendered.surface[start..start + layer_bytes].to_vec();
-                let mask: Vec<bool> = (0..side * side).map(|pixel| albedo[pixel * 4 + 3] > 0).collect();
+                let mask: Vec<bool> = (0..side * side)
+                    .map(|pixel| albedo[pixel * 4 + 3] > 0)
+                    .collect();
                 if mask.iter().any(|&opaque| opaque) {
                     dilate(&mut albedo, side, side, 4, 3, &mask, DILATE_ITERATIONS);
                     dilate(&mut surface, side, side, 4, 4, &mask, DILATE_ITERATIONS);
@@ -132,9 +142,14 @@ impl ImpostorBaker {
             })
             .collect();
 
-        let level_count = per_layer.first().map(|(albedo, _)| albedo.len()).unwrap_or(0);
-        if per_layer.iter().any(|(albedo, surface)| albedo.len() != level_count || surface.len() != level_count) {
-            return Err(ImpostorError::InvalidInput("layers disagree on the number of mip levels".to_owned()));
+        let level_count = per_layer.first().map_or(0, |(albedo, _)| albedo.len());
+        if per_layer
+            .iter()
+            .any(|(albedo, surface)| albedo.len() != level_count || surface.len() != level_count)
+        {
+            return Err(ImpostorError::InvalidInput(
+                "layers disagree on the number of mip levels".to_owned(),
+            ));
         }
         let mut albedo_levels = Vec::with_capacity(level_count);
         let mut surface_levels = Vec::with_capacity(level_count);
@@ -150,7 +165,10 @@ impl ImpostorBaker {
             seconds = started.elapsed().as_secs_f64(),
             "foliage.species_atlas"
         );
-        Ok(SpeciesAtlas { albedo: albedo_levels, surface: surface_levels })
+        Ok(SpeciesAtlas {
+            albedo: albedo_levels,
+            surface: surface_levels,
+        })
     }
 
     /// Bakes one page: renders and mips every species, packs them and writes the two KTX2 arrays.
@@ -181,7 +199,12 @@ impl ImpostorBaker {
     where
         L: Fn(&PageSpecies) -> Result<SpeciesMesh> + Sync,
     {
-        let _span = tracing::info_span!("foliage.bake_page", page = page_index, species = species.len()).entered();
+        let _span = tracing::info_span!(
+            "foliage.bake_page",
+            page = page_index,
+            species = species.len()
+        )
+        .entered();
         let started = Instant::now();
         let outcome = self.bake_page_inner(page_index, species, loader, out_dir, settings);
         match &outcome {
@@ -249,7 +272,13 @@ impl ImpostorBaker {
             atlases.push(atlas);
         }
         let packed = pack_page(species, &atlases, settings.views, settings.max_layers)?;
-        write_page(out_dir, page_index, &packed, settings.page_options(), self.compressor.as_ref())
+        write_page(
+            out_dir,
+            page_index,
+            &packed,
+            settings.page_options(),
+            self.compressor.as_ref(),
+        )
     }
 
     /// Bakes and writes every page of the assigned species (`bake_foliage_pages` in Python, always in parallel).
@@ -338,13 +367,29 @@ impl ImpostorBaker {
 /// # Returns
 ///
 /// The stacked level, layer-major.
-fn stack_level(per_layer: &[(Vec<Level>, Vec<Level>)], level: usize, albedo: bool, layers: usize) -> LevelStack {
-    let first = per_layer.first().map(|(a, s)| if albedo { &a[level] } else { &s[level] });
-    let (width, height) = first.map(|item| (item.width, item.height)).unwrap_or((0, 0));
+fn stack_level(
+    per_layer: &[(Vec<Level>, Vec<Level>)],
+    level: usize,
+    albedo: bool,
+    layers: usize,
+) -> LevelStack {
+    let first = per_layer
+        .first()
+        .map(|(a, s)| if albedo { &a[level] } else { &s[level] });
+    let (width, height) = first.map_or((0, 0), |item| (item.width, item.height));
     let mut data = Vec::with_capacity(layers * width * height * 4);
     for (layer_albedo, layer_surface) in per_layer {
-        let source = if albedo { &layer_albedo[level] } else { &layer_surface[level] };
+        let source = if albedo {
+            &layer_albedo[level]
+        } else {
+            &layer_surface[level]
+        };
         data.extend_from_slice(&source.data);
     }
-    LevelStack { layers: layers as u32, width: width as u32, height: height as u32, data }
+    LevelStack {
+        layers: layers as u32,
+        width: width as u32,
+        height: height as u32,
+        data,
+    }
 }

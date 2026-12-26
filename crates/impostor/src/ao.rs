@@ -31,7 +31,10 @@ struct Aabb {
 impl Aabb {
     /// An empty box that any point expands.
     fn empty() -> Self {
-        Self { min: [f64::INFINITY; 3], max: [f64::NEG_INFINITY; 3] }
+        Self {
+            min: [f64::INFINITY; 3],
+            max: [f64::NEG_INFINITY; 3],
+        }
     }
 
     /// Grows the box to contain a point.
@@ -114,7 +117,11 @@ impl Bvh {
     ///
     /// The hierarchy over all triangles.
     fn build(triangles: Vec<[[f64; 3]; 3]>) -> Self {
-        let mut bvh = Self { order: (0..triangles.len()).collect(), triangles, nodes: Vec::new() };
+        let mut bvh = Self {
+            order: (0..triangles.len()).collect(),
+            triangles,
+            nodes: Vec::new(),
+        };
         if !bvh.triangles.is_empty() {
             let count = bvh.triangles.len();
             bvh.build_range(0, count);
@@ -148,7 +155,11 @@ impl Bvh {
             centroid_bounds.include(centroid);
         }
         if count <= LEAF_SIZE {
-            self.nodes.push(Node::Leaf { bounds, first, count });
+            self.nodes.push(Node::Leaf {
+                bounds,
+                first,
+                count,
+            });
             return self.nodes.len() - 1;
         }
         let mut axis = 0;
@@ -168,10 +179,18 @@ impl Bvh {
         });
         let half = count / 2;
         let slot = self.nodes.len();
-        self.nodes.push(Node::Leaf { bounds, first, count: 0 });
+        self.nodes.push(Node::Leaf {
+            bounds,
+            first,
+            count: 0,
+        });
         let left = self.build_range(first, half);
         let right = self.build_range(first + half, count - half);
-        self.nodes[slot] = Node::Inner { bounds, left, right };
+        self.nodes[slot] = Node::Inner {
+            bounds,
+            left,
+            right,
+        };
         slot
     }
 
@@ -193,13 +212,21 @@ impl Bvh {
         let mut stack = vec![0usize];
         while let Some(index) = stack.pop() {
             match &self.nodes[index] {
-                Node::Inner { bounds, left, right } => {
+                Node::Inner {
+                    bounds,
+                    left,
+                    right,
+                } => {
                     if bounds.hit(origin, inverse, f64::INFINITY) {
                         stack.push(*left);
                         stack.push(*right);
                     }
                 }
-                Node::Leaf { bounds, first, count } => {
+                Node::Leaf {
+                    bounds,
+                    first,
+                    count,
+                } => {
                     if !bounds.hit(origin, inverse, f64::INFINITY) {
                         continue;
                     }
@@ -287,7 +314,11 @@ fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
 ///
 /// `a × b`.
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 
 /// Scales a vector by a scalar.
@@ -350,12 +381,21 @@ pub fn vertex_ao(positions: &[[f32; 3]], face_normals: &[[f32; 3]]) -> Result<Ve
 
     let corners: Vec<[f64; 3]> = positions
         .iter()
-        .map(|p| [f64::from(p[0]) + 0.0, f64::from(p[1]) + 0.0, f64::from(p[2]) + 0.0])
+        .map(|p| {
+            [
+                f64::from(p[0]) + 0.0,
+                f64::from(p[1]) + 0.0,
+                f64::from(p[2]) + 0.0,
+            ]
+        })
         .collect();
     let mut sorted: Vec<usize> = (0..corners.len()).collect();
     sorted.sort_by(|&a, &b| {
         let (pa, pb) = (corners[a], corners[b]);
-        pa[0].total_cmp(&pb[0]).then(pa[1].total_cmp(&pb[1])).then(pa[2].total_cmp(&pb[2]))
+        pa[0]
+            .total_cmp(&pb[0])
+            .then(pa[1].total_cmp(&pb[1]))
+            .then(pa[2].total_cmp(&pb[2]))
     });
     let mut unique: Vec<[f64; 3]> = Vec::new();
     let mut inverse = vec![0usize; corners.len()];
@@ -368,7 +408,13 @@ pub fn vertex_ao(positions: &[[f32; 3]], face_normals: &[[f32; 3]]) -> Result<Ve
     }
     let count = unique.len();
     let faces: Vec<[usize; 3]> = (0..face_normals.len())
-        .map(|face| [inverse[face * 3], inverse[face * 3 + 1], inverse[face * 3 + 2]])
+        .map(|face| {
+            [
+                inverse[face * 3],
+                inverse[face * 3 + 1],
+                inverse[face * 3 + 2],
+            ]
+        })
         .collect();
     let normals: Vec<[f64; 3]> = face_normals
         .iter()
@@ -409,7 +455,9 @@ pub fn vertex_ao(positions: &[[f32; 3]], face_normals: &[[f32; 3]]) -> Result<Ve
             extent_max[axis] = extent_max[axis].max(point[axis]);
         }
     }
-    let extent = (0..3).map(|axis| extent_max[axis] - extent_min[axis]).fold(f64::NEG_INFINITY, f64::max);
+    let extent = (0..3)
+        .map(|axis| extent_max[axis] - extent_min[axis])
+        .fold(f64::NEG_INFINITY, f64::max);
     let epsilon = 1e-3f64.max(extent * 0.002);
 
     let visibility: Vec<f64> = (0..count)
@@ -419,7 +467,10 @@ pub fn vertex_ao(positions: &[[f32; 3]], face_normals: &[[f32; 3]]) -> Result<Ve
             let helper = if normal[2].abs() < 0.9 { 0.0 } else { 1.0 };
             let helper_vec = [helper, 0.0, 1.0 - helper];
             let tangent_raw = cross(helper_vec, normal);
-            let tangent = scale(tangent_raw, 1.0 / dot(tangent_raw, tangent_raw).sqrt().max(1e-9));
+            let tangent = scale(
+                tangent_raw,
+                1.0 / dot(tangent_raw, tangent_raw).sqrt().max(1e-9),
+            );
             let bitangent = cross(normal, tangent);
             let origin = add(unique[vertex], scale(normal, epsilon));
             let mut occluded = 0usize;
@@ -427,7 +478,11 @@ pub fn vertex_ao(positions: &[[f32; 3]], face_normals: &[[f32; 3]]) -> Result<Ve
                 let index = vertex * AO_RAYS + ray;
                 let radius = u[index].sqrt();
                 let phi = 2.0 * std::f64::consts::PI * v[index];
-                let local = [radius * phi.cos(), radius * phi.sin(), (1.0 - u[index]).max(0.0).sqrt()];
+                let local = [
+                    radius * phi.cos(),
+                    radius * phi.sin(),
+                    (1.0 - u[index]).max(0.0).sqrt(),
+                ];
                 let direction = add(
                     add(scale(tangent, local[0]), scale(bitangent, local[1])),
                     scale(normal, local[2]),
@@ -440,5 +495,8 @@ pub fn vertex_ao(positions: &[[f32; 3]], face_normals: &[[f32; 3]]) -> Result<Ve
         })
         .collect();
 
-    Ok(inverse.iter().map(|&vertex| visibility[vertex] as f32).collect())
+    Ok(inverse
+        .iter()
+        .map(|&vertex| visibility[vertex] as f32)
+        .collect())
 }

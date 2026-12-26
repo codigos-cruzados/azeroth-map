@@ -15,6 +15,8 @@ pub struct Settings {
     pub tiles_dir: PathBuf,
     /// Cache folder for the listfile (`CACHE_DIR`).
     pub cache_dir: PathBuf,
+    /// Output folder for the offline `npcs-3d` export (`NPCS3D_DIR`).
+    pub npcs3d_dir: Option<PathBuf>,
     /// Postgres connection string (`DATABASE_URL`). Optional unless the run writes rows.
     pub database_url: Option<String>,
     /// Size in MiB of the model cache of `collision-check` (`COLLISION_MODEL_CACHE_MIB`, default 512).
@@ -124,21 +126,101 @@ impl Settings {
     /// Returns [`CliError::MissingEnv`] for a missing `WOW_ROOT`, `TILES_DIR`, `CACHE_DIR`, or for a missing
     /// `DATABASE_URL` when `require_database` is set.
     pub fn from_env(require_database: bool) -> Result<Self, CliError> {
-        let wow_root = required("WOW_ROOT")?;
-        let tiles_dir = required("TILES_DIR")?;
-        let cache_dir = required("CACHE_DIR")?;
-        let database_url = optional("DATABASE_URL");
+        Self::from_lookup(require_database, |name| std::env::var(name).ok())
+    }
+
+    /// Reads the settings from a custom lookup closure (used by unit tests).
+    ///
+    /// # Arguments
+    ///
+    /// * `require_database` - When true, `DATABASE_URL` must be set.
+    /// * `lookup` - Returns the raw value of an environment variable, or `None`.
+    ///
+    /// # Returns
+    ///
+    /// The settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::MissingEnv`] for missing `WOW_ROOT`, `TILES_DIR`, `CACHE_DIR`, or `DATABASE_URL` when
+    /// `require_database` is set.
+    pub fn from_lookup(
+        require_database: bool,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, CliError> {
+        let get = |name: &str| {
+            lookup(name)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        let wow_root = get("WOW_ROOT").ok_or(CliError::MissingEnv("WOW_ROOT"))?;
+        let tiles_dir = get("TILES_DIR").ok_or(CliError::MissingEnv("TILES_DIR"))?;
+        let cache_dir = get("CACHE_DIR").ok_or(CliError::MissingEnv("CACHE_DIR"))?;
+        let database_url = get("DATABASE_URL");
         if require_database && database_url.is_none() {
             return Err(CliError::MissingEnv("DATABASE_URL"));
         }
         Ok(Self {
             wow_root: PathBuf::from(wow_root),
-            wow_product: optional("WOW_PRODUCT").unwrap_or_else(|| "wowf".to_owned()),
+            wow_product: get("WOW_PRODUCT").unwrap_or_else(|| "wowf".to_owned()),
             tiles_dir: PathBuf::from(tiles_dir),
             cache_dir: PathBuf::from(cache_dir),
+            npcs3d_dir: get("NPCS3D_DIR").map(PathBuf::from),
             database_url,
             collision_model_cache_mib: DEFAULT_COLLISION_MODEL_CACHE_MIB,
-            route_curated_file: optional("ROUTE_CURATED_FILE").map(PathBuf::from),
+            route_curated_file: get("ROUTE_CURATED_FILE").map(PathBuf::from),
+            nav_bake_memory_mb: DEFAULT_NAV_BAKE_MEMORY_MB,
+            nav_bake_threads: None,
+        })
+    }
+
+    /// Reads settings for tile-only stages (`buildings-chunks`, `foliage-repack`, `foliage-lod0`) that need only
+    /// `TILES_DIR`.
+    ///
+    /// # Returns
+    ///
+    /// Settings with `tiles_dir` populated and empty unused paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::MissingEnv`] when `TILES_DIR` is missing or empty.
+    pub fn tiles_only_from_env() -> Result<Self, CliError> {
+        let tiles_dir = required("TILES_DIR")?;
+        Ok(Self {
+            wow_root: PathBuf::new(),
+            wow_product: optional("WOW_PRODUCT").unwrap_or_else(|| "wowf".to_owned()),
+            tiles_dir: PathBuf::from(tiles_dir),
+            cache_dir: PathBuf::new(),
+            npcs3d_dir: None,
+            database_url: None,
+            collision_model_cache_mib: DEFAULT_COLLISION_MODEL_CACHE_MIB,
+            route_curated_file: None,
+            nav_bake_memory_mb: DEFAULT_NAV_BAKE_MEMORY_MB,
+            nav_bake_threads: None,
+        })
+    }
+
+    /// Reads settings for stages that need only `TILES_DIR` and `DATABASE_URL` (`route-data-db`).
+    ///
+    /// # Returns
+    ///
+    /// Settings with `tiles_dir` and `database_url` populated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::MissingEnv`] when `TILES_DIR` or `DATABASE_URL` is missing or empty.
+    pub fn tiles_and_db_from_env() -> Result<Self, CliError> {
+        let tiles_dir = required("TILES_DIR")?;
+        let database_url = required("DATABASE_URL")?;
+        Ok(Self {
+            wow_root: PathBuf::new(),
+            wow_product: optional("WOW_PRODUCT").unwrap_or_else(|| "wowf".to_owned()),
+            tiles_dir: PathBuf::from(tiles_dir),
+            cache_dir: PathBuf::new(),
+            npcs3d_dir: None,
+            database_url: Some(database_url),
+            collision_model_cache_mib: DEFAULT_COLLISION_MODEL_CACHE_MIB,
+            route_curated_file: None,
             nav_bake_memory_mb: DEFAULT_NAV_BAKE_MEMORY_MB,
             nav_bake_threads: None,
         })

@@ -2,7 +2,7 @@
 /**
  * Enforces the Rust crate graph of `docs/webgpu-architecture.md` (sections 2 and 19).
  *
- * The workspace holds seven crates. The pure crates must stay pure, so each crate may depend
+ * The workspace holds nine crates. The pure crates must stay pure, so each crate may depend
  * on the workspace crates listed in {@link ALLOWED_WORKSPACE_DEPENDENCIES} and on nothing else internal:
  *
  * - `wowread` (pure parsers) depends on no workspace crate.
@@ -11,8 +11,10 @@
  * - `routedata` (pure route-data formats) depends on no workspace crate.
  * - `router` (pure route planner types) depends on `navmesh` and `routedata`.
  * - `bakers` (pure transforms) depends on `wowread` and `navmesh`.
+ * - `impostor` (headless GPU baker) depends on `bakers`.
+ * - `basis` (safe Basis Universal encoder) depends on `impostor`.
  * - `routerd` (I/O, threads, HTTP, logging) depends on `router`, `navmesh` and `routedata`.
- * - `cli` (I/O, threads, logging) depends on `wowread`, `bakers`, `navmesh` and `routedata`.
+ * - `cli` (I/O, threads, logging) depends on `wowread`, `bakers`, `navmesh`, `routedata`, `impostor` and `basis`.
  *
  * The graph is read from `cargo metadata`. Usage:
  *
@@ -38,8 +40,10 @@ const ALLOWED_WORKSPACE_DEPENDENCIES = new Map([
   ["routedata", []],
   ["router", ["navmesh", "routedata"]],
   ["bakers", ["wowread", "navmesh"]],
+  ["impostor", ["bakers"]],
+  ["basis", ["impostor"]],
   ["routerd", ["router", "navmesh", "routedata"]],
-  ["cli", ["wowread", "bakers", "navmesh", "routedata"]],
+  ["cli", ["wowread", "bakers", "navmesh", "routedata", "impostor", "basis"]],
 ]);
 
 /**

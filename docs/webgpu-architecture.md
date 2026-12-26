@@ -15,7 +15,9 @@ crates/bakers/             Rust: pure transforms and encoders.
 crates/navmesh/            Rust: pure adapter over the Recast and Detour port (frame, keys, areas, settings, hashes).
 crates/router/             Rust: pure route planner (C5 types, cost model, navmesh oracle seam, search, cache).
 crates/routerd/            Rust: binary routerd (router daemon I/O, threads, HTTP, logs).
-crates/cli/                Rust: binary wowmap-import (I/O, threads, logs, wgpu impostor adapter).
+crates/impostor/          Rust: headless wgpu foliage impostor baker.
+crates/basis/             Rust: safe wrapper around the Basis Universal UASTC encoder.
+crates/cli/                Rust: binary wowmap-import (I/O, threads, logs, Postgres writes, wgpu impostor adapter).
 importer/                  Python importer (runs until each stage is retired).
 docs/                      Architecture, tech stack, performance baselines, travel routing, local URLs.
 scripts/                   Repository scripts (bundle-size, crate graph, traces, annotations).
@@ -49,6 +51,8 @@ graph LR
 
   subgraph RUST["crates/"]
     CLI[cli: wowmap-import]
+    Basis[basis: UASTC encoder]
+    Impostor[impostor: wgpu baker]
     Routerd[routerd: wowmap-router]
     Router[router: pure planner]
     Navmesh[navmesh: pure adapter]
@@ -81,6 +85,10 @@ graph LR
   CLI --> Wowread
   CLI --> Navmesh
   CLI --> Routedata
+  CLI --> Impostor
+  CLI --> Basis
+  Basis --> Impostor
+  Impostor --> Bakers
   Bakers --> Wowread
   Bakers --> Navmesh
   Router --> Navmesh
@@ -105,11 +113,13 @@ Dependency rules, as a table (enforced in section 19):
 | `packages/api-client` | DTO types                                                    | `apps/web`, the engine                                           |
 | `crates/wowread`      | std types and pure crates                                    | `std::fs`, `std::net`, `std::env`, `std::process`, `std::thread` |
 | `crates/bakers`       | `wowread`, `navmesh`, pure crates                            | I/O, threads, logging crates                                     |
+| `crates/impostor`     | `bakers`, pure crates and headless `wgpu`                    | `std::fs`, `std::net`, `std::env`, `std::process`, other crates  |
+| `crates/basis`        | `impostor`, `basis-universal`                                | other workspace crates (`unsafe` scoped strictly to FFI wrapper) |
 | `crates/navmesh`      | std types and pure crates (the only crate naming `navmesh-rs`) | I/O, threads, logging crates, any workspace crate              |
 | `crates/routedata`    | std types and pure crates                                    | I/O, threads, logging crates, any workspace crate              |
 | `crates/router`       | `navmesh`, `routedata`, pure crates                          | I/O, threads, logging crates                                   |
 | `crates/routerd`      | `router`, `navmesh`, `routedata`, I/O, HTTP and logging crates | nothing (top of the router graph)                            |
-| `crates/cli`          | `wowread`, `bakers`, `navmesh`, `routedata`, I/O and logging crates | nothing (top of the importer graph)                     |
+| `crates/cli`          | `wowread`, `bakers`, `navmesh`, `routedata`, `impostor`, `basis`, I/O and logging crates | nothing (top of the importer graph) |
 
 ## 3. Engine subsystems and interfaces
 

@@ -6,9 +6,14 @@
 //! Column indices are positions in the community definitions for build 1.60.1.x, with the non-inline id column left
 //! out. Columns that are not read are declared too, so the field count matches the file.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::wdc5::{
     FieldSpec, FieldType, Row, TableSchema, Wdc5, Wdc5Error, Wdc5Errors, Wdc5Report,
 };
+
+/// `UiMapID` of the multi-continent Azeroth world map, skipped when indexing zone assignments.
+pub const WORLD_UIMAP_ID: i64 = 947;
 
 /// Builds a [`FieldSpec`].
 ///
@@ -334,6 +339,82 @@ pub struct UiMapAssignmentRow {
     pub map_id: i32,
     /// Area the page covers, `0` for none.
     pub area_id: i32,
+    /// Normalized minimum `(x, y)` rectangle in UI space.
+    pub ui_min: [f32; 2],
+    /// Normalized maximum `(x, y)` rectangle in UI space.
+    pub ui_max: [f32; 2],
+    /// World bounding box `(min_x, min_y, min_z, max_x, max_y, max_z)` in yards.
+    pub region: [f32; 6],
+}
+
+impl UiMapAssignmentRow {
+    /// Converts `QuestieDB` zone percentages to `WoW` world yards.
+    ///
+    /// `x_pct` grows west to east (`max_y` to `min_y`) and `y_pct` grows north to south (`max_x` to `min_x`).
+    ///
+    /// # Arguments
+    ///
+    /// * `x_pct` - Horizontal percentage in `0..=100`.
+    /// * `y_pct` - Vertical percentage in `0..=100`.
+    ///
+    /// # Returns
+    ///
+    /// `(wow_x, wow_y)` in yards.
+    #[must_use]
+    pub fn pct_to_wow_coords(&self, x_pct: f64, y_pct: f64) -> (f64, f64) {
+        let min_x = f64::from(self.region[0]);
+        let min_y = f64::from(self.region[1]);
+        let max_x = f64::from(self.region[3]);
+        let max_y = f64::from(self.region[4]);
+        let wow_x = max_x - (y_pct / 100.0) * (max_x - min_x);
+        let wow_y = max_y - (x_pct / 100.0) * (max_y - min_y);
+        (wow_x, wow_y)
+    }
+}
+
+/// Indexes full-frame zone assignments by `UiMapID`, keeping the first valid row per page.
+///
+/// Skips the Azeroth world map ([`WORLD_UIMAP_ID`]), sub-rectangle overlays, degenerate regions and maps outside
+/// `allowed_map_ids`.
+///
+/// # Arguments
+///
+/// * `rows` - Parsed `UiMapAssignment` rows.
+/// * `allowed_map_ids` - Continent map ids to keep; `None` keeps every map.
+///
+/// # Returns
+///
+/// Mapping from `UiMapID` to the first matching [`UiMapAssignmentRow`].
+#[must_use]
+pub fn index_zone_assignments(
+    rows: &[UiMapAssignmentRow],
+    allowed_map_ids: Option<&BTreeSet<i64>>,
+) -> BTreeMap<i64, UiMapAssignmentRow> {
+    let mut indexed = BTreeMap::new();
+    for row in rows {
+        let ui_map_id = i64::from(row.ui_map_id);
+        let map_id = i64::from(row.map_id);
+        if ui_map_id == WORLD_UIMAP_ID {
+            continue;
+        }
+        if allowed_map_ids.is_some_and(|allowed| !allowed.contains(&map_id)) {
+            continue;
+        }
+        #[allow(
+            clippy::float_cmp,
+            reason = "full-frame UI bounds are exact 0.0 and 1.0 constants"
+        )]
+        let is_full_frame = row.ui_min == [0.0, 0.0] && row.ui_max == [1.0, 1.0];
+        if !is_full_frame {
+            continue;
+        }
+        let has_positive_extent = row.region[3] > row.region[0] && row.region[4] > row.region[1];
+        if !has_positive_extent {
+            continue;
+        }
+        indexed.entry(ui_map_id).or_insert_with(|| row.clone());
+    }
+    indexed
 }
 
 /// One decoded `LiquidType` row.
@@ -618,6 +699,16 @@ pub fn decode_ui_map_assignments(bytes: &[u8]) -> Result<Decoded<UiMapAssignment
         order_index: sink.take(row.i32(5, 0)),
         map_id: sink.take(row.i32(6, 0)),
         area_id: sink.take(row.i32(7, 0)),
+        ui_min: [sink.take(row.f32(0, 0)), sink.take(row.f32(0, 1))],
+        ui_max: [sink.take(row.f32(1, 0)), sink.take(row.f32(1, 1))],
+        region: [
+            sink.take(row.f32(2, 0)),
+            sink.take(row.f32(2, 1)),
+            sink.take(row.f32(2, 2)),
+            sink.take(row.f32(2, 3)),
+            sink.take(row.f32(2, 4)),
+            sink.take(row.f32(2, 5)),
+        ],
     })
 }
 
@@ -852,8 +943,18 @@ mod tests {
     }
 
     fn ui_map_assignments_bytes() -> Vec<u8> {
-        let row = |id: u32, ui_map: u32, order: i32, map: i32, area: i32| {
+        let row = |id: u32, ui_map: u32, order: i32, map: i32, area: i32, seed: f32| {
             let mut row = blank_row(&UI_MAP_ASSIGNMENT, id);
+            row = set(row, 0, 0, n((0.1 + seed).to_bits()));
+            row = set(row, 0, 1, n((0.2 + seed).to_bits()));
+            row = set(row, 1, 0, n((0.8 + seed).to_bits()));
+            row = set(row, 1, 1, n((0.9 + seed).to_bits()));
+            row = set(row, 2, 0, n((1.0 + seed).to_bits()));
+            row = set(row, 2, 1, n((2.0 + seed).to_bits()));
+            row = set(row, 2, 2, n((3.0 + seed).to_bits()));
+            row = set(row, 2, 3, n((4.0 + seed).to_bits()));
+            row = set(row, 2, 4, n((5.0 + seed).to_bits()));
+            row = set(row, 2, 5, n((6.0 + seed).to_bits()));
             row = set(row, 4, 0, n(ui_map));
             row = set(row, 5, 0, signed(order));
             row = set(row, 6, 0, signed(map));
@@ -868,7 +969,10 @@ mod tests {
                 },
             )
             .with_kind(6, ColKind::Pallet { index_bits: 2 })
-            .clear_section(vec![row(1, 947, -1, -1, 0), row(2, 1415, 3, 0, 1519)])
+            .clear_section(vec![
+                row(1, 947, -1, -1, 0, 0.0),
+                row(2, 1415, 3, 0, 1519, 10.0),
+            ])
             .build()
     }
 
@@ -1074,17 +1178,84 @@ mod tests {
                     ui_map_id: 947,
                     order_index: -1,
                     map_id: -1,
-                    area_id: 0
+                    area_id: 0,
+                    ui_min: [0.1, 0.2],
+                    ui_max: [0.8, 0.9],
+                    region: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
                 },
                 UiMapAssignmentRow {
                     id: 2,
                     ui_map_id: 1415,
                     order_index: 3,
                     map_id: 0,
-                    area_id: 1519
+                    area_id: 1519,
+                    ui_min: [10.1, 10.2],
+                    ui_max: [10.8, 10.9],
+                    region: [11.0, 12.0, 13.0, 14.0, 15.0, 16.0],
                 },
             ]
         );
+    }
+
+    #[test]
+    fn ui_map_assignment_pct_to_wow_and_index_filter_work() {
+        let row = UiMapAssignmentRow {
+            id: 1,
+            ui_map_id: 1429,
+            order_index: 0,
+            map_id: 0,
+            area_id: 12,
+            ui_min: [0.0, 0.0],
+            ui_max: [1.0, 1.0],
+            region: [0.0, 0.0, 0.0, 100.0, 200.0, 0.0],
+        };
+        assert_eq!(row.pct_to_wow_coords(0.0, 0.0), (100.0, 200.0));
+        assert_eq!(row.pct_to_wow_coords(100.0, 100.0), (0.0, 0.0));
+        // Asymmetric inputs catch x_pct/y_pct or min/max axis swaps.
+        assert_eq!(row.pct_to_wow_coords(25.0, 75.0), (25.0, 150.0));
+
+        let world_row = UiMapAssignmentRow {
+            id: 2,
+            ui_map_id: 947,
+            ..row.clone()
+        };
+        let sub_rect = UiMapAssignmentRow {
+            id: 3,
+            ui_map_id: 1430,
+            ui_min: [0.1, 0.0],
+            ..row.clone()
+        };
+        let other_map = UiMapAssignmentRow {
+            id: 4,
+            ui_map_id: 1431,
+            map_id: 1,
+            ..row.clone()
+        };
+        let inverted_region = UiMapAssignmentRow {
+            id: 5,
+            ui_map_id: 1432,
+            region: [100.0, 0.0, 0.0, 0.0, 200.0, 0.0],
+            ..row.clone()
+        };
+        let duplicate_later = UiMapAssignmentRow {
+            id: 6,
+            order_index: 1,
+            ..row.clone()
+        };
+        let allowed = std::collections::BTreeSet::from([0_i64]);
+        let indexed = super::index_zone_assignments(
+            &[
+                world_row,
+                sub_rect,
+                other_map,
+                inverted_region,
+                row,
+                duplicate_later,
+            ],
+            Some(&allowed),
+        );
+        assert_eq!(indexed.len(), 1);
+        assert_eq!(indexed.get(&1429).unwrap().id, 1);
     }
 
     #[test]

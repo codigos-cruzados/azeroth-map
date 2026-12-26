@@ -10,11 +10,13 @@
 //! `blp` (texture decoding), `adt_objects` (`MODF` and `MDDF` placements of `_obj0.adt`), `wmo` (WMO root and group
 //! render meshes), `m2` (M2 models and skins), `world_frame` (the per-map world frame F and its transforms), `limits`
 //! (parse bounds), `adt_terrain` (raw terrain chunks), `mh2o` (water chunk), `wmo_collision` (WMO collision data) and
-//! `m2_collision` (M2 collision geometry), `wdc5` (the client table container) and `db2_tables` (typed rows of eight
-//! client tables).
+//! (`m2_collision`), `wdc5` (the client table container), `db2_tables` (typed rows of eight client tables),
+//! `addon_cbor` (`QuestieDB` CBOR payloads) and `addon_questiedb` (`QuestieDB` NPC and spawn records).
 
 #![deny(missing_docs)]
 
+pub mod addon_cbor;
+pub mod addon_questiedb;
 pub mod adt;
 pub mod adt_objects;
 pub mod adt_terrain;

@@ -8,11 +8,10 @@
 //!   inclusive on the edges. It answers the same `intersects_first` question as embree for the occlusion test.
 //!
 //! The random numbers are drawn sequentially, all `u` values first and then all `v` values, as in Python. The ray tests
-//! run in parallel with rayon; each vertex writes only its own count, so the output does not depend on the thread count.
+//! run one vertex at a time (the crate stays thread-free); each vertex writes only its own count, so the output is
+//! deterministic.
 
 use std::cmp::Ordering;
-
-use rayon::prelude::*;
 
 use crate::error::EncodeError;
 
@@ -22,28 +21,28 @@ pub const AO_RAYS: usize = 12;
 /// Seed of the random stream of the occlusion rays (`np.random.default_rng(20261206)`).
 pub const AO_SEED: u32 = 20_261_206;
 
-/// Number of 32-bit words in the SeedSequence entropy pool (numpy `DEFAULT_POOL_SIZE`).
+/// Number of 32-bit words in the `SeedSequence` entropy pool (numpy `DEFAULT_POOL_SIZE`).
 const POOL_SIZE: usize = 4;
 
-/// numpy SeedSequence `INIT_A`, the starting hash constant of the entropy mix.
+/// numpy `SeedSequence` `INIT_A`, the starting hash constant of the entropy mix.
 const INIT_A: u32 = 0x43b0_d7e5;
 
-/// numpy SeedSequence `MULT_A`, the multiplier of the entropy hash constant.
+/// numpy `SeedSequence` `MULT_A`, the multiplier of the entropy hash constant.
 const MULT_A: u32 = 0x931e_8875;
 
-/// numpy SeedSequence `INIT_B`, the starting hash constant of `generate_state`.
+/// numpy `SeedSequence` `INIT_B`, the starting hash constant of `generate_state`.
 const INIT_B: u32 = 0x8b51_f9dd;
 
-/// numpy SeedSequence `MULT_B`, the multiplier of the `generate_state` hash constant.
+/// numpy `SeedSequence` `MULT_B`, the multiplier of the `generate_state` hash constant.
 const MULT_B: u32 = 0x58f3_8ded;
 
-/// numpy SeedSequence `MIX_MULT_L`.
+/// numpy `SeedSequence` `MIX_MULT_L`.
 const MIX_MULT_L: u32 = 0xca01_f9dd;
 
-/// numpy SeedSequence `MIX_MULT_R`.
+/// numpy `SeedSequence` `MIX_MULT_R`.
 const MIX_MULT_R: u32 = 0x4973_f715;
 
-/// Right shift of the SeedSequence xor-shift steps (half of the 32-bit width).
+/// Right shift of the `SeedSequence` xor-shift steps (half of the 32-bit width).
 const XSHIFT: u32 = 16;
 
 /// PCG64 128-bit LCG multiplier (`PCG_DEFAULT_MULTIPLIER_128`).
@@ -58,7 +57,7 @@ const LEAF_TRIANGLES: usize = 4;
 /// Relative padding added to every BVH box so that grazing rays are never culled by rounding.
 const BOX_PADDING: f32 = 1e-5;
 
-/// One hashing step of the numpy SeedSequence (`hashmix`).
+/// One hashing step of the numpy `SeedSequence` (`hashmix`).
 ///
 /// # Arguments
 ///
@@ -75,7 +74,7 @@ fn hashmix(value: u32, hash_const: &mut u32) -> u32 {
     mixed ^ (mixed >> XSHIFT)
 }
 
-/// Combines two pool words (numpy SeedSequence `mix`).
+/// Combines two pool words (numpy `SeedSequence` `mix`).
 ///
 /// # Arguments
 ///
@@ -86,7 +85,9 @@ fn hashmix(value: u32, hash_const: &mut u32) -> u32 {
 ///
 /// The new pool word.
 fn mix(x: u32, y: u32) -> u32 {
-    let mut result = MIX_MULT_L.wrapping_mul(x).wrapping_sub(MIX_MULT_R.wrapping_mul(y));
+    let mut result = MIX_MULT_L
+        .wrapping_mul(x)
+        .wrapping_sub(MIX_MULT_R.wrapping_mul(y));
     result ^= result >> XSHIFT;
     result
 }
@@ -129,7 +130,7 @@ fn generate_state_u32(entropy: u32, words: usize) -> Vec<u32> {
     out
 }
 
-/// numpy `default_rng(seed)`: a PCG64 bit generator seeded through a SeedSequence, with the `random()` conversion.
+/// numpy `default_rng(seed)`: a PCG64 bit generator seeded through a `SeedSequence`, with the `random()` conversion.
 #[derive(Debug, Clone)]
 pub struct NumpyRng {
     /// 128-bit LCG state.
@@ -141,7 +142,7 @@ pub struct NumpyRng {
 impl NumpyRng {
     /// Creates the generator the Python baker gets from `np.random.default_rng(seed)`.
     ///
-    /// The SeedSequence produces eight 32-bit words, which are paired little-endian into four 64-bit words. The first two
+    /// The `SeedSequence` produces eight 32-bit words, which are paired little-endian into four 64-bit words. The first two
     /// seed the 128-bit state (high word first) and the last two give the stream increment, as numpy's `pcg64_set_seed`
     /// does.
     ///
@@ -163,7 +164,10 @@ impl NumpyRng {
         }
         let seed_value = (u128::from(words64[0]) << 64) | u128::from(words64[1]);
         let init_seq = (u128::from(words64[2]) << 64) | u128::from(words64[3]);
-        let mut rng = NumpyRng { state: 0, inc: (init_seq << 1) | 1 };
+        let mut rng = NumpyRng {
+            state: 0,
+            inc: (init_seq << 1) | 1,
+        };
         rng.step();
         rng.state = rng.state.wrapping_add(seed_value);
         rng.step();
@@ -172,7 +176,10 @@ impl NumpyRng {
 
     /// Advances the 128-bit LCG by one step.
     fn step(&mut self) {
-        self.state = self.state.wrapping_mul(PCG_MULTIPLIER).wrapping_add(self.inc);
+        self.state = self
+            .state
+            .wrapping_mul(PCG_MULTIPLIER)
+            .wrapping_add(self.inc);
     }
 
     /// Draws the next 64-bit value (PCG64 XSL-RR 128/64 output, as numpy's `next_uint64`).
@@ -218,8 +225,6 @@ struct Node {
 struct Primitive {
     /// Index of the triangle in the caller's array.
     index: u32,
-    /// Vertices of the triangle.
-    corners: [[f32; 3]; 3],
     /// Lower corner of the triangle box.
     min: [f32; 3],
     /// Upper corner of the triangle box.
@@ -264,7 +269,12 @@ impl TriangleBvh {
                     (min[1] + max[1]) * 0.5,
                     (min[2] + max[2]) * 0.5,
                 ];
-                Primitive { index: position as u32, corners: *corners, min, max, centre }
+                Primitive {
+                    index: position as u32,
+                    min,
+                    max,
+                    centre,
+                }
             })
             .collect();
         let mut nodes = Vec::new();
@@ -276,7 +286,11 @@ impl TriangleBvh {
             .iter()
             .map(|index| triangles.get(*index as usize).copied().unwrap_or_default())
             .collect();
-        TriangleBvh { nodes, triangles: triangles_sorted, indices: order }
+        TriangleBvh {
+            nodes,
+            triangles: triangles_sorted,
+            indices: order,
+        }
     }
 
     /// Finds the nearest triangle hit by a ray.
@@ -295,13 +309,18 @@ impl TriangleBvh {
     pub fn first_hit(&self, origin: [f32; 3], direction: [f32; 3]) -> Option<(u32, f32)> {
         let mut best: Option<(u32, f32)> = None;
         let mut best_distance = f32::INFINITY;
-        self.traverse(origin, direction, |sorted, distance| {
-            if distance < best_distance {
-                best_distance = distance;
-                best = self.indices.get(sorted).map(|index| (*index, distance));
-            }
-            false
-        }, true);
+        self.traverse(
+            origin,
+            direction,
+            |sorted, distance| {
+                if distance < best_distance {
+                    best_distance = distance;
+                    best = self.indices.get(sorted).map(|index| (*index, distance));
+                }
+                false
+            },
+            true,
+        );
         best
     }
 
@@ -320,10 +339,15 @@ impl TriangleBvh {
     #[must_use]
     pub fn is_occluded(&self, origin: [f32; 3], direction: [f32; 3]) -> bool {
         let mut hit = false;
-        self.traverse(origin, direction, |_, _| {
-            hit = true;
-            true
-        }, false);
+        self.traverse(
+            origin,
+            direction,
+            |_, _| {
+                hit = true;
+                true
+            },
+            false,
+        );
         hit
     }
 
@@ -449,11 +473,23 @@ fn build_node(primitives: &mut [Primitive], nodes: &mut Vec<Node>, order: &mut V
         }
     }
     let (min, max) = pad_box(min, max);
-    nodes.push(Node { min, max, first_or_left: 0, count: 0, right: 0 });
+    nodes.push(Node {
+        min,
+        max,
+        first_or_left: 0,
+        count: 0,
+        right: 0,
+    });
     if primitives.len() <= LEAF_TRIANGLES {
         let first = order.len() as u32;
         order.extend(primitives.iter().map(|primitive| primitive.index));
-        nodes[node_index as usize] = Node { min, max, first_or_left: first, count: primitives.len() as u32, right: 0 };
+        nodes[node_index as usize] = Node {
+            min,
+            max,
+            first_or_left: first,
+            count: primitives.len() as u32,
+            right: 0,
+        };
         return node_index;
     }
     let spread = [
@@ -478,7 +514,13 @@ fn build_node(primitives: &mut [Primitive], nodes: &mut Vec<Node>, order: &mut V
     let (left_half, right_half) = primitives.split_at_mut(middle);
     let left = build_node(left_half, nodes, order);
     let right = build_node(right_half, nodes, order);
-    nodes[node_index as usize] = Node { min, max, first_or_left: left, count: 0, right };
+    nodes[node_index as usize] = Node {
+        min,
+        max,
+        first_or_left: left,
+        count: 0,
+        right,
+    };
     node_index
 }
 
@@ -523,7 +565,11 @@ fn box_entry(node: &Node, origin: [f32; 3], direction: [f32; 3]) -> Option<f32> 
 /// # Returns
 ///
 /// The distance along the ray when the triangle is hit at a distance greater than zero, otherwise `None`.
-fn intersect_triangle(origin: [f32; 3], direction: [f32; 3], corners: &[[f32; 3]; 3]) -> Option<f32> {
+fn intersect_triangle(
+    origin: [f32; 3],
+    direction: [f32; 3],
+    corners: &[[f32; 3]; 3],
+) -> Option<f32> {
     let edge1 = sub3(corners[1], corners[0]);
     let edge2 = sub3(corners[2], corners[0]);
     let p = cross3_f32(direction, edge2);
@@ -585,7 +631,11 @@ fn dot3_f32(a: [f32; 3], b: [f32; 3]) -> f32 {
 ///
 /// `a × b`.
 fn cross3_f32(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 
 /// Cross product of two `f64` vectors.
@@ -599,7 +649,11 @@ fn cross3_f32(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 ///
 /// `a × b`.
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 
 /// Length of an `f64` vector, `sqrt(x² + y² + z²)`.
@@ -659,7 +713,9 @@ pub fn vertex_ao(
     rays: usize,
 ) -> Result<Vec<f32>, EncodeError> {
     if rays == 0 {
-        return Err(EncodeError::InvalidInput("ambient occlusion needs at least one ray per vertex".to_owned()));
+        return Err(EncodeError::InvalidInput(
+            "ambient occlusion needs at least one ray per vertex".to_owned(),
+        ));
     }
     if positions.is_empty() {
         return Ok(Vec::new());
@@ -732,7 +788,9 @@ pub fn vertex_ao(
                 high[axis] = high[axis].max(point[axis]);
             }
         }
-        (0..3).map(|axis| high[axis] - low[axis]).fold(f64::NEG_INFINITY, f64::max)
+        (0..3)
+            .map(|axis| high[axis] - low[axis])
+            .fold(f64::NEG_INFINITY, f64::max)
     };
     let epsilon = 1e-3_f64.max(extent * 0.002);
 
@@ -748,7 +806,6 @@ pub fn vertex_ao(
     let bvh = TriangleBvh::new(&triangles);
 
     let occluded_counts: Vec<usize> = (0..count)
-        .into_par_iter()
         .map(|vertex| {
             let normal = vertex_normals[vertex];
             let helper = if normal[2].abs() < 0.9 { 0.0 } else { 1.0 };
@@ -765,7 +822,11 @@ pub fn vertex_ao(
                 base[1] + normal[1] * epsilon,
                 base[2] + normal[2] * epsilon,
             ];
-            let origin = [origin_f64[0] as f32, origin_f64[1] as f32, origin_f64[2] as f32];
+            let origin = [
+                origin_f64[0] as f32,
+                origin_f64[1] as f32,
+                origin_f64[2] as f32,
+            ];
             let mut occluded = 0_usize;
             for ray in 0..rays {
                 let draw = vertex * rays + ray;
@@ -774,7 +835,11 @@ pub fn vertex_ao(
                 };
                 let radius = u.sqrt();
                 let phi = 2.0 * std::f64::consts::PI * v;
-                let local = [radius * phi.cos(), radius * phi.sin(), (1.0 - u).max(0.0).sqrt()];
+                let local = [
+                    radius * phi.cos(),
+                    radius * phi.sin(),
+                    (1.0 - u).max(0.0).sqrt(),
+                ];
                 let direction_f64 = [
                     tangent[0] * local[0] + bitangent[0] * local[1] + normal[0] * local[2],
                     tangent[1] * local[0] + bitangent[1] * local[1] + normal[1] * local[2],
@@ -797,5 +862,8 @@ pub fn vertex_ao(
         .iter()
         .map(|occluded| 1.0 - *occluded as f64 / rays as f64)
         .collect();
-    Ok(inverse.iter().map(|vertex| visibility[*vertex] as f32).collect())
+    Ok(inverse
+        .iter()
+        .map(|vertex| visibility[*vertex] as f32)
+        .collect())
 }

@@ -1024,6 +1024,7 @@ fn settings_for(dir: &std::path::Path, curated: Option<PathBuf>) -> Settings {
         wow_product: "wowf".to_owned(),
         tiles_dir: dir.to_path_buf(),
         cache_dir: dir.join("cache"),
+        npcs3d_dir: None,
         database_url: None,
         collision_model_cache_mib: 512,
         route_curated_file: curated,

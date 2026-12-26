@@ -1,17 +1,17 @@
-//! QuestieDB Forever NPC decoding: the `X-Npc-<id>-S` lines of `QuestieDB_Forever.toc`, the base64 layer, the NPC metadata
-//! list and the OpenMap classification.
+//! `QuestieDB` Forever NPC decoding: the `X-Npc-<id>-S` lines of `QuestieDB_Forever.toc`, the base64 layer, the NPC metadata
+//! list and the `OpenMap` classification.
 //!
 //! Pure: the caller reads the TOC file and passes its text in. Mirrors `importer/src/wowmap_import/npcs.py`
 //! (`parse_questiedb_toc`, `classify_npc`, `decode_questiedb_value`, `OPENMAP_ICON_MAP`). Lines follow Python's
 //! universal-newline reading of the file, and base64 follows `base64.b64decode` in its default non-validating mode.
 //! Integer fields are `i128` because Python integers have no width; the database layer checks the column ranges.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::addon_cbor::{CborValue, decode_cbor};
 use crate::error::{Result, format_error};
 
-/// Service flag bits of the QuestieDB `npcFlags` field (the WoW `UNIT_NPC_FLAG_*` values).
+/// Service flag bits of the `QuestieDB` `npcFlags` field (the `WoW` `UNIT_NPC_FLAG_*` values).
 pub struct NpcFlag;
 
 impl NpcFlag {
@@ -69,10 +69,11 @@ const SERVICE_PRIORITY: [(i128, &str); 8] = [
 ];
 
 /// Words in a trainer's subname that mark a class trainer; any other trainer is a profession trainer.
-const CLASS_TRAINER_KEYWORDS: [&str; 9] =
-    ["warrior", "paladin", "hunter", "rogue", "priest", "shaman", "mage", "warlock", "druid"];
+const CLASS_TRAINER_KEYWORDS: [&str; 9] = [
+    "warrior", "paladin", "hunter", "rogue", "priest", "shaman", "mage", "warlock", "druid",
+];
 
-/// OpenMap icon texture of each icon key, in the Python dictionary's order. Keys are the service kinds, the flight master
+/// `OpenMap` icon texture of each icon key, in the Python dictionary's order. Keys are the service kinds, the flight master
 /// key and the rank keys.
 pub const OPENMAP_ICON_MAP: [(&str, &str); 18] = [
     ("vendor", r"Interface\GossipFrame\VendorGossipIcon"),
@@ -87,15 +88,21 @@ pub const OPENMAP_ICON_MAP: [(&str, &str); 18] = [
     ("spirit", r"Interface\Minimap\ObjectIcons"),
     ("flight_master", r"Interface\Minimap\Tracking\FlightMaster"),
     ("barber", r"Interface\Minimap\Tracking\Barbershop"),
-    ("transmogrifier", r"Interface\Minimap\Tracking\Transmogrifier"),
+    (
+        "transmogrifier",
+        r"Interface\Minimap\Tracking\Transmogrifier",
+    ),
     ("rare", r"Interface\TargetingFrame\UI-RaidTargetingIcon_8"),
-    ("rare_elite", r"Interface\TargetingFrame\UI-RaidTargetingIcon_8"),
+    (
+        "rare_elite",
+        r"Interface\TargetingFrame\UI-RaidTargetingIcon_8",
+    ),
     ("elite", r"Interface\TargetingFrame\UI-RaidTargetingIcon_1"),
     ("boss", r"Interface\TargetingFrame\UI-TargetingFrame-Skull"),
     ("normal", r"Interface\Minimap\ObjectIcons"),
 ];
 
-/// One NPC decoded from QuestieDB Forever, as the importer stores it in the `npcs` table.
+/// One NPC decoded from `QuestieDB` Forever, as the importer stores it in the `npcs` table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NpcRecord {
     /// Creature entry id, the key of the `npcs` table.
@@ -131,6 +138,7 @@ pub struct NpcRecord {
 /// # Returns
 ///
 /// The category, the service kind (`None` unless the NPC is a service) and the icon key.
+#[must_use]
 pub fn classify_npc(
     npc_id: i128,
     npc_flags: i128,
@@ -140,7 +148,9 @@ pub fn classify_npc(
     if npc_flags & NpcFlag::FLIGHT_MASTER != 0 {
         return ("flight_master", None, "flight_master");
     }
-    if npc_id == SPIRIT_HEALER_NPC_ID || npc_flags & (NpcFlag::SPIRIT_HEALER | NpcFlag::SPIRIT_GUIDE) != 0 {
+    if npc_id == SPIRIT_HEALER_NPC_ID
+        || npc_flags & (NpcFlag::SPIRIT_HEALER | NpcFlag::SPIRIT_GUIDE) != 0
+    {
         return ("service", Some("spirit"), "spirit");
     }
     for (flag, service_kind) in SERVICE_PRIORITY {
@@ -150,8 +160,14 @@ pub fn classify_npc(
     }
     if npc_flags & NpcFlag::TRAINER != 0 {
         let lowered = subname.unwrap_or("").to_lowercase();
-        let is_class = CLASS_TRAINER_KEYWORDS.iter().any(|keyword| lowered.contains(*keyword));
-        let trainer_kind = if is_class { "class_trainer" } else { "prof_trainer" };
+        let is_class = CLASS_TRAINER_KEYWORDS
+            .iter()
+            .any(|keyword| lowered.contains(*keyword));
+        let trainer_kind = if is_class {
+            "class_trainer"
+        } else {
+            "prof_trainer"
+        };
         return ("service", Some(trainer_kind), trainer_kind);
     }
     let category = match rank {
@@ -183,7 +199,9 @@ pub fn classify_npc(
 /// leftover data character, or two or three without padding).
 pub fn decode_base64(payload: &str) -> Result<Vec<u8>> {
     if !payload.is_ascii() {
-        return Err(format_error("string argument should contain only ASCII characters"));
+        return Err(format_error(
+            "string argument should contain only ASCII characters",
+        ));
     }
     let mut out = Vec::with_capacity(payload.len() / 4 * 3);
     let mut quad_pos: u8 = 0;
@@ -256,7 +274,7 @@ fn base64_value(byte: u8) -> Option<u8> {
     }
 }
 
-/// Decodes a base64 CBOR payload of a QuestieDB entry into a CBOR item.
+/// Decodes a base64 CBOR payload of a `QuestieDB` entry into a CBOR item.
 ///
 /// # Arguments
 ///
@@ -293,42 +311,134 @@ pub fn decode_questiedb_value(payload: &str) -> Result<CborValue> {
 /// Returns [`crate::WowReadError::Format`] when an id is out of the `i128` range, or when any entry fails to decode
 /// (the whole file is rejected, as the Python importer does).
 pub fn parse_toc(text: &str) -> Result<Vec<NpcRecord>> {
+    Ok(parse_toc_with_spawns(text)?.0)
+}
+
+/// One zone's `QuestieDB` spawn percentages (`x_pct`, `y_pct`, both in `0..100`), with the zone id.
+pub type NpcZoneSpawns = (i64, Vec<(f64, f64)>);
+
+/// Spawn tables of the TOC, keyed by NPC id; the zones keep the source order.
+pub type SpawnsByNpc = BTreeMap<i128, Vec<NpcZoneSpawns>>;
+
+/// One chunk of an NPC entry or of its spawn table.
+struct TocChunk {
+    /// NPC creature entry.
+    npc_id: i128,
+    /// `true` for an `X-Npc-<id>-7` spawn chunk, `false` for an `X-Npc-<id>-S` metadata chunk.
+    spawns: bool,
+    /// Chunk index, or `None` when the line carries no index.
+    index: Option<usize>,
+    /// The payload, without its leading `~`.
+    payload: String,
+}
+
+/// Grouped chunks of one TOC entry: `(npc_id, is_spawns, chunks)`.
+type ChunkGroup = (i128, bool, Vec<(usize, String)>);
+
+/// Decodes the NPC entries of `QuestieDB_Forever.toc` together with their spawn tables.
+///
+/// Supports dense CBOR arrays and sparse 1-based CBOR maps, chunks split across several lines, and both split
+/// `X-Npc-<id>-7` spawn entries and the inline field 6 of the metadata entry.
+///
+/// # Arguments
+///
+/// * `text` - The full text of the TOC file.
+///
+/// # Returns
+///
+/// The decoded NPCs and the spawn tables keyed by NPC id.
+///
+/// # Errors
+///
+/// Returns [`crate::WowReadError::Format`] when an id is out of the `i128` range, or when any entry fails to decode.
+pub fn parse_toc_with_spawns(text: &str) -> Result<(Vec<NpcRecord>, SpawnsByNpc)> {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let mut groups: Vec<(i128, String)> = Vec::new();
-    let mut slot_of: HashMap<i128, usize> = HashMap::new();
+    let mut groups: Vec<ChunkGroup> = Vec::new();
+    let mut slot_of: HashMap<(i128, bool), usize> = HashMap::new();
     for line in normalized.split('\n') {
-        let Some((npc_id, chunk)) = match_npc_line(line)? else {
+        let Some(chunk) = parse_toc_line(line)? else {
             continue;
         };
-        let slot = match slot_of.get(&npc_id) {
-            Some(slot) => *slot,
-            None => {
-                groups.push((npc_id, String::new()));
-                let slot = groups.len() - 1;
-                slot_of.insert(npc_id, slot);
-                slot
-            }
+        let index = chunk.index.unwrap_or_else(|| {
+            groups
+                .iter()
+                .find(|(id, spawns, _)| *id == chunk.npc_id && *spawns == chunk.spawns)
+                .map_or(0, |(_, _, chunks)| chunks.len())
+        });
+        let slot = if let Some(slot) = slot_of.get(&(chunk.npc_id, chunk.spawns)) {
+            *slot
+        } else {
+            groups.push((chunk.npc_id, chunk.spawns, Vec::new()));
+            let slot = groups.len() - 1;
+            slot_of.insert((chunk.npc_id, chunk.spawns), slot);
+            slot
         };
-        groups[slot].1.push_str(chunk.trim_start_matches('~'));
+        groups[slot]
+            .2
+            .push((index, chunk.payload.trim_start_matches('~').to_owned()));
+    }
+
+    let mut metadata: Vec<(i128, Vec<(usize, String)>)> = Vec::new();
+    let mut spawn_chunks: BTreeMap<i128, Vec<(usize, String)>> = BTreeMap::new();
+    for (npc_id, spawns, chunks) in groups {
+        if spawns {
+            spawn_chunks.insert(npc_id, chunks);
+        } else {
+            metadata.push((npc_id, chunks));
+        }
     }
 
     let mut records = Vec::new();
-    for (npc_id, payload) in &groups {
-        let CborValue::Array(items) = decode_questiedb_value(payload)? else {
+    let mut spawns_by_npc: SpawnsByNpc = BTreeMap::new();
+    for (npc_id, mut chunks) in metadata {
+        chunks.sort_by_key(|(index, _)| *index);
+        let payload: String = chunks.into_iter().map(|(_, chunk)| chunk).collect();
+        let decoded = decode_questiedb_value(&payload)?;
+        let (CborValue::Array(_) | CborValue::Map(_)) = decoded else {
             continue;
         };
-        if items.len() < 15 {
-            continue;
+        let name = text_field(field(&decoded, 0)).unwrap_or_else(|| format!("NPC {npc_id}"));
+        let rank = integer_field(field(&decoded, 5));
+        let faction = match text_field(field(&decoded, 12)).as_deref() {
+            Some("A") => "alliance",
+            Some("H") => "horde",
+            _ => "neutral",
+        };
+        let subname = text_field(field(&decoded, 13));
+        let npc_flags = integer_field(field(&decoded, 14));
+        let (category, service_kind, _) = classify_npc(npc_id, npc_flags, rank, subname.as_deref());
+        records.push(NpcRecord {
+            id: npc_id,
+            name,
+            subname,
+            faction,
+            category,
+            service_kind,
+            rank,
+            npc_flags,
+        });
+
+        let raw_spawns = match spawn_chunks.get(&npc_id) {
+            Some(chunks) => {
+                let mut chunks = chunks.clone();
+                chunks.sort_by_key(|(index, _)| *index);
+                let payload: String = chunks.into_iter().map(|(_, chunk)| chunk).collect();
+                Some(decode_questiedb_value(&payload)?)
+            }
+            None => field(&decoded, 6).cloned(),
+        };
+        let parsed = parse_spawns_table(raw_spawns.as_ref());
+        if !parsed.is_empty() {
+            spawns_by_npc.insert(npc_id, parsed);
         }
-        records.push(build_record(*npc_id, &items));
     }
-    Ok(records)
+    Ok((records, spawns_by_npc))
 }
 
-/// Matches one TOC line against `^##\s*X-Npc-(\d+)-S:\s*(.*)$` and returns the id and the rest of the line.
+/// Matches one TOC line and returns its chunk, when it is an NPC or spawn entry.
 ///
-/// `\s` follows Python's `str` whitespace (including the information separators `U+001C` to `U+001F`). `\d` is limited
-/// to ASCII digits.
+/// The line must be `## X-Npc-<id>-S[-<chunk>]: <payload>` or `## X-Npc-<id>-7[-<chunk>]: <payload>`. A payload that
+/// is only a `~<count>~` marker is skipped.
 ///
 /// # Arguments
 ///
@@ -336,48 +446,201 @@ pub fn parse_toc(text: &str) -> Result<Vec<NpcRecord>> {
 ///
 /// # Returns
 ///
-/// The NPC id and the text after the colon and its whitespace, or `None` when the line is not an NPC entry.
+/// The chunk, or `None` when the line is not a chunk.
 ///
 /// # Errors
 ///
-/// Returns [`crate::WowReadError::Format`] when the id does not fit in `i128`.
-fn match_npc_line(line: &str) -> Result<Option<(i128, &str)>> {
-    let Some(rest) = line.strip_prefix("##") else {
+/// Returns [`crate::WowReadError::Format`] when the id or the chunk index does not fit in `i128`.
+fn parse_toc_line(line: &str) -> Result<Option<TocChunk>> {
+    let trimmed = line.trim_start_matches(is_python_space);
+    let Some(rest) = trimmed.strip_prefix("##") else {
         return Ok(None);
     };
-    let Some(rest) = rest.trim_start_matches(is_python_space).strip_prefix("X-Npc-") else {
+    let rest = rest.trim_start_matches(is_python_space);
+    let Some(rest) = rest.strip_prefix("X-Npc-") else {
         return Ok(None);
     };
-    let digit_count = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if digit_count == 0 {
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
         return Ok(None);
     }
-    let (digits, rest) = rest.split_at(digit_count);
-    let Some(rest) = rest.strip_prefix("-S:") else {
+    let npc_id: i128 = digits
+        .parse()
+        .map_err(|_| crate::error::format_error(format!("NPC id {digits} is out of range")))?;
+    let rest = &rest[digits.len()..];
+    let (spawns, rest) = if let Some(rest) = rest.strip_prefix("-S") {
+        (false, rest)
+    } else if let Some(rest) = rest.strip_prefix("-7") {
+        (true, rest)
+    } else {
         return Ok(None);
     };
-    let value = rest.trim_start_matches(is_python_space);
-    Ok(Some((parse_npc_id(digits)?, value)))
+    let (index, rest) = match rest.strip_prefix('-') {
+        Some(rest) => {
+            let chunk: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if chunk.is_empty() {
+                return Ok(None);
+            }
+            let index: usize = chunk.parse().map_err(|_| {
+                crate::error::format_error(format!("chunk index {chunk} is out of range"))
+            })?;
+            (Some(index), &rest[chunk.len()..])
+        }
+        None => (None, rest),
+    };
+    let Some(payload) = rest.strip_prefix(':') else {
+        return Ok(None);
+    };
+    let payload = payload.trim_matches(is_python_space);
+    if is_chunk_count(payload) {
+        return Ok(None);
+    }
+    Ok(Some(TocChunk {
+        npc_id,
+        spawns,
+        index,
+        payload: payload.to_owned(),
+    }))
 }
 
-/// Parses a run of ASCII digits into an id.
+/// Tells whether a payload is only a `~<count>~` chunk marker.
 ///
 /// # Arguments
 ///
-/// * `digits` - The digits, at least one.
+/// * `payload` - The trimmed payload.
+///
+/// # Returns
+///
+/// `true` for a bare count marker.
+fn is_chunk_count(payload: &str) -> bool {
+    payload.len() >= 3
+        && payload.starts_with('~')
+        && payload.ends_with('~')
+        && payload[1..payload.len() - 1]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+}
+
+/// Reads one field of a decoded entry, dense (0-based index) or sparse (1-based map key).
+///
+/// # Arguments
+///
+/// * `decoded` - The decoded entry.
+/// * `index_0` - The zero-based field index.
+///
+/// # Returns
+///
+/// The field, or `None` when it is absent.
+fn field(decoded: &CborValue, index_0: usize) -> Option<&CborValue> {
+    match decoded {
+        CborValue::Array(items) => items.get(index_0),
+        CborValue::Map(entries) => entries
+            .iter()
+            .find(|(key, _)| matches!(key, CborValue::Int(value) if *value == index_0 as i128 + 1))
+            .map(|(_, value)| value),
+        _ => None,
+    }
+}
+
+/// Converts a decoded field to text, the way the Python `_decode_cbor_text` does.
+///
+/// # Arguments
+///
+/// * `value` - The field.
+///
+/// # Returns
+///
+/// The text, or `None` when the field is absent or empty.
+fn text_field(value: Option<&CborValue>) -> Option<String> {
+    match value? {
+        CborValue::Null => None,
+        CborValue::Bytes(bytes) => {
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            (!text.is_empty()).then_some(text)
+        }
+        other => {
+            let text = other.py_str();
+            (!text.is_empty()).then_some(text)
+        }
+    }
+}
+
+/// Reads a decoded field as an integer, `0` when it is not one.
+///
+/// # Arguments
+///
+/// * `value` - The field.
 ///
 /// # Returns
 ///
 /// The integer value.
+fn integer_field(value: Option<&CborValue>) -> i128 {
+    match value {
+        Some(CborValue::Int(number)) => *number,
+        Some(CborValue::Bool(flag)) => i128::from(*flag),
+        _ => 0,
+    }
+}
+
+/// Normalises a decoded spawn table into `zone_id -> [(x_pct, y_pct), ...]`.
 ///
-/// # Errors
+/// # Arguments
 ///
-/// Returns [`crate::WowReadError::Format`] when the value does not fit in `i128`.
-fn parse_npc_id(digits: &str) -> Result<i128> {
-    digits
-        .bytes()
-        .try_fold(0_i128, |acc, digit| acc.checked_mul(10)?.checked_add(i128::from(digit - b'0')))
-        .ok_or_else(|| format_error(format!("NPC id {digits} is out of range")))
+/// * `raw` - The decoded spawns value: a map of zone id to coordinate pairs.
+///
+/// # Returns
+///
+/// The clean zones, in source order, and their coordinate pairs.
+fn parse_spawns_table(raw: Option<&CborValue>) -> Vec<NpcZoneSpawns> {
+    let Some(CborValue::Map(entries)) = raw else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    for (zone_key, coord_entries) in entries {
+        let CborValue::Int(zone_id) = zone_key else {
+            continue;
+        };
+        let CborValue::Array(pairs) = coord_entries else {
+            continue;
+        };
+        let mut coords = Vec::new();
+        for pair in pairs {
+            let CborValue::Array(items) = pair else {
+                continue;
+            };
+            if items.len() < 2 {
+                continue;
+            }
+            if let (Some(x), Some(y)) = (number(&items[0]), number(&items[1])) {
+                coords.push((x, y));
+            }
+        }
+        if !coords.is_empty() {
+            result.push((i64::try_from(*zone_id).unwrap_or_default(), coords));
+        }
+    }
+    result
+}
+
+/// Reads a decoded number as `f64`.
+///
+/// # Arguments
+///
+/// * `value` - The decoded item.
+///
+/// # Returns
+///
+/// The value for an integer or a float, `None` for anything else.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "matches Python float conversion for large integers"
+)]
+fn number(value: &CborValue) -> Option<f64> {
+    match value {
+        CborValue::Int(number) => Some(*number as f64),
+        CborValue::Float(number) => Some(*number),
+        _ => None,
+    }
 }
 
 /// Whether a character is whitespace for Python's `\s` and `str.isspace()`.
@@ -391,46 +654,4 @@ fn parse_npc_id(digits: &str) -> Result<i128> {
 /// `true` for the Unicode whitespace characters and the information separators `U+001C` to `U+001F`.
 fn is_python_space(character: char) -> bool {
     character.is_whitespace() || ('\u{1C}'..='\u{1F}').contains(&character)
-}
-
-/// Builds the record of one decoded entry. The caller guarantees at least 15 items.
-///
-/// # Arguments
-///
-/// * `npc_id` - Creature entry id.
-/// * `items` - The decoded list of the entry; indices 0, 5, 12, 13 and 14 are read.
-///
-/// # Returns
-///
-/// The classified record.
-fn build_record(npc_id: i128, items: &[CborValue]) -> NpcRecord {
-    let name = if items[0].is_truthy() { items[0].py_str() } else { format!("NPC {npc_id}") };
-    let rank = python_int_or_zero(&items[5]);
-    let faction = match &items[12] {
-        CborValue::Text(text) if text == "A" => "alliance",
-        CborValue::Text(text) if text == "H" => "horde",
-        _ => "neutral",
-    };
-    let subname = if items[13].is_truthy() { Some(items[13].py_str()) } else { None };
-    let npc_flags = python_int_or_zero(&items[14]);
-    let (category, service_kind, _) = classify_npc(npc_id, npc_flags, rank, subname.as_deref());
-    NpcRecord { id: npc_id, name, subname, faction, category, service_kind, rank, npc_flags }
-}
-
-/// The importer's `int(value or 0) if isinstance(value, int) else 0`: integers and booleans give their value, anything
-/// else gives 0.
-///
-/// # Arguments
-///
-/// * `value` - The decoded field.
-///
-/// # Returns
-///
-/// The integer value.
-fn python_int_or_zero(value: &CborValue) -> i128 {
-    match value {
-        CborValue::Int(number) => *number,
-        CborValue::Bool(flag) => i128::from(*flag),
-        _ => 0,
-    }
 }

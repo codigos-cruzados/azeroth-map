@@ -248,7 +248,12 @@ fn read_u32(data: &[u8], offset: usize) -> Result<u32, EncodeError> {
     data.get(offset..)
         .and_then(|rest| rest.first_chunk::<4>())
         .map(|bytes| u32::from_le_bytes(*bytes))
-        .ok_or_else(|| invalid(format!("a u32 at offset {offset} runs past the {}-byte file", data.len())))
+        .ok_or_else(|| {
+            invalid(format!(
+                "a u32 at offset {offset} runs past the {}-byte file",
+                data.len()
+            ))
+        })
 }
 
 /// Reads a little-endian `u64` at a byte offset.
@@ -269,7 +274,12 @@ fn read_u64(data: &[u8], offset: usize) -> Result<u64, EncodeError> {
     data.get(offset..)
         .and_then(|rest| rest.first_chunk::<8>())
         .map(|bytes| u64::from_le_bytes(*bytes))
-        .ok_or_else(|| invalid(format!("a u64 at offset {offset} runs past the {}-byte file", data.len())))
+        .ok_or_else(|| {
+            invalid(format!(
+                "a u64 at offset {offset} runs past the {}-byte file",
+                data.len()
+            ))
+        })
 }
 
 /// Checks that `[offset, offset + length)` lies inside a file of `file_len` bytes and returns it as `usize` bounds.
@@ -288,17 +298,26 @@ fn read_u64(data: &[u8], offset: usize) -> Result<u64, EncodeError> {
 /// # Errors
 ///
 /// Returns [`EncodeError::InvalidInput`] when the range runs past the end of the file or does not fit in `usize`.
-fn check_range(file_len: usize, offset: u64, length: u64, name: &str) -> Result<(usize, usize), EncodeError> {
-    let end = offset
-        .checked_add(length)
-        .ok_or_else(|| invalid(format!("{name} at offset {offset} with length {length} overflows")))?;
+fn check_range(
+    file_len: usize,
+    offset: u64,
+    length: u64,
+    name: &str,
+) -> Result<(usize, usize), EncodeError> {
+    let end = offset.checked_add(length).ok_or_else(|| {
+        invalid(format!(
+            "{name} at offset {offset} with length {length} overflows"
+        ))
+    })?;
     if end > file_len as u64 {
         return Err(invalid(format!(
             "{name} at offset {offset} with length {length} runs past the {file_len}-byte file"
         )));
     }
-    let start = usize::try_from(offset).map_err(|_| invalid(format!("{name} offset {offset} does not fit in usize")))?;
-    let stop = usize::try_from(end).map_err(|_| invalid(format!("{name} end {end} does not fit in usize")))?;
+    let start = usize::try_from(offset)
+        .map_err(|_| invalid(format!("{name} offset {offset} does not fit in usize")))?;
+    let stop = usize::try_from(end)
+        .map_err(|_| invalid(format!("{name} end {end} does not fit in usize")))?;
     Ok((start, stop))
 }
 
@@ -351,29 +370,50 @@ pub fn parse_ktx2_array(data: &[u8]) -> Result<Ktx2Array, EncodeError> {
         )));
     }
     if depth != 0 {
-        return Err(invalid(format!("pixelDepth is {depth}; only 2D arrays (pixelDepth 0) can be repacked")));
+        return Err(invalid(format!(
+            "pixelDepth is {depth}; only 2D arrays (pixelDepth 0) can be repacked"
+        )));
     }
     if faces != 1 {
-        return Err(invalid(format!("faceCount is {faces}; only single-face textures can be repacked")));
+        return Err(invalid(format!(
+            "faceCount is {faces}; only single-face textures can be repacked"
+        )));
     }
     if layers < 1 {
-        return Err(invalid("layerCount is 0; only 2D arrays (layerCount >= 1) can be repacked"));
+        return Err(invalid(
+            "layerCount is 0; only 2D arrays (layerCount >= 1) can be repacked",
+        ));
     }
     if width < 1 || height < 1 {
         return Err(invalid(format!("invalid base size {width}x{height}")));
     }
     if level_count < 1 {
-        return Err(invalid("levelCount is 0; a file without stored mip levels cannot be repacked"));
+        return Err(invalid(
+            "levelCount is 0; a file without stored mip levels cannot be repacked",
+        ));
     }
     if sgd_length != 0 || sgd_offset != 0 {
-        return Err(invalid("global supercompression data is present but the scheme is none; refusing to repack"));
+        return Err(invalid(
+            "global supercompression data is present but the scheme is none; refusing to repack",
+        ));
     }
-    let level_table_end = KTX2_HEADER_BYTES as u64 + u64::from(level_count) * KTX2_LEVEL_INDEX_ENTRY_BYTES as u64;
+    let level_table_end =
+        KTX2_HEADER_BYTES as u64 + u64::from(level_count) * KTX2_LEVEL_INDEX_ENTRY_BYTES as u64;
     if level_table_end > data.len() as u64 {
         return Err(invalid("level index runs past the end of the file"));
     }
-    let (dfd_start, dfd_end) = check_range(data.len(), u64::from(dfd_offset), u64::from(dfd_length), "DFD")?;
-    let (kvd_start, kvd_end) = check_range(data.len(), u64::from(kvd_offset), u64::from(kvd_length), "KVD")?;
+    let (dfd_start, dfd_end) = check_range(
+        data.len(),
+        u64::from(dfd_offset),
+        u64::from(dfd_length),
+        "DFD",
+    )?;
+    let (kvd_start, kvd_end) = check_range(
+        data.len(),
+        u64::from(kvd_offset),
+        u64::from(kvd_length),
+        "KVD",
+    )?;
 
     let mut levels = Vec::with_capacity(usize::try_from(level_count).unwrap_or(0));
     for level in 0..level_count {
@@ -399,7 +439,16 @@ pub fn parse_ktx2_array(data: &[u8]) -> Result<Ktx2Array, EncodeError> {
     }
     let dfd = data.get(dfd_start..dfd_end).unwrap_or_default().to_vec();
     let kvd = data.get(kvd_start..kvd_end).unwrap_or_default().to_vec();
-    Ok(Ktx2Array { vk_format, type_size, width, height, layers, levels, dfd, kvd })
+    Ok(Ktx2Array {
+        vk_format,
+        type_size,
+        width,
+        height,
+        layers,
+        levels,
+        dfd,
+        kvd,
+    })
 }
 
 /// Splits KTX2 key/value data into `(key, value)` pairs.
@@ -436,7 +485,9 @@ pub fn parse_kvd(kvd: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, EncodeError> {
         position = align4(end);
         let mut parts = item.splitn(2, |byte| *byte == 0);
         let key = parts.next().unwrap_or_default();
-        let value = parts.next().ok_or_else(|| invalid("key/value entry has no key terminator"))?;
+        let value = parts
+            .next()
+            .ok_or_else(|| invalid("key/value entry has no key terminator"))?;
         entries.push((key.to_vec(), value.to_vec()));
     }
     Ok(entries)
@@ -487,7 +538,9 @@ pub fn encode_kvd(entries: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<u8>, EncodeError
 /// Returns [`EncodeError::InvalidInput`] when `kvd` cannot be parsed or an entry is too long.
 pub fn with_writer_metadata(kvd: &[u8]) -> Result<Vec<u8>, EncodeError> {
     let entries = parse_kvd(kvd)?;
-    let has_writer = entries.iter().any(|(key, _)| key.as_slice() == KTX_WRITER_KEY);
+    let has_writer = entries
+        .iter()
+        .any(|(key, _)| key.as_slice() == KTX_WRITER_KEY);
     let mut updated: Vec<(Vec<u8>, Vec<u8>)> = entries
         .into_iter()
         .map(|(key, value)| {
@@ -559,7 +612,10 @@ pub fn encode_zstd_ktx2(array: Ktx2Array, zstd_level: i32) -> Result<Vec<u8>, En
 /// Returns [`EncodeError::InvalidInput`] when `layers_per_species` is not positive, `layers_per_page` is not a positive
 /// multiple of it, a species view count does not match it, a species points at a page missing from the index or outside
 /// its page, or a value does not fit its target type.
-pub fn build_plan(index: &FoliageIndex, layers_per_page: Option<i64>) -> Result<RepackPlan, EncodeError> {
+pub fn build_plan(
+    index: &FoliageIndex,
+    layers_per_page: Option<i64>,
+) -> Result<RepackPlan, EncodeError> {
     let layers_per_species_raw = index.layers_per_species;
     if layers_per_species_raw < 1 {
         return Err(invalid("layersPerSpecies must be positive"));
@@ -577,7 +633,14 @@ pub fn build_plan(index: &FoliageIndex, layers_per_page: Option<i64>) -> Result<
     for entry in &index.pages {
         let key = to_u32(entry.index, "page index")?;
         let layers = to_u32(entry.layers, "page layers")?;
-        old_pages.insert(key, OldPage { albedo: entry.albedo.clone(), surface: entry.surface.clone(), layers });
+        old_pages.insert(
+            key,
+            OldPage {
+                albedo: entry.albedo.clone(),
+                surface: entry.surface.clone(),
+                layers,
+            },
+        );
     }
 
     let mut ordered: Vec<(u32, u32, u32)> = Vec::with_capacity(index.species.len());
@@ -585,7 +648,10 @@ pub fn build_plan(index: &FoliageIndex, layers_per_page: Option<i64>) -> Result<
         let views = raw.views_per_side;
         let layers = views.checked_mul(views);
         if layers != Some(layers_per_species_raw) {
-            let shown = layers.map_or_else(|| "more than i64::MAX".to_owned(), |value| value.to_string());
+            let shown = layers.map_or_else(
+                || "more than i64::MAX".to_owned(),
+                |value| value.to_string(),
+            );
             return Err(invalid(format!(
                 "species {} has {shown} layers, expected {layers_per_species_raw}",
                 raw.index
@@ -593,7 +659,10 @@ pub fn build_plan(index: &FoliageIndex, layers_per_page: Option<i64>) -> Result<
         }
         let page = to_u32(raw.page, "species page")?;
         let Some(page_entry) = old_pages.get(&page) else {
-            return Err(invalid(format!("species {} points at page {page}, which is not in index.json", raw.index)));
+            return Err(invalid(format!(
+                "species {} points at page {page}, which is not in index.json",
+                raw.index
+            )));
         };
         let end = raw.layer_base.checked_add(layers_per_species_raw);
         if raw.layer_base < 0 || end.is_none_or(|end| end > i64::from(page_entry.layers)) {
@@ -602,14 +671,19 @@ pub fn build_plan(index: &FoliageIndex, layers_per_page: Option<i64>) -> Result<
                 raw.index, raw.layer_base
             )));
         }
-        ordered.push((page, to_u32(raw.layer_base, "species layer base")?, to_u32(raw.index, "species index")?));
+        ordered.push((
+            page,
+            to_u32(raw.layer_base, "species layer base")?,
+            to_u32(raw.index, "species index")?,
+        ));
     }
     ordered.sort_unstable();
 
     let species_per_page = layers_per_page / layers_per_species;
     let mut moves = Vec::with_capacity(ordered.len());
     for (position, (page, base, species_index)) in ordered.into_iter().enumerate() {
-        let position = u32::try_from(position).map_err(|_| invalid("too many species for a repack"))?;
+        let position =
+            u32::try_from(position).map_err(|_| invalid("too many species for a repack"))?;
         moves.push(SpeciesMove {
             index: species_index,
             old_page: page,
@@ -621,12 +695,21 @@ pub fn build_plan(index: &FoliageIndex, layers_per_page: Option<i64>) -> Result<
     let page_count = moves.len().div_ceil(species_per_page as usize);
     let mut new_pages: Vec<Vec<SpeciesMove>> = vec![Vec::new(); page_count];
     for chosen in &moves {
-        let slot = new_pages
-            .get_mut(chosen.new_page as usize)
-            .ok_or_else(|| invalid(format!("species {} maps past the last new page", chosen.index)))?;
+        let slot = new_pages.get_mut(chosen.new_page as usize).ok_or_else(|| {
+            invalid(format!(
+                "species {} maps past the last new page",
+                chosen.index
+            ))
+        })?;
         slot.push(*chosen);
     }
-    Ok(RepackPlan { layers_per_species, layers_per_page, moves, new_pages, old_pages })
+    Ok(RepackPlan {
+        layers_per_species,
+        layers_per_page,
+        moves,
+        new_pages,
+        old_pages,
+    })
 }
 
 /// Assembles the uncompressed array of one new page from the species slices of one kind (albedo or surface).
@@ -655,15 +738,27 @@ pub fn assemble_page_array(
     layers_per_species: u32,
     mut source: impl FnMut(u32) -> Result<Arc<Ktx2Array>, EncodeError>,
 ) -> Result<Ktx2Array, EncodeError> {
-    let first_move = members.first().ok_or_else(|| invalid("a new page needs at least one species"))?;
+    let first_move = members
+        .first()
+        .ok_or_else(|| invalid("a new page needs at least one species"))?;
     let first = source(first_move.old_page)?;
     let level_count = first.levels.len();
     let mut parts: Vec<Vec<u8>> = vec![Vec::new(); level_count];
     for member in members {
         let page = source(member.old_page)?;
-        if (page.width, page.height, page.vk_format, page.levels.len(), &page.dfd)
-            != (first.width, first.height, first.vk_format, level_count, &first.dfd)
-        {
+        if (
+            page.width,
+            page.height,
+            page.vk_format,
+            page.levels.len(),
+            &page.dfd,
+        ) != (
+            first.width,
+            first.height,
+            first.vk_format,
+            level_count,
+            &first.dfd,
+        ) {
             return Err(invalid(format!(
                 "page {} has a different format from page {}",
                 member.old_page, first_move.old_page
@@ -673,10 +768,9 @@ pub fn assemble_page_array(
             return Err(invalid(format!("page {} has no layers", member.old_page)));
         }
         for (level, chunks) in parts.iter_mut().enumerate() {
-            let payload = page
-                .levels
-                .get(level)
-                .ok_or_else(|| invalid(format!("page {} is missing level {level}", member.old_page)))?;
+            let payload = page.levels.get(level).ok_or_else(|| {
+                invalid(format!("page {} is missing level {level}", member.old_page))
+            })?;
             let layer_bytes = payload.len() / page.layers as usize;
             let start = member.old_layer_base as usize * layer_bytes;
             let end = start + layers_per_species as usize * layer_bytes;
@@ -689,7 +783,8 @@ pub fn assemble_page_array(
             chunks.extend_from_slice(slice);
         }
     }
-    let member_count = u32::try_from(members.len()).map_err(|_| invalid("too many species on one page"))?;
+    let member_count =
+        u32::try_from(members.len()).map_err(|_| invalid("too many species on one page"))?;
     Ok(Ktx2Array {
         vk_format: first.vk_format,
         type_size: first.type_size,
@@ -745,9 +840,17 @@ pub fn remap_tile(
                 entry.global_species
             )));
         }
-        let page = u16::try_from(chosen.new_page)
-            .map_err(|_| invalid(format!("species {} page {} does not fit a tile", entry.global_species, chosen.new_page)))?;
-        species.push(TileSpecies { page, layer_base: chosen.new_layer_base, ..*entry });
+        let page = u16::try_from(chosen.new_page).map_err(|_| {
+            invalid(format!(
+                "species {} page {} does not fit a tile",
+                entry.global_species, chosen.new_page
+            ))
+        })?;
+        species.push(TileSpecies {
+            page,
+            layer_base: chosen.new_layer_base,
+            ..*entry
+        });
     }
     let mut page_of: BTreeMap<u16, u16> = BTreeMap::new();
     for entry in &species {
@@ -765,7 +868,8 @@ pub fn remap_tile(
             Some(group) if group.page == page => group.instance_count += 1,
             _ => groups.push(TileDrawGroup {
                 page,
-                first_instance: u32::try_from(position).map_err(|_| invalid("too many instances in a tile"))?,
+                first_instance: u32::try_from(position)
+                    .map_err(|_| invalid("too many instances in a tile"))?,
                 instance_count: 1,
                 reserved: 0,
             }),
@@ -827,7 +931,9 @@ pub fn selected_new_pages(plan: &RepackPlan, selected: Option<&BTreeSet<u32>>) -
         .enumerate()
         .filter(|(_, members)| match selected {
             None => true,
-            Some(pages) => members.iter().any(|member| pages.contains(&member.old_page)),
+            Some(pages) => members
+                .iter()
+                .any(|member| pages.contains(&member.old_page)),
         })
         .filter_map(|(page, _)| u32::try_from(page).ok())
         .collect()
@@ -845,7 +951,11 @@ pub fn selected_new_pages(plan: &RepackPlan, selected: Option<&BTreeSet<u32>>) -
 /// The unknown page indices, ascending. Empty when every page is known.
 #[must_use]
 pub fn unknown_pages(plan: &RepackPlan, selected: &BTreeSet<u32>) -> Vec<u32> {
-    selected.iter().copied().filter(|page| !plan.old_pages.contains_key(page)).collect()
+    selected
+        .iter()
+        .copied()
+        .filter(|page| !plan.old_pages.contains_key(page))
+        .collect()
 }
 
 /// Parses a comma-separated list of page indices such as `0,1`.
@@ -862,7 +972,11 @@ pub fn unknown_pages(plan: &RepackPlan, selected: &BTreeSet<u32>) -> Vec<u32> {
 ///
 /// Returns [`EncodeError::InvalidInput`] when an item is not a decimal `u32`, or the list is empty.
 pub fn parse_page_list(text: &str) -> Result<Vec<u32>, EncodeError> {
-    let items: Vec<&str> = text.split(',').map(str::trim).filter(|item| !item.is_empty()).collect();
+    let items: Vec<&str> = text
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .collect();
     if items.is_empty() {
         return Err(invalid("the page list is empty"));
     }
@@ -872,7 +986,8 @@ pub fn parse_page_list(text: &str) -> Result<Vec<u32>, EncodeError> {
             if !item.bytes().all(|byte| byte.is_ascii_digit()) {
                 return Err(invalid(format!("'{item}' is not a page index")));
             }
-            item.parse::<u32>().map_err(|_| invalid(format!("'{item}' is not a page index")))
+            item.parse::<u32>()
+                .map_err(|_| invalid(format!("'{item}' is not a page index")))
         })
         .collect()
 }

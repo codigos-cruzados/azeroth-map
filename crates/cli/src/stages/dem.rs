@@ -16,33 +16,35 @@ use bakers::EncodeError;
 use bakers::dem::{DEM_MAX_ZOOM, DEM_MIN_ZOOM, DemChild, bake_adt_png, compose_parent_png};
 use bakers::tiles::{children_of, parent_of};
 use bakers::world::{LAYOUT, Placement, placement_of, validate_layout, world_cell};
-use rayon::prelude::*;
 use rayon::ThreadPool;
+use rayon::prelude::*;
 use wowread::WowReadError;
-use wowread::adt_heights::{parse_root_heights, parse_root_holes};
+use wowread::adt::{parse_root_heights, parse_root_holes};
 use wowread::listfile::Listfile;
 use wowread::wdt::{GRID_SIZE, MapFileDataIds, maid_index, parse_maid};
 
+use crate::db::maps::touch_map_imported_at;
+use crate::db::required_url;
 use crate::error::CliError;
 use crate::fs_io::{LISTFILE_NAME, ensure_listfile, write_atomic};
 use crate::install::{InstallStorage, open_install};
 use crate::settings::Settings;
-use crate::telemetry::{outgoing_headers, step};
+use crate::telemetry::{maps_step, outgoing_headers, step};
 
 /// Most workers the bake runs on, whatever the number of CPUs.
 const MAX_WORKERS: usize = 8;
 
-/// WDT FileDataIDs of maps that may be missing from the community listfile. Mirrors `KNOWN_WDT_FDIDS` in `maps.py`.
+/// WDT `FileDataIDs` of maps that may be missing from the community listfile. Mirrors `KNOWN_WDT_FDIDS` in `maps.py`.
 const KNOWN_WDT_FDIDS: &[(u32, u32)] = &[(2991, 7_198_644)];
 
-/// One root ADT to read: its position in the map's own numbering and the FileDataID of its root file.
+/// One root ADT to read: its position in the map's own numbering and the `FileDataID` of its root file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RootAdt {
     /// ADT column in the map's own numbering.
     pub(crate) x: i32,
     /// ADT row in the map's own numbering.
     pub(crate) y: i32,
-    /// FileDataID of the root `.adt` file.
+    /// `FileDataID` of the root `.adt` file.
     pub(crate) root_fdid: u32,
 }
 
@@ -69,25 +71,6 @@ pub struct DemStats {
     pub bounds: Option<(i32, i32, i32, i32)>,
 }
 
-/// Bakes the DEM tiles of several maps in order, stopping at the first failure.
-///
-/// # Arguments
-///
-/// * `settings` - Environment settings: install root, product, tile volume, cache folder and database URL.
-/// * `map_ids` - Map ids to bake, in order.
-/// * `write_db` - When true, each map's `imported_at` is refreshed after its tiles are written.
-///
-/// # Returns
-///
-/// One [`DemStats`] per map, in the order of `map_ids`.
-///
-/// # Errors
-///
-/// Returns the first error of [`run_dem`]; the maps after it are not run.
-pub fn run_dem_maps(settings: &Settings, map_ids: &[u32], write_db: bool) -> Result<Vec<DemStats>, CliError> {
-    map_ids.iter().map(|map_id| run_dem(settings, *map_id, write_db)).collect()
-}
-
 /// Bakes the DEM tiles of one map: zoom 7 from the root heights, then the pyramid above it.
 ///
 /// Holes and sea-level clamping are applied per ADT. Parents at zoom 6 to 0 are composed from the children on disk.
@@ -97,8 +80,8 @@ pub fn run_dem_maps(settings: &Settings, map_ids: &[u32], write_db: bool) -> Res
 ///
 /// * `settings` - Environment settings.
 /// * `map_id` - Client map id, a key of [`LAYOUT`].
-/// * `write_db` - When true, `imported_at` of the `maps` row is refreshed. The database is written through
-///   [`crate::db::touch_map_imported_at`].
+/// * `write_db` - When true, `imported_at` of the `maps` row is refreshed through
+///   [`crate::db::maps::touch_map_imported_at`]. `DATABASE_URL` must then be set.
 ///
 /// # Returns
 ///
@@ -106,32 +89,56 @@ pub fn run_dem_maps(settings: &Settings, map_ids: &[u32], write_db: bool) -> Res
 ///
 /// # Errors
 ///
-/// Returns [`CliError::Encode`] for a layout error, [`CliError::Read`] when the install or the WDT cannot be read,
-/// [`CliError::Import`] when no tile was written, some tile failed or `DATABASE_URL` is missing, and [`CliError::Io`]
-/// when a file cannot be written.
+/// Returns [`CliError::Import`] when `write_db` is true and `DATABASE_URL` is not set, or when no tile was written or
+/// some tile failed, [`CliError::Encode`] for a layout error, [`CliError::Read`] when the install or the WDT cannot be
+/// read, [`CliError::Io`] when a file cannot be written, and [`CliError::Import`] wrapping a database failure when the
+/// `maps` row cannot be touched.
 pub fn run_dem(settings: &Settings, map_id: u32, write_db: bool) -> Result<DemStats, CliError> {
+    if write_db {
+        required_url(settings)?;
+    }
     validate_layout(LAYOUT)?;
     let placement = placement_of(map_id, LAYOUT)?;
     let name = placement.internal_name;
     let mut stats = DemStats::default();
 
     step("import.dem", || {
-        let (mut storage, build) = step("casc.open", || open_install(&settings.wow_root, &settings.wow_product))?;
-        tracing::info!(event = "casc.ready", build = build.as_str(), product = settings.wow_product.as_str());
+        let (mut storage, build) = step("casc.open", || {
+            open_install(&settings.wow_root, &settings.wow_product)
+        })?;
+        tracing::info!(
+            event = "casc.ready",
+            build = build.as_str(),
+            product = settings.wow_product.as_str()
+        );
 
         let listfile = load_listfile(settings, name)?;
         let records = read_wdt(&mut storage, &listfile, &placement)?;
-        let roots = step("dem.plan", || plan_roots(&records, &listfile, &placement, &mut stats))?;
+        let roots = step("dem.plan", || {
+            plan_roots(&records, &listfile, &placement, &mut stats)
+        })?;
         if roots.is_empty() {
-            return Err(CliError::Import(format!("no root ADT found in WDT for map {name}")));
+            return Err(CliError::Import(format!(
+                "no root ADT found in WDT for map {name}"
+            )));
         }
 
         let (pool, workers) = worker_pool()?;
-        let (base, touched) = bake_roots(&mut storage, &pool, workers, &roots, settings, &placement, &mut stats)?;
-        if touched.is_empty() {
-            return Err(CliError::Import(format!("no DEM tile was written for map {name}")));
+        let baked = bake_roots(
+            &mut storage,
+            &pool,
+            workers,
+            &roots,
+            settings,
+            &placement,
+            &mut stats,
+        )?;
+        if baked.touched.is_empty() {
+            return Err(CliError::Import(format!(
+                "no DEM tile was written for map {name}"
+            )));
         }
-        stats.bounds = bounds_of(&base);
+        stats.bounds = bounds_of(&baked.base);
         tracing::info!(
             event = "dem_tiles_written",
             map_id,
@@ -140,8 +147,14 @@ pub fn run_dem(settings: &Settings, map_id: u32, write_db: bool) -> Result<DemSt
             errors = stats.errors,
         );
 
-        stats.dem_pyramid_written = step("dem_pyramid.build", || build_pyramid(&settings.tiles_dir, &touched, &pool))?;
-        let pyramid_total: u64 = stats.dem_pyramid_written.iter().map(|(_, count)| count).sum();
+        stats.dem_pyramid_written = step("dem_pyramid.build", || {
+            build_pyramid(&settings.tiles_dir, &baked.touched, &pool)
+        })?;
+        let pyramid_total: u64 = stats
+            .dem_pyramid_written
+            .iter()
+            .map(|(_, count)| count)
+            .sum();
         let pyramid_json = pyramid_json(&stats.dem_pyramid_written);
         tracing::info!(
             event = "dem_pyramid_written",
@@ -157,15 +170,15 @@ pub fn run_dem(settings: &Settings, map_id: u32, write_db: bool) -> Result<DemSt
             )));
         }
 
-        let mut db_touched = false;
-        if write_db {
-            let url = settings
-                .database_url
-                .as_deref()
-                .ok_or_else(|| CliError::Import("DATABASE_URL is not set".to_owned()))?;
-            let row_id = maps_row_id(map_id)?;
-            db_touched = step("db.touch_imported_at", || Ok(crate::db::maps::touch_map_imported_at(url, row_id)?))?;
-        }
+        let db_touched = if write_db {
+            let url = required_url(settings)?;
+            let map_id_db = crate::db::to_i32("maps.id", i128::from(map_id))?;
+            maps_step("db.touch_imported_at", map_id_db, || {
+                touch_map_imported_at(url, map_id_db).map_err(CliError::from)
+            })?
+        } else {
+            false
+        };
 
         tracing::info!(
             event = "dem.summary",
@@ -208,7 +221,10 @@ pub(crate) fn load_listfile(settings: &Settings, name: &str) -> Result<Listfile,
         let path = ensure_listfile(&cache_file, &outgoing_headers())?;
         tracing::info!(event = "listfile.ready", from_cache = was_cached);
         step("listfile.load", || {
-            let bytes = fs::read(&path).map_err(|source| CliError::Io { path: path.display().to_string(), source })?;
+            let bytes = fs::read(&path).map_err(|source| CliError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
             let listfile = Listfile::parse(&bytes, |lowered| lowered.starts_with(&prefix));
             tracing::info!(event = "listfile.loaded", entries = listfile.len() as u64);
             Ok(listfile)
@@ -242,7 +258,7 @@ pub(crate) fn read_wdt(
     step("wdt.read", || Ok(parse_maid(&storage.read_fdid(fdid)?)?))
 }
 
-/// Returns the WDT FileDataID of a map, from the listfile or from the known table.
+/// Returns the WDT `FileDataID` of a map, from the listfile or from the known table.
 ///
 /// # Arguments
 ///
@@ -252,17 +268,28 @@ pub(crate) fn read_wdt(
 ///
 /// # Returns
 ///
-/// The FileDataID.
+/// The `FileDataID`.
 ///
 /// # Errors
 ///
 /// Returns [`CliError::Read`] when the WDT is neither in the listfile nor in the known table.
-fn resolve_wdt_fdid(placement: &Placement, listfile: &Listfile, wdt_path: &str) -> Result<u32, CliError> {
+fn resolve_wdt_fdid(
+    placement: &Placement,
+    listfile: &Listfile,
+    wdt_path: &str,
+) -> Result<u32, CliError> {
     listfile
         .fdid_of(wdt_path)
-        .or_else(|| KNOWN_WDT_FDIDS.iter().find(|(map_id, _)| *map_id == placement.map_id).map(|(_, fdid)| *fdid))
+        .or_else(|| {
+            KNOWN_WDT_FDIDS
+                .iter()
+                .find(|(map_id, _)| *map_id == placement.map_id)
+                .map(|(_, fdid)| *fdid)
+        })
         .ok_or_else(|| {
-            CliError::Read(WowReadError::MissingFile(format!("{wdt_path} is not in the community listfile")))
+            CliError::Read(WowReadError::MissingFile(format!(
+                "{wdt_path} is not in the community listfile"
+            )))
         })
 }
 
@@ -275,9 +302,17 @@ fn resolve_wdt_fdid(placement: &Placement, listfile: &Listfile, wdt_path: &str) 
 ///
 /// # Returns
 ///
-/// The listfile path of each root FileDataID that appears in `records`.
-pub(crate) fn root_names_of(records: &[Option<MapFileDataIds>], listfile: &Listfile) -> HashMap<u32, String> {
-    let ids: HashSet<u32> = records.iter().flatten().map(|record| record.root_adt).filter(|id| *id != 0).collect();
+/// The listfile path of each root `FileDataID` that appears in `records`.
+pub(crate) fn root_names_of(
+    records: &[Option<MapFileDataIds>],
+    listfile: &Listfile,
+) -> HashMap<u32, String> {
+    let ids: HashSet<u32> = records
+        .iter()
+        .flatten()
+        .map(|record| record.root_adt)
+        .filter(|id| *id != 0)
+        .collect();
     listfile.paths_of(&ids)
 }
 
@@ -288,8 +323,8 @@ pub(crate) fn root_names_of(records: &[Option<MapFileDataIds>], listfile: &Listf
 /// # Arguments
 ///
 /// * `index` - Slot index `y * 64 + x` in the `MAID` list.
-/// * `root_fdid` - FileDataID of the root file (may be 0).
-/// * `root_names` - Listfile paths of the root files, keyed by FileDataID.
+/// * `root_fdid` - `FileDataID` of the root file (may be 0).
+/// * `root_names` - Listfile paths of the root files, keyed by `FileDataID`.
 /// * `name` - Internal map name.
 ///
 /// # Returns
@@ -309,13 +344,20 @@ pub(crate) fn resolve_adt_coords(
     let parsed = if root_fdid == 0 {
         None
     } else {
-        root_names.get(&root_fdid).and_then(|path| parse_adt_path(path, name))
+        root_names
+            .get(&root_fdid)
+            .and_then(|path| parse_adt_path(path, name))
     };
     match parsed {
         Some((x, y)) => {
             let slot = maid_index(x, y)?;
             if slot != index {
-                tracing::warn!(event = "adt.maid_order_mismatch", maid_index = index as u64, x = x as u64, y = y as u64);
+                tracing::warn!(
+                    event = "adt.maid_order_mismatch",
+                    maid_index = index as u64,
+                    x = x as u64,
+                    y = y as u64
+                );
             }
             Ok((to_i32(x), to_i32(y)))
         }
@@ -348,7 +390,9 @@ fn to_i32(value: usize) -> i32 {
 /// The coordinates, or `None` when the path does not have that shape. A number too large for `usize` is returned as
 /// `usize::MAX`, which the grid check then rejects.
 fn parse_adt_path(path: &str, name: &str) -> Option<(usize, usize)> {
-    let stem = path.strip_prefix(&format!("world/maps/{name}/{name}_"))?.strip_suffix(".adt")?;
+    let stem = path
+        .strip_prefix(&format!("world/maps/{name}/{name}_"))?
+        .strip_suffix(".adt")?;
     let (x, y) = stem.split_once('_')?;
     Some((parse_digits(x)?, parse_digits(y)?))
 }
@@ -410,10 +454,18 @@ fn plan_roots(
             continue;
         }
         world_cell(placement, x, y)?;
-        roots.push(RootAdt { x, y, root_fdid: record.root_adt });
+        roots.push(RootAdt {
+            x,
+            y,
+            root_fdid: record.root_adt,
+        });
     }
     if stats.excluded > 0 {
-        tracing::info!(event = "adt.excluded", map_id = placement.map_id, count = stats.excluded);
+        tracing::info!(
+            event = "adt.excluded",
+            map_id = placement.map_id,
+            count = stats.excluded
+        );
     }
     Ok(roots)
 }
@@ -435,6 +487,22 @@ pub(crate) fn worker_pool() -> Result<(ThreadPool, usize), CliError> {
         .build()
         .map_err(|error| CliError::Import(format!("cannot start the worker pool: {error}")))?;
     Ok((pool, workers))
+}
+
+/// Coordinates of the zoom-7 tiles written during one map bake.
+struct BakedRoots {
+    /// ADT `(x, y)` in the map's own numbering.
+    base: BTreeSet<(i32, i32)>,
+    /// World `(wx, wy)` cells touched at zoom 7.
+    touched: BTreeSet<(i32, i32)>,
+}
+
+/// One parent tile to compose from its existing child PNG files on disk.
+struct ParentJob {
+    /// Parent `(x, y)` at the target zoom level.
+    parent: (i32, i32),
+    /// Existing children as `(quadrant_x, quadrant_y, child_path)`.
+    children: Vec<(usize, usize, PathBuf)>,
 }
 
 /// Reads and bakes the zoom-7 tile of every planned root file.
@@ -468,7 +536,7 @@ fn bake_roots(
     settings: &Settings,
     placement: &Placement,
     stats: &mut DemStats,
-) -> Result<(BTreeSet<(i32, i32)>, BTreeSet<(i32, i32)>), CliError> {
+) -> Result<BakedRoots, CliError> {
     let mut base = BTreeSet::new();
     let mut touched = BTreeSet::new();
     let span = tracing::Span::current();
@@ -482,7 +550,10 @@ fn bake_roots(
                         let world = world_cell(placement, root.x, root.y)?;
                         jobs.push((*root, world, bytes));
                     }
-                    Err(error @ (WowReadError::EncryptedBlock { .. } | WowReadError::MissingFile(_))) => {
+                    Err(
+                        error
+                        @ (WowReadError::EncryptedBlock { .. } | WowReadError::MissingFile(_)),
+                    ) => {
                         stats.skipped += 1;
                         tracing::warn!(
                             event = "dem.adt_skipped",
@@ -493,7 +564,9 @@ fn bake_roots(
                             message = %error,
                         );
                     }
-                    Err(error @ (WowReadError::Format(_) | WowReadError::UnsupportedBlock { .. })) => {
+                    Err(
+                        error @ (WowReadError::Format(_) | WowReadError::UnsupportedBlock { .. }),
+                    ) => {
                         stats.errors += 1;
                         tracing::error!(
                             event = "dem.read_failed",
@@ -509,10 +582,17 @@ fn bake_roots(
                 }
             }
 
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "DEM heights are baked in f32 like Python's np.float32"
+            )]
+            let min_terrain_z = placement.min_terrain_z.map(|z| z as f32);
             let outcomes: Vec<Result<(), CliError>> = pool.install(|| {
                 jobs.par_iter()
-                    .map(|(root, world, bytes)| {
-                        span.in_scope(|| encode_root(bytes, &settings.tiles_dir, *world, placement.min_terrain_z))
+                    .map(|(_, world, bytes)| {
+                        span.in_scope(|| {
+                            encode_root(bytes, &settings.tiles_dir, *world, min_terrain_z)
+                        })
                     })
                     .collect()
             });
@@ -539,7 +619,7 @@ fn bake_roots(
         }
         Ok(())
     })?;
-    Ok((base, touched))
+    Ok(BakedRoots { base, touched })
 }
 
 /// Bakes the zoom-7 tile of one ADT from its root file and writes it.
@@ -559,11 +639,19 @@ fn bake_roots(
 ///
 /// Returns [`CliError::Read`] when the heights or holes cannot be parsed, [`CliError::Encode`] when the tile cannot be
 /// encoded, and [`CliError::Io`] when it cannot be written.
-fn encode_root(bytes: &[u8], tiles_dir: &Path, world: (i32, i32), min_terrain_z: Option<f32>) -> Result<(), CliError> {
+fn encode_root(
+    bytes: &[u8],
+    tiles_dir: &Path,
+    world: (i32, i32),
+    min_terrain_z: Option<f32>,
+) -> Result<(), CliError> {
     let heights = parse_root_heights(bytes)?;
     let holes = parse_root_holes(bytes)?;
     let png = bake_adt_png(heights, &holes, min_terrain_z)?;
-    write_atomic(&dem_tile_file(tiles_dir, DEM_MAX_ZOOM, world.0, world.1), &png)
+    write_atomic(
+        &dem_tile_file(tiles_dir, DEM_MAX_ZOOM, world.0, world.1),
+        &png,
+    )
 }
 
 /// Rebuilds the DEM pyramid above the touched zoom-7 tiles, from zoom 6 down to zoom 0.
@@ -594,14 +682,15 @@ fn build_pyramid(
     let mut levels = Vec::new();
     for zoom in (DEM_MIN_ZOOM..DEM_MAX_ZOOM).rev() {
         let child_zoom = zoom + 1;
-        let parents: BTreeSet<(i32, i32)> = current.iter().map(|(x, y)| parent_of(*x, *y)).collect();
+        let parents: BTreeSet<(i32, i32)> =
+            current.iter().map(|(x, y)| parent_of(*x, *y)).collect();
         if parents.is_empty() {
             levels.push((zoom, 0));
             current.clear();
             continue;
         }
 
-        let mut jobs: Vec<((i32, i32), Vec<(usize, usize, PathBuf)>)> = Vec::new();
+        let mut jobs: Vec<ParentJob> = Vec::new();
         for &(parent_x, parent_y) in &parents {
             let children: Vec<(usize, usize, PathBuf)> = children_of(parent_x, parent_y)
                 .into_iter()
@@ -611,13 +700,18 @@ fn build_pyramid(
                 })
                 .collect();
             if !children.is_empty() {
-                jobs.push(((parent_x, parent_y), children));
+                jobs.push(ParentJob {
+                    parent: (parent_x, parent_y),
+                    children,
+                });
             }
         }
 
         let composed: Vec<Result<(i32, i32), CliError>> = pool.install(|| {
             jobs.par_iter()
-                .map(|(parent, children)| span.in_scope(|| compose_file(tiles_dir, zoom, *parent, children)))
+                .map(|job| {
+                    span.in_scope(|| compose_file(tiles_dir, zoom, job.parent, &job.children))
+                })
                 .collect()
         });
         let mut next = BTreeSet::new();
@@ -655,7 +749,10 @@ fn compose_file(
 ) -> Result<(i32, i32), CliError> {
     let mut loaded: Vec<(u8, u8, Vec<u8>)> = Vec::with_capacity(children.len());
     for (quadrant_x, quadrant_y, path) in children {
-        let bytes = fs::read(path).map_err(|source| CliError::Io { path: path.display().to_string(), source })?;
+        let bytes = fs::read(path).map_err(|source| CliError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
         loaded.push((quadrant(*quadrant_x), quadrant(*quadrant_y), bytes));
     }
     let inputs: Vec<DemChild<'_>> = loaded
@@ -698,24 +795,11 @@ fn quadrant(index: usize) -> u8 {
 ///
 /// The path of the tile.
 pub(crate) fn dem_tile_file(tiles_dir: &Path, zoom: u32, x: i32, y: i32) -> PathBuf {
-    tiles_dir.join("dem").join(zoom.to_string()).join(x.to_string()).join(format!("{y}.png"))
-}
-
-/// Converts a map id to the `id` column of the `maps` table, which is an `integer`.
-///
-/// # Arguments
-///
-/// * `map_id` - The client map id.
-///
-/// # Returns
-///
-/// The id as `i32`.
-///
-/// # Errors
-///
-/// Returns [`CliError::Import`] when the id does not fit the column.
-pub(crate) fn maps_row_id(map_id: u32) -> Result<i32, CliError> {
-    i32::try_from(map_id).map_err(|_| CliError::Import(format!("map id {map_id} does not fit the maps table")))
+    tiles_dir
+        .join("dem")
+        .join(zoom.to_string())
+        .join(x.to_string())
+        .join(format!("{y}.png"))
 }
 
 /// Returns the bounding box of a set of ADT coordinates.
@@ -745,7 +829,10 @@ fn bounds_of(tiles: &BTreeSet<(i32, i32)>) -> Option<(i32, i32, i32, i32)> {
 ///
 /// The JSON text, as the Python importer logs the dictionary.
 pub(crate) fn pyramid_json(levels: &[(u32, u64)]) -> String {
-    let pairs: Vec<String> = levels.iter().map(|(zoom, count)| format!("\"{zoom}\": {count}")).collect();
+    let pairs: Vec<String> = levels
+        .iter()
+        .map(|(zoom, count)| format!("\"{zoom}\": {count}"))
+        .collect();
     format!("{{{}}}", pairs.join(", "))
 }
 
@@ -764,6 +851,8 @@ pub(crate) fn read_error_type(error: &WowReadError) -> &'static str {
         WowReadError::MissingFile(_) => "MissingFileError",
         WowReadError::EncryptedBlock { .. } => "EncryptedBlockError",
         WowReadError::UnsupportedBlock { .. } => "UnsupportedBlockError",
+        WowReadError::LimitExceeded { .. } => "LimitExceeded",
+        WowReadError::Table(_) => "Table",
         WowReadError::Source(_) => "OSError",
     }
 }
@@ -786,5 +875,140 @@ pub(crate) fn error_type_of(error: &CliError) -> &'static str {
         CliError::Io { .. } => "OSError",
         CliError::Import(_) => "ImportFailedError",
         _ => "CliError",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_synthetic_root_adt(base_z: f32) -> Vec<u8> {
+        // 256 MCNK chunks, each with a 128-byte header holding base_z at 0x70.
+        let mut header = [0_u8; 128];
+        header[0x70..0x74].copy_from_slice(&base_z.to_le_bytes());
+        let mut out = Vec::with_capacity(256 * (8 + 128));
+        for _ in 0..256 {
+            out.extend_from_slice(b"KNCM");
+            out.extend_from_slice(&128_u32.to_le_bytes());
+            out.extend_from_slice(&header);
+        }
+        out
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("wowmap_dem_test_{label}_{nanos}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn run_dem_with_write_db_and_no_database_url_fails_before_any_work() {
+        // The paths do not exist: if the DATABASE_URL check ran after the install was opened, the error would be an I/O
+        // or read error instead of the import error below.
+        let settings = Settings {
+            wow_root: PathBuf::from("nonexistent"),
+            wow_product: "wowf".to_owned(),
+            tiles_dir: PathBuf::from("nonexistent"),
+            cache_dir: PathBuf::from("nonexistent"),
+            npcs3d_dir: None,
+            database_url: None,
+            collision_model_cache_mib: 512,
+            route_curated_file: None,
+            nav_bake_memory_mb: 6144,
+            nav_bake_threads: None,
+        };
+        let err = run_dem(&settings, 0, true).expect_err("write_db=true needs DATABASE_URL");
+        match err {
+            CliError::Import(message) => assert_eq!(message, "DATABASE_URL is not set"),
+            other => panic!("expected an import error about DATABASE_URL, got {other}"),
+        }
+    }
+
+    #[test]
+    fn encode_root_and_build_pyramid_write_atomically() {
+        let dir = temp_dir("pyramid");
+        let root_bytes = make_synthetic_root_adt(12.0);
+        let (pool, _) = worker_pool().expect("worker pool");
+        let world = (10_i32, 20_i32);
+
+        encode_root(&root_bytes, &dir, world, Some(2.0)).expect("encode root");
+        let z7_path = dem_tile_file(&dir, DEM_MAX_ZOOM, world.0, world.1);
+        assert!(z7_path.is_file());
+        assert!(!crate::fs_io::part_path(&z7_path).exists());
+
+        let mut touched = BTreeSet::new();
+        touched.insert(world);
+        let levels = build_pyramid(&dir, &touched, &pool).expect("build pyramid");
+        assert_eq!(
+            levels,
+            vec![(6, 1), (5, 1), (4, 1), (3, 1), (2, 1), (1, 1), (0, 1)]
+        );
+        let z0_path = dem_tile_file(&dir, DEM_MIN_ZOOM, 0, 0);
+        assert!(z0_path.is_file());
+        assert!(!crate::fs_io::part_path(&z0_path).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_roots_skips_excluded_and_missing_root_entries() {
+        let placement = placement_of(0, LAYOUT).expect("azeroth placement");
+        let mut records = vec![None; GRID_SIZE * GRID_SIZE];
+        // Excluded Gillijim Island ADT (25, 56)
+        let excluded_idx = maid_index(25, 56).expect("index");
+        records[excluded_idx] = Some(MapFileDataIds {
+            root_adt: 100,
+            obj0_adt: 0,
+            obj1_adt: 0,
+            tex0_adt: 0,
+            lod_adt: 0,
+            map_texture: 0,
+            map_texture_n: 0,
+            minimap_texture: 0,
+        });
+        // Valid ADT without root_adt (30, 30)
+        let no_root_idx = maid_index(30, 30).expect("index");
+        records[no_root_idx] = Some(MapFileDataIds {
+            root_adt: 0,
+            obj0_adt: 0,
+            obj1_adt: 0,
+            tex0_adt: 0,
+            lod_adt: 0,
+            map_texture: 0,
+            map_texture_n: 0,
+            minimap_texture: 0,
+        });
+        // Valid ADT with root_adt (31, 30)
+        let valid_idx = maid_index(31, 30).expect("index");
+        records[valid_idx] = Some(MapFileDataIds {
+            root_adt: 200,
+            obj0_adt: 0,
+            obj1_adt: 0,
+            tex0_adt: 0,
+            lod_adt: 0,
+            map_texture: 0,
+            map_texture_n: 0,
+            minimap_texture: 0,
+        });
+
+        let listfile = Listfile::parse(b"200;world/maps/azeroth/azeroth_31_30.adt\n", |_| true);
+        let mut stats = DemStats::default();
+        let roots = plan_roots(&records, &listfile, &placement, &mut stats).expect("plan roots");
+        assert_eq!(stats.adt_entries, 3);
+        assert_eq!(stats.excluded, 1);
+        assert_eq!(stats.without_root, 1);
+        assert_eq!(
+            roots,
+            vec![RootAdt {
+                x: 31,
+                y: 30,
+                root_fdid: 200
+            }]
+        );
     }
 }

@@ -10,7 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use wowread::wmo::ADT_SIZE_YARDS;
 
 use crate::error::EncodeError;
-use crate::foliage::wti::{BAKE_VERSION, FoliageTile, TileDrawGroup, TileSpecies, TreeInstance, radians_to_yaw, species_hash};
+use crate::foliage::wti::{
+    BAKE_VERSION, FoliageTile, TileDrawGroup, TileSpecies, TreeInstance, radians_to_yaw,
+    species_hash,
+};
 
 /// Octahedral views per side for the base impostor atlas (`DEFAULT_VIEWS_PER_SIDE`).
 pub const DEFAULT_VIEWS_PER_SIDE: u8 = 8;
@@ -38,16 +41,43 @@ pub const MAX_TRIANGLES: u32 = 12_000;
 
 /// Path fragments that identify vegetation (`FOLIAGE_PATH_KEYWORDS`), in the Python order.
 pub const FOLIAGE_PATH_KEYWORDS: &[&str] = &[
-    "tree", "bush", "shrub", "fern", "leaves", "leaf", "canopy", "pine", "oak", "palm", "willow", "vine", "hedge",
-    "topiary", "cactus", "bamboo",
+    "tree", "bush", "shrub", "fern", "leaves", "leaf", "canopy", "pine", "oak", "palm", "willow",
+    "vine", "hedge", "topiary", "cactus", "bamboo",
 ];
 
 /// Path fragments that identify props even when their textures use alpha (`NON_FOLIAGE_PATH_KEYWORDS`), in the Python
 /// order. A match here wins over [`FOLIAGE_PATH_KEYWORDS`].
 pub const NON_FOLIAGE_PATH_KEYWORDS: &[&str] = &[
-    "lamp", "light", "banner", "flag", "sign", "crate", "barrel", "fence", "post", "chain", "rope", "wheel", "cart",
-    "tent", "rug", "curtain", "torch", "brazier", "candle", "window", "door", "gate", "bridge", "stump", "fallenlog",
-    "reed", "cattail", "grass", "flower", "mushroom",
+    "lamp",
+    "light",
+    "banner",
+    "flag",
+    "sign",
+    "crate",
+    "barrel",
+    "fence",
+    "post",
+    "chain",
+    "rope",
+    "wheel",
+    "cart",
+    "tent",
+    "rug",
+    "curtain",
+    "torch",
+    "brazier",
+    "candle",
+    "window",
+    "door",
+    "gate",
+    "bridge",
+    "stump",
+    "fallenlog",
+    "reed",
+    "cattail",
+    "grass",
+    "flower",
+    "mushroom",
 ];
 
 /// Cached per-model metadata of an accepted species (the `dict` of the Python species cache).
@@ -59,7 +89,7 @@ pub struct CachedSpecies {
     pub triangles: u32,
     /// Maximum M2 extent in yards.
     pub extent: f64,
-    /// Alpha texture FileDataIDs that were readable.
+    /// Alpha texture `FileDataIDs` that were readable.
     pub textures: Vec<u32>,
 }
 
@@ -69,7 +99,7 @@ pub type SpeciesCache = BTreeMap<u32, Option<CachedSpecies>>;
 /// The facts about one M2 model that the collection rules need, as read from the client.
 #[derive(Debug, Clone, PartialEq)]
 pub struct M2Asset {
-    /// Alpha texture FileDataIDs the model declares.
+    /// Alpha texture `FileDataIDs` the model declares.
     pub alpha_texture_fdids: Vec<u32>,
     /// Maximum extent of the raw model in yards.
     pub raw_extent: f64,
@@ -81,7 +111,7 @@ pub struct M2Asset {
 /// and `layer_base` still unset).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpeciesCandidate {
-    /// M2 FileDataID.
+    /// M2 `FileDataID`.
     pub fdid: u32,
     /// Normalised client path, or an empty string when the listfile has no path.
     pub path: String,
@@ -95,7 +125,7 @@ pub struct SpeciesCandidate {
     pub triangles: u32,
     /// Maximum M2 extent in yards.
     pub extent: f64,
-    /// Alpha texture FileDataIDs that are locally readable.
+    /// Alpha texture `FileDataIDs` that are locally readable.
     pub texture_fdids: Vec<u32>,
     /// `(height, radius, center_z, half_extent)` in yards once the species is baked, otherwise `None`.
     pub bounds: Option<(f64, f64, f64, f64)>,
@@ -104,7 +134,7 @@ pub struct SpeciesCandidate {
 /// A species with its global index and atlas page (the Python `FoliageSpecies` after [`assign_species_pages`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FoliageSpecies {
-    /// M2 FileDataID.
+    /// M2 `FileDataID`.
     pub fdid: u32,
     /// Normalised client path, or an empty string when the listfile has no path.
     pub path: String,
@@ -124,18 +154,18 @@ pub struct FoliageSpecies {
     pub triangles: u32,
     /// Maximum M2 extent in yards.
     pub extent: f64,
-    /// Alpha texture FileDataIDs that are locally readable.
+    /// Alpha texture `FileDataIDs` that are locally readable.
     pub texture_fdids: Vec<u32>,
     /// `(height, radius, center_z, half_extent)` in yards once the species is baked, otherwise `None`.
     pub bounds: Option<(f64, f64, f64, f64)>,
 }
 
-/// One M2 placement after the CLI has read it and resolved its FileDataID.
+/// One M2 placement after the CLI has read it and resolved its `FileDataID`.
 ///
 /// `adt_x`, `adt_y` and `z_yards` are the output of `mddf_to_world_coords` for the entry's own origin, as `f32`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlacedInstance {
-    /// Resolved M2 FileDataID, or `None` when it cannot be resolved.
+    /// Resolved M2 `FileDataID`, or `None` when it cannot be resolved.
     pub fdid: Option<u32>,
     /// World column of the placement's map ADT `(0, 0)` (`Placement.world_x`).
     pub world_x: i64,
@@ -162,7 +192,7 @@ pub trait SpeciesSource {
     /// One placement as the scan holds it.
     type Entry;
 
-    /// Resolves the M2 FileDataID of a placement, falling back to the species listfile for name-only entries.
+    /// Resolves the M2 `FileDataID` of a placement, falling back to the species listfile for name-only entries.
     ///
     /// Implementations use [`resolve_fdid`] with the placement's `MDDF` fields.
     ///
@@ -172,7 +202,7 @@ pub trait SpeciesSource {
     ///
     /// # Returns
     ///
-    /// The positive FileDataID, or `None` when it cannot be resolved.
+    /// The positive `FileDataID`, or `None` when it cannot be resolved.
     fn resolve_fdid(&self, entry: &Self::Entry) -> Option<u32>;
 
     /// Returns the client path of a model: the listfile path of `fdid`, else the placement's own name, else an empty
@@ -181,7 +211,7 @@ pub trait SpeciesSource {
     /// # Arguments
     ///
     /// * `entry` - The placement.
-    /// * `fdid` - The resolved FileDataID.
+    /// * `fdid` - The resolved `FileDataID`.
     ///
     /// # Returns
     ///
@@ -208,24 +238,24 @@ pub trait SpeciesSource {
     ///
     /// # Returns
     ///
-    /// The readable texture FileDataIDs, possibly empty.
+    /// The readable texture `FileDataIDs`, possibly empty.
     fn alpha_textures(&mut self, entry: &Self::Entry, asset: &M2Asset) -> Vec<u32>;
 }
 
-/// Resolves a placement to a positive M2 FileDataID (the pure part of `_resolve_fdid`).
+/// Resolves a placement to a positive M2 `FileDataID` (the pure part of `_resolve_fdid`).
 ///
-/// The `MDDF` FileDataID is used when present. Otherwise the placement's name is looked up through `fdid_of_name`, which
+/// The `MDDF` `FileDataID` is used when present. Otherwise the placement's name is looked up through `fdid_of_name`, which
 /// is the listfile in the CLI.
 ///
 /// # Arguments
 ///
-/// * `file_data_id` - The `MDDF` FileDataID, when the entry stores one.
+/// * `file_data_id` - The `MDDF` `FileDataID`, when the entry stores one.
 /// * `name_path` - The placement's own model name, when it stores one.
 /// * `fdid_of_name` - Looks a name up in the listfile.
 ///
 /// # Returns
 ///
-/// The positive FileDataID that fits in `u32`, or `None`.
+/// The positive `FileDataID` that fits in `u32`, or `None`.
 pub fn resolve_fdid(
     file_data_id: Option<i64>,
     name_path: Option<&str>,
@@ -235,7 +265,8 @@ pub fn resolve_fdid(
         Some(value) => Some(value),
         None => name_path.and_then(fdid_of_name),
     };
-    fdid.filter(|value| *value > 0).and_then(|value| u32::try_from(value).ok())
+    fdid.filter(|value| *value > 0)
+        .and_then(|value| u32::try_from(value).ok())
 }
 
 /// Tells whether a model path looks like vegetation rather than a prop (`is_foliage_path`).
@@ -256,17 +287,22 @@ pub fn is_foliage_path(path: &str) -> bool {
     if lowered.is_empty() {
         return false;
     }
-    if NON_FOLIAGE_PATH_KEYWORDS.iter().any(|keyword| lowered.contains(*keyword)) {
+    if NON_FOLIAGE_PATH_KEYWORDS
+        .iter()
+        .any(|keyword| lowered.contains(*keyword))
+    {
         return false;
     }
-    FOLIAGE_PATH_KEYWORDS.iter().any(|keyword| lowered.contains(*keyword))
+    FOLIAGE_PATH_KEYWORDS
+        .iter()
+        .any(|keyword| lowered.contains(*keyword))
 }
 
 /// Finds and deduplicates the bakeable foliage species across the scanned placements (`collect_species`).
 ///
 /// A species is bakeable when it passes the path classifier, has alpha textures, has sane geometry (extent and triangle
 /// count within [`MIN_EXTENT_YARDS`] and [`MIN_TRIANGLES`]..=[`MAX_TRIANGLES`]), and has at least one locally readable
-/// alpha texture. Each FileDataID is visited once; the first placement that names it decides. Accepted and rejected models
+/// alpha texture. Each `FileDataID` is visited once; the first placement that names it decides. Accepted and rejected models
 /// are written to `cache_out` when given. A cached entry skips the M2 read.
 ///
 /// # Arguments
@@ -279,7 +315,7 @@ pub fn is_foliage_path(path: &str) -> bool {
 ///
 /// # Returns
 ///
-/// The deduplicated candidates sorted by FileDataID, without page assignment.
+/// The deduplicated candidates sorted by `FileDataID`, without page assignment.
 pub fn collect_species<S: SpeciesSource>(
     source: &mut S,
     entries: &[S::Entry],
@@ -310,7 +346,13 @@ pub fn collect_species<S: SpeciesSource>(
                 continue;
             }
             Some(Some(data)) => {
-                found.push(candidate(fdid, data.path.clone(), data.triangles, data.extent, data.textures.clone()));
+                found.push(candidate(
+                    fdid,
+                    data.path.clone(),
+                    data.triangles,
+                    data.extent,
+                    data.textures.clone(),
+                ));
                 if limit.is_some_and(|max| found.len() >= max) {
                     break 'entries;
                 }
@@ -328,7 +370,9 @@ pub fn collect_species<S: SpeciesSource>(
             record_rejection(cache_out.as_deref_mut(), fdid);
             continue;
         }
-        if asset.raw_extent < MIN_EXTENT_YARDS || !(MIN_TRIANGLES..=MAX_TRIANGLES).contains(&asset.raw_triangles) {
+        if asset.raw_extent < MIN_EXTENT_YARDS
+            || !(MIN_TRIANGLES..=MAX_TRIANGLES).contains(&asset.raw_triangles)
+        {
             rejected.insert(fdid);
             record_rejection(cache_out.as_deref_mut(), fdid);
             continue;
@@ -350,7 +394,13 @@ pub fn collect_species<S: SpeciesSource>(
                 }),
             );
         }
-        found.push(candidate(fdid, path, asset.raw_triangles, asset.raw_extent, textures));
+        found.push(candidate(
+            fdid,
+            path,
+            asset.raw_triangles,
+            asset.raw_extent,
+            textures,
+        ));
         if limit.is_some_and(|max| found.len() >= max) {
             break 'entries;
         }
@@ -364,7 +414,7 @@ pub fn collect_species<S: SpeciesSource>(
 /// # Arguments
 ///
 /// * `cache_out` - The cache output, if any.
-/// * `fdid` - The rejected FileDataID.
+/// * `fdid` - The rejected `FileDataID`.
 fn record_rejection(cache_out: Option<&mut SpeciesCache>, fdid: u32) {
     if let Some(out) = cache_out {
         out.insert(fdid, None);
@@ -375,16 +425,22 @@ fn record_rejection(cache_out: Option<&mut SpeciesCache>, fdid: u32) {
 ///
 /// # Arguments
 ///
-/// * `fdid` - M2 FileDataID.
+/// * `fdid` - M2 `FileDataID`.
 /// * `path` - Client path, used to derive the species hash.
 /// * `triangles` - Triangle count of the selected LOD.
 /// * `extent` - Maximum extent in yards.
-/// * `texture_fdids` - Readable alpha texture FileDataIDs.
+/// * `texture_fdids` - Readable alpha texture `FileDataIDs`.
 ///
 /// # Returns
 ///
 /// The candidate with `hash = species_hash(fdid, path, 0, BAKE_VERSION)`.
-fn candidate(fdid: u32, path: String, triangles: u32, extent: f64, texture_fdids: Vec<u32>) -> SpeciesCandidate {
+fn candidate(
+    fdid: u32,
+    path: String,
+    triangles: u32,
+    extent: f64,
+    texture_fdids: Vec<u32>,
+) -> SpeciesCandidate {
     SpeciesCandidate {
         fdid,
         hash: species_hash(fdid, &path, 0, BAKE_VERSION),
@@ -404,7 +460,7 @@ fn candidate(fdid: u32, path: String, triangles: u32, extent: f64, texture_fdids
 ///
 /// # Arguments
 ///
-/// * `species` - Deduplicated candidates in FileDataID order.
+/// * `species` - Deduplicated candidates in `FileDataID` order.
 /// * `max_layers` - Maximum layers per atlas page.
 ///
 /// # Returns
@@ -438,8 +494,9 @@ pub fn assign_species_pages(
         assigned.push(FoliageSpecies {
             fdid: item.fdid,
             path: item.path.clone(),
-            index: u32::try_from(index)
-                .map_err(|_| EncodeError::InvalidInput("too many species for a global index".to_owned()))?,
+            index: u32::try_from(index).map_err(|_| {
+                EncodeError::InvalidInput("too many species for a global index".to_owned())
+            })?,
             hash: item.hash,
             page,
             layer_base: page_layers,
@@ -471,16 +528,22 @@ pub fn assign_species_pages(
 ///
 /// Returns [`EncodeError::InvalidInput`] when the world position is not finite or the cell does not fit in `i32`, or the
 /// yaw cannot be encoded.
-fn world_cell(placement: &PlacedInstance) -> Result<(i32, i32, (f64, f64, f64), TreeInstance), EncodeError> {
+fn world_cell(
+    placement: &PlacedInstance,
+) -> Result<(i32, i32, (f64, f64, f64), TreeInstance), EncodeError> {
     let world_x = f64::from(placement.adt_x) + placement.world_x as f64;
     let world_y = f64::from(placement.adt_y) + placement.world_y as f64;
     if !world_x.is_finite() || !world_y.is_finite() {
-        return Err(EncodeError::InvalidInput("a placement has a non-finite world position".to_owned()));
+        return Err(EncodeError::InvalidInput(
+            "a placement has a non-finite world position".to_owned(),
+        ));
     }
-    let wx = i32::try_from(world_x.floor() as i64)
-        .map_err(|_| EncodeError::InvalidInput("a placement falls outside the world grid".to_owned()))?;
-    let wy = i32::try_from(world_y.floor() as i64)
-        .map_err(|_| EncodeError::InvalidInput("a placement falls outside the world grid".to_owned()))?;
+    let wx = i32::try_from(world_x.floor() as i64).map_err(|_| {
+        EncodeError::InvalidInput("a placement falls outside the world grid".to_owned())
+    })?;
+    let wy = i32::try_from(world_y.floor() as i64).map_err(|_| {
+        EncodeError::InvalidInput("a placement falls outside the world grid".to_owned())
+    })?;
     let centre = (
         (f64::from(wx) + 0.5) * ADT_SIZE_YARDS,
         (f64::from(wy) + 0.5) * ADT_SIZE_YARDS,
@@ -524,7 +587,8 @@ fn world_cell(placement: &PlacedInstance) -> Result<(i32, i32, (f64, f64, f64), 
 /// Returns [`EncodeError::InvalidInput`] when a field does not fit its width.
 fn draw_group(page: u32, first: usize, count: usize) -> Result<TileDrawGroup, EncodeError> {
     Ok(TileDrawGroup {
-        page: u16::try_from(page).map_err(|_| EncodeError::InvalidInput(format!("page {page} does not fit a tile")))?,
+        page: u16::try_from(page)
+            .map_err(|_| EncodeError::InvalidInput(format!("page {page} does not fit a tile")))?,
         first_instance: u32::try_from(first)
             .map_err(|_| EncodeError::InvalidInput("too many instances in a tile".to_owned()))?,
         instance_count: u32::try_from(count)
@@ -541,7 +605,7 @@ fn draw_group(page: u32, first: usize, count: usize) -> Result<TileDrawGroup, En
 /// # Arguments
 ///
 /// * `placements` - Every placement of the scanned maps, in scan order.
-/// * `species_by_fdid` - Assigned species keyed by FileDataID.
+/// * `species_by_fdid` - Assigned species keyed by `FileDataID`.
 ///
 /// # Returns
 ///
@@ -570,8 +634,12 @@ pub fn build_instance_tiles(
             continue;
         };
         let (wx, wy, centre, mut instance) = world_cell(placement)?;
-        instance.species = u16::try_from(species.index)
-            .map_err(|_| EncodeError::InvalidInput(format!("species index {} does not fit a tile", species.index)))?;
+        instance.species = u16::try_from(species.index).map_err(|_| {
+            EncodeError::InvalidInput(format!(
+                "species index {} does not fit a tile",
+                species.index
+            ))
+        })?;
         let key = (wx, wy);
         if !raw.contains_key(&key) {
             order.push(key);
@@ -583,17 +651,21 @@ pub fn build_instance_tiles(
     let mut tiles = Vec::with_capacity(order.len());
     for key in order {
         let mut entries = raw.remove(&key).unwrap_or_default();
-        let table_species: BTreeSet<u16> = entries.iter().map(|(_, instance)| instance.species).collect();
+        let table_species: BTreeSet<u16> = entries
+            .iter()
+            .map(|(_, instance)| instance.species)
+            .collect();
         let mut table = Vec::with_capacity(table_species.len());
         for index in table_species {
-            let species = by_index
-                .get(&u32::from(index))
-                .ok_or_else(|| EncodeError::InvalidInput(format!("species index {index} is not assigned")))?;
+            let species = by_index.get(&u32::from(index)).ok_or_else(|| {
+                EncodeError::InvalidInput(format!("species index {index} is not assigned"))
+            })?;
             table.push(TileSpecies {
                 species_hash: species.hash,
                 global_species: index,
-                page: u16::try_from(species.page)
-                    .map_err(|_| EncodeError::InvalidInput(format!("page {} does not fit a tile", species.page)))?,
+                page: u16::try_from(species.page).map_err(|_| {
+                    EncodeError::InvalidInput(format!("page {} does not fit a tile", species.page))
+                })?,
                 layer_base: species.layer_base,
                 views_per_side: species.views_per_side,
                 tile_size_log2: species.tile_size_log2,

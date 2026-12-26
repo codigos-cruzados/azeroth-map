@@ -1,11 +1,20 @@
 //! Pixel dilation of the transparent texels and the alpha-weighted mip chains (port of `_dilate` and
 //! `alpha_weighted_mips` in `impostor.py`).
 //!
-//! All arithmetic runs in `f64` like the NumPy code, and values are truncated to `u8` at the same points, so the
+//! All arithmetic runs in `f64` like the `NumPy` code, and values are truncated to `u8` at the same points, so the
 //! levels match the Python output for the same input.
 
 /// The eight neighbour offsets `(dy, dx)` in the order the Python dilation visits them.
-const NEIGHBOURS: [(isize, isize); 8] = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)];
+const NEIGHBOURS: [(isize, isize); 8] = [
+    (-1, -1),
+    (-1, 0),
+    (-1, 1),
+    (0, -1),
+    (0, 1),
+    (1, -1),
+    (1, 0),
+    (1, 1),
+];
 
 /// One RGBA8 mip level produced by [`alpha_weighted_mips`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,16 +78,20 @@ pub fn dilate(
                     let pixel = y * width + x;
                     counts[pixel] += 1.0;
                     for channel in 0..channels {
-                        accumulated[pixel * channels + channel] += work[neighbour * channels + channel];
+                        accumulated[pixel * channels + channel] +=
+                            work[neighbour * channels + channel];
                     }
                 }
             }
         }
-        let grow: Vec<bool> = (0..pixels).map(|pixel| !current[pixel] && counts[pixel] > 0.0).collect();
+        let grow: Vec<bool> = (0..pixels)
+            .map(|pixel| !current[pixel] && counts[pixel] > 0.0)
+            .collect();
         for pixel in 0..pixels {
             if grow[pixel] {
                 for channel in 0..channels {
-                    work[pixel * channels + channel] = accumulated[pixel * channels + channel] / counts[pixel];
+                    work[pixel * channels + channel] =
+                        accumulated[pixel * channels + channel] / counts[pixel];
                 }
                 current[pixel] = true;
             }
@@ -86,7 +99,8 @@ pub fn dilate(
     }
     for pixel in 0..pixels {
         for channel in 0..channels {
-            data[pixel * stride + channel] = work[pixel * channels + channel].clamp(0.0, 255.0) as u8;
+            data[pixel * stride + channel] =
+                work[pixel * channels + channel].clamp(0.0, 255.0) as u8;
         }
     }
 }
@@ -107,7 +121,10 @@ pub fn dilate(
 fn block_sum(values: &[f64], width: usize, out_x: usize, out_y: usize) -> f64 {
     let x = 2 * out_x;
     let y = 2 * out_y;
-    values[y * width + x] + values[(y + 1) * width + x] + values[y * width + x + 1] + values[(y + 1) * width + x + 1]
+    values[y * width + x]
+        + values[(y + 1) * width + x]
+        + values[y * width + x + 1]
+        + values[(y + 1) * width + x + 1]
 }
 
 /// Generates the alpha-weighted albedo and surface mip chains of one layer.
@@ -126,14 +143,23 @@ fn block_sum(values: &[f64], width: usize, out_x: usize, out_y: usize) -> f64 {
 /// # Returns
 ///
 /// `(albedo_levels, surface_levels)`, base first, each level stored as RGBA8.
+#[must_use]
 pub fn alpha_weighted_mips(
     albedo: &[u8],
     surface: &[u8],
     width: usize,
     height: usize,
 ) -> (Vec<Level>, Vec<Level>) {
-    let mut albedo_levels = vec![Level { width, height, data: albedo.to_vec() }];
-    let mut surface_levels = vec![Level { width, height, data: surface.to_vec() }];
+    let mut albedo_levels = vec![Level {
+        width,
+        height,
+        data: albedo.to_vec(),
+    }];
+    let mut surface_levels = vec![Level {
+        width,
+        height,
+        data: surface.to_vec(),
+    }];
     let mut current_albedo: Vec<f64> = albedo.iter().map(|&value| f64::from(value)).collect();
     let mut current_surface: Vec<f64> = surface.iter().map(|&value| f64::from(value)).collect();
     let mut cur_width = width;
@@ -149,7 +175,9 @@ pub fn alpha_weighted_mips(
 
         let out_width = cur_width / 2;
         let out_height = cur_height / 2;
-        let alpha: Vec<f64> = (0..cur_width * cur_height).map(|index| current_albedo[index * 4 + 3] / 255.0).collect();
+        let alpha: Vec<f64> = (0..cur_width * cur_height)
+            .map(|index| current_albedo[index * 4 + 3] / 255.0)
+            .collect();
         let premultiplied: Vec<[f64; 3]> = (0..cur_width * cur_height)
             .map(|index| {
                 let a = alpha[index];
@@ -166,7 +194,9 @@ pub fn alpha_weighted_mips(
         for (channel, pooled_channel) in pooled_channels.iter_mut().enumerate() {
             let plane: Vec<f64> = premultiplied.iter().map(|pixel| pixel[channel]).collect();
             *pooled_channel = (0..out_width * out_height)
-                .map(|index| block_sum(&plane, cur_width, index % out_width, index / out_width) * 0.25)
+                .map(|index| {
+                    block_sum(&plane, cur_width, index % out_width, index / out_width) * 0.25
+                })
                 .collect();
         }
         let pooled_alpha: Vec<f64> = (0..out_width * out_height)
@@ -176,7 +206,8 @@ pub fn alpha_weighted_mips(
             let alpha_value = pooled_alpha[index];
             let safe_alpha = if alpha_value > 1e-5 { alpha_value } else { 1.0 };
             for channel in 0..3 {
-                next_albedo[index * 4 + channel] = (pooled_channels[channel][index] / safe_alpha).clamp(0.0, 255.0);
+                next_albedo[index * 4 + channel] =
+                    (pooled_channels[channel][index] / safe_alpha).clamp(0.0, 255.0);
             }
             next_albedo[index * 4 + 3] = alpha_value * 255.0;
         }
@@ -188,18 +219,31 @@ pub fn alpha_weighted_mips(
             .map(|index| current_surface[index * 4 + 1] / 127.5 - 1.0)
             .collect();
         let normal_z: Vec<f64> = (0..cur_width * cur_height)
-            .map(|index| (1.0 - normal_x[index] * normal_x[index] - normal_y[index] * normal_y[index]).max(0.0).sqrt())
+            .map(|index| {
+                (1.0 - normal_x[index] * normal_x[index] - normal_y[index] * normal_y[index])
+                    .max(0.0)
+                    .sqrt()
+            })
             .collect();
         let normal_weight: Vec<f64> = (0..out_width * out_height)
             .map(|index| block_sum(&alpha, cur_width, index % out_width, index / out_width) * 0.25)
             .collect();
 
         let weighted_average = |values: &[f64]| -> Vec<f64> {
-            let weighted: Vec<f64> = values.iter().zip(alpha.iter()).map(|(value, weight)| value * weight).collect();
+            let weighted: Vec<f64> = values
+                .iter()
+                .zip(alpha.iter())
+                .map(|(value, weight)| value * weight)
+                .collect();
             (0..out_width * out_height)
                 .map(|index| {
-                    let total = block_sum(&weighted, cur_width, index % out_width, index / out_width);
-                    let safe_weight = if normal_weight[index] > 1e-5 { normal_weight[index] } else { 1.0 };
+                    let total =
+                        block_sum(&weighted, cur_width, index % out_width, index / out_width);
+                    let safe_weight = if normal_weight[index] > 1e-5 {
+                        normal_weight[index]
+                    } else {
+                        1.0
+                    };
                     total * 0.25 / safe_weight
                 })
                 .collect()
@@ -207,8 +251,16 @@ pub fn alpha_weighted_mips(
         let average_x = weighted_average(&normal_x);
         let average_y = weighted_average(&normal_y);
         let average_z = weighted_average(&normal_z);
-        let average_b = weighted_average(&(0..cur_width * cur_height).map(|index| current_surface[index * 4 + 2]).collect::<Vec<_>>());
-        let average_a = weighted_average(&(0..cur_width * cur_height).map(|index| current_surface[index * 4 + 3]).collect::<Vec<_>>());
+        let average_b = weighted_average(
+            &(0..cur_width * cur_height)
+                .map(|index| current_surface[index * 4 + 2])
+                .collect::<Vec<_>>(),
+        );
+        let average_a = weighted_average(
+            &(0..cur_width * cur_height)
+                .map(|index| current_surface[index * 4 + 3])
+                .collect::<Vec<_>>(),
+        );
 
         let mut next_surface = vec![0.0f64; out_width * out_height * 4];
         for index in 0..out_width * out_height {
@@ -217,8 +269,10 @@ pub fn alpha_weighted_mips(
                 + average_z[index] * average_z[index])
                 .sqrt();
             let length = if length > 1e-6 { length } else { 1.0 };
-            next_surface[index * 4] = (average_x[index] / length * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0;
-            next_surface[index * 4 + 1] = (average_y[index] / length * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0;
+            next_surface[index * 4] =
+                (average_x[index] / length * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0;
+            next_surface[index * 4 + 1] =
+                (average_y[index] / length * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0;
             next_surface[index * 4 + 2] = average_b[index];
             next_surface[index * 4 + 3] = average_a[index];
         }
@@ -227,8 +281,16 @@ pub fn alpha_weighted_mips(
         current_surface = next_surface;
         cur_width = out_width;
         cur_height = out_height;
-        albedo_levels.push(Level { width: cur_width, height: cur_height, data: to_u8(&current_albedo) });
-        surface_levels.push(Level { width: cur_width, height: cur_height, data: to_u8(&current_surface) });
+        albedo_levels.push(Level {
+            width: cur_width,
+            height: cur_height,
+            data: to_u8(&current_albedo),
+        });
+        surface_levels.push(Level {
+            width: cur_width,
+            height: cur_height,
+            data: to_u8(&current_surface),
+        });
     }
     (albedo_levels, surface_levels)
 }
@@ -254,7 +316,7 @@ fn crop(values: &[f64], old_width: usize, new_width: usize, new_height: usize) -
     out
 }
 
-/// Clamps a float plane to `[0, 255]` and truncates it to bytes, as NumPy's `clip(...).astype(uint8)` does.
+/// Clamps a float plane to `[0, 255]` and truncates it to bytes, as `NumPy`'s `clip(...).astype(uint8)` does.
 ///
 /// # Arguments
 ///
@@ -264,5 +326,8 @@ fn crop(values: &[f64], old_width: usize, new_width: usize, new_height: usize) -
 ///
 /// The byte samples.
 fn to_u8(values: &[f64]) -> Vec<u8> {
-    values.iter().map(|value| value.clamp(0.0, 255.0) as u8).collect()
+    values
+        .iter()
+        .map(|value| value.clamp(0.0, 255.0) as u8)
+        .collect()
 }

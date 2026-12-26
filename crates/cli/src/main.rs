@@ -1,13 +1,36 @@
 //! `wowmap-import`: reads the local `WoW` client read-only and writes the map tiles.
 //!
-//! This binary owns all I/O: the install, the listfile, the tile volume, the threads and the logs. The pure parsers
-//! live in `wowread` and the pure transforms in `bakers`. Only the `terrain` subcommand is ported to Rust. The other
-//! subcommands report that the Python importer must run them. Exit codes: `0` success, `1` runtime failure, `2` usage
-//! or configuration error, `3` (only `navmesh`) published with failed ADTs.
+//! This binary owns all I/O: the install, the listfile, the tile volume, the Postgres rows, the threads and the logs.
+//! The pure parsers live in `wowread`, the pure transforms in `bakers`, navmesh in `navmesh`, route data in
+//! `routedata`, and the headless GPU impostor bake in `impostor` and `basis`. Exit codes: `0` success, `1` runtime
+//! failure, `2` usage or configuration error, `3` (only `navmesh`) published with failed ADTs.
 
+#![allow(
+    clippy::doc_markdown,
+    clippy::too_many_lines,
+    clippy::type_complexity,
+    clippy::needless_pass_by_value,
+    clippy::items_after_statements,
+    clippy::unnecessary_wraps,
+    clippy::struct_excessive_bools,
+    clippy::too_many_arguments,
+    clippy::manual_let_else,
+    clippy::single_match_else,
+    clippy::similar_names,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::case_sensitive_file_extension_comparisons,
+    clippy::map_entry,
+    clippy::redundant_closure_for_method_calls
+)]
+
+mod addons;
 mod cli;
 mod collision_inputs;
 mod collision_probes;
+mod db;
 mod error;
 mod fs_io;
 mod install;
@@ -24,9 +47,15 @@ use std::time::Instant;
 use bakers::world::LAYOUT;
 use clap::Parser;
 
-use crate::cli::{Cli, Command, MapScope};
+use crate::cli::{Cli, Command, FoliageScope, MapScope, RepackScope};
 use crate::error::CliError;
 use crate::settings::Settings;
+use crate::stages::buildings::validate_map_ids;
+use crate::stages::buildings_chunks::run_buildings_chunks;
+use crate::stages::foliage::{FoliageOptions, run_foliage};
+use crate::stages::foliage_repack::{parse_pages_arg, run_foliage_repack};
+use crate::stages::npcs::{NpcsArgs, run_npcs_import};
+use crate::stages::npcs3d::{Npcs3dArgs, run_npcs3d};
 use crate::telemetry::{Redactions, elapsed_ms, step};
 
 /// Runs the command given on the command line and returns its exit code.
@@ -72,19 +101,20 @@ fn main() -> ExitCode {
 ///
 /// `Ok(())` when the command finished.
 ///
-/// # Errors
+/// Errors
 ///
-/// Returns [`CliError::DatabaseNotPorted`] for `terrain` without `--no-db`, [`CliError::NotPorted`] for the stub
-/// subcommands, and any error of the stage it runs.
+/// Returns the error of the stage it runs.
 fn dispatch(command: &Command, redactions: &Redactions) -> Result<(), CliError> {
     match command {
-        Command::Terrain(scope) => run_terrain(scope, redactions),
-        Command::Liquids(_) => Err(CliError::NotPorted("liquids")),
-        Command::Dem(_) => Err(CliError::NotPorted("dem")),
-        Command::Buildings(_) => Err(CliError::NotPorted("buildings")),
-        Command::Foliage(_) => Err(CliError::NotPorted("foliage")),
-        Command::FoliageRepack(_) => Err(CliError::NotPorted("foliage-repack")),
-        Command::Npcs(_) => Err(CliError::NotPorted("npcs")),
+        Command::Terrain(scope) => run_map_scope(scope, redactions, stages::terrain::run_map),
+        Command::Liquids(scope) => run_map_scope(scope, redactions, run_liquids_map),
+        Command::Dem(scope) => run_map_scope(scope, redactions, run_dem_map),
+        Command::Buildings(scope) => run_map_scope(scope, redactions, run_buildings_map),
+        Command::BuildingsChunks(_) => run_buildings_chunks_command(redactions),
+        Command::Foliage(scope) => run_foliage_scope(scope, redactions),
+        Command::FoliageRepack(scope) => run_repack(scope, redactions),
+        Command::Npcs(args) => run_npcs(args, redactions),
+        Command::Npcs3d(args) => run_npcs3d_command(args, redactions),
         Command::CollisionCheck(args) => {
             let settings = Settings::from_env(false)?.with_collision_cache_from_env()?;
             register_redactions(&settings, redactions);
@@ -94,6 +124,11 @@ fn dispatch(command: &Command, redactions: &Redactions) -> Result<(), CliError> 
             let settings = Settings::from_env(false)?;
             register_redactions(&settings, redactions);
             stages::route_data::run(&settings, args).map(|_| ())
+        }
+        Command::RouteDataDb(_) => {
+            let settings = Settings::tiles_and_db_from_env()?;
+            register_redactions(&settings, redactions);
+            stages::route_data_db::run(&settings).map(|_| ())
         }
         Command::Navmesh(args) => {
             let settings = Settings::from_env(false)?
@@ -110,44 +145,54 @@ fn dispatch(command: &Command, redactions: &Redactions) -> Result<(), CliError> 
     }
 }
 
-/// Runs the `terrain` subcommand for one map or for every known map.
-///
-/// A failing map is logged as `map.failed` and does not stop the others; the run fails at the end if any map failed.
-///
-/// # Arguments
-///
-/// * `scope` - The parsed flags: a map id or `--all`, and `--no-db`.
-/// * `redactions` - Shared set of values to hide; receives the install and tile paths.
-///
-/// # Returns
-///
-/// `Ok(())` when every selected map was imported.
-///
-/// # Errors
-///
-/// Returns [`CliError::DatabaseNotPorted`] without `--no-db`, [`CliError::Usage`] when neither or both of `--map-id` and
-/// `--all` are given, [`CliError::MissingEnv`] for a missing environment variable, and [`CliError::Import`] when at
-/// least one map failed.
-fn run_terrain(scope: &MapScope, redactions: &Redactions) -> Result<(), CliError> {
-    if !scope.no_db {
-        return Err(CliError::DatabaseNotPorted);
+/// Runs the `liquids` stage for one map, refreshing its `maps` row when `write_db` is set.
+fn run_liquids_map(settings: &Settings, map_id: u32, write_db: bool) -> Result<(), CliError> {
+    stages::liquids::run_liquids(settings, map_id, write_db).map(|_| ())
+}
+
+/// Runs the `dem` stage for one map, refreshing its `maps` row when `write_db` is set.
+fn run_dem_map(settings: &Settings, map_id: u32, write_db: bool) -> Result<(), CliError> {
+    stages::dem::run_dem(settings, map_id, write_db).map(|_| ())
+}
+
+/// Runs the `buildings` stage for one map, refreshing its `maps` row when `write_db` is set.
+fn run_buildings_map(settings: &Settings, map_id: u32, write_db: bool) -> Result<(), CliError> {
+    stages::buildings::run_buildings(settings, map_id, write_db).map(|_| ())
+}
+
+/// Runs the `buildings-chunks` stage over `TILES_DIR/3d`.
+fn run_buildings_chunks_command(redactions: &Redactions) -> Result<(), CliError> {
+    let settings = Settings::tiles_only_from_env()?;
+    register_redactions(&settings, redactions);
+    run_buildings_chunks(&settings).map(|_| ())
+}
+
+/// Selects the map ids named by `--map-id` or `--all`.
+fn select_maps(scope: &MapScope) -> Result<Vec<u32>, CliError> {
+    match (scope.map_id, scope.all) {
+        (Some(map_id), false) => Ok(vec![map_id]),
+        (None, true) => Ok(LAYOUT.iter().map(|placement| placement.map_id).collect()),
+        (None, false) => Err(CliError::Usage("pass --map-id <ID> or --all".to_owned())),
+        (Some(_), true) => Err(CliError::Usage(
+            "--map-id and --all cannot be combined".to_owned(),
+        )),
     }
-    let map_ids: Vec<u32> = match (scope.map_id, scope.all) {
-        (Some(map_id), false) => vec![map_id],
-        (None, true) => LAYOUT.iter().map(|placement| placement.map_id).collect(),
-        (None, false) => return Err(CliError::Usage("pass --map-id <ID> or --all".to_owned())),
-        (Some(_), true) => {
-            return Err(CliError::Usage(
-                "--map-id and --all cannot be combined".to_owned(),
-            ));
-        }
-    };
-    let settings = Settings::from_env(false)?;
+}
+
+/// Runs a map-scoped stage for one map or every map in `LAYOUT`.
+fn run_map_scope(
+    scope: &MapScope,
+    redactions: &Redactions,
+    run_one: fn(&Settings, u32, bool) -> Result<(), CliError>,
+) -> Result<(), CliError> {
+    let map_ids = select_maps(scope)?;
+    let write_db = !scope.no_db;
+    let settings = Settings::from_env(write_db)?;
     register_redactions(&settings, redactions);
 
     let mut failed = 0usize;
     for map_id in map_ids {
-        if let Err(error) = stages::terrain::run_map(&settings, map_id) {
+        if let Err(error) = run_one(&settings, map_id, write_db) {
             failed += 1;
             tracing::error!(event = "map.failed", map_id, error_message = %error);
         }
@@ -156,6 +201,57 @@ fn run_terrain(scope: &MapScope, redactions: &Redactions) -> Result<(), CliError
         return Err(CliError::Import(format!("{failed} map(s) failed")));
     }
     Ok(())
+}
+
+/// Runs the `foliage` stage with its scope and flags.
+fn run_foliage_scope(scope: &FoliageScope, redactions: &Redactions) -> Result<(), CliError> {
+    let map_ids = select_maps(&scope.scope)?;
+    validate_map_ids(&map_ids)?;
+    let write_db = !scope.scope.no_db;
+    let settings = Settings::from_env(write_db)?;
+    register_redactions(&settings, redactions);
+    let options = FoliageOptions {
+        limit: scope.limit,
+        views: scope.views,
+        tile_size: scope.tile_size,
+        max_layers: scope.max_layers,
+        atlas: scope.atlas && !scope.no_atlas,
+        meshes: scope.meshes,
+        meshes_only: scope.meshes_only,
+        write_bin: !scope.no_atlas_bin,
+    };
+    run_foliage(&settings, &map_ids, write_db, &options).map(|_| ())
+}
+
+/// Runs the `foliage-repack` stage.
+fn run_repack(scope: &RepackScope, redactions: &Redactions) -> Result<(), CliError> {
+    let settings = Settings::tiles_only_from_env()?;
+    register_redactions(&settings, redactions);
+    let pages = scope.pages.as_deref().map(parse_pages_arg).transpose()?;
+    run_foliage_repack(
+        &settings.tiles_dir,
+        scope.output.as_deref(),
+        scope.layers_per_page.map(i64::from),
+        scope.zstd_level,
+        pages.as_deref(),
+        scope.dry_run,
+    )
+    .map(|_| ())
+}
+
+/// Runs the `npcs` stage.
+fn run_npcs(args: &NpcsArgs, redactions: &Redactions) -> Result<(), CliError> {
+    let write_db = !args.no_db;
+    let settings = Settings::from_env(write_db)?;
+    register_redactions(&settings, redactions);
+    run_npcs_import(&settings, write_db, args.include_enemies).map(|_| ())
+}
+
+/// Runs the `npcs-3d` export.
+fn run_npcs3d_command(args: &Npcs3dArgs, redactions: &Redactions) -> Result<(), CliError> {
+    let settings = Settings::from_env(false)?;
+    register_redactions(&settings, redactions);
+    run_npcs3d(&settings, args).map(|_| ())
 }
 
 /// Hides the install, tile, cache and database values from every later log line.
@@ -170,6 +266,9 @@ fn register_redactions(settings: &Settings, redactions: &Redactions) {
     redactions.add(&settings.cache_dir.display().to_string(), "<CACHE_DIR>");
     if let Some(url) = &settings.database_url {
         redactions.add(url, "<DATABASE_URL>");
+    }
+    if let Some(npcs3d) = &settings.npcs3d_dir {
+        redactions.add(&npcs3d.display().to_string(), "<NPCS3D_DIR>");
     }
 }
 
@@ -188,11 +287,14 @@ fn step_name(command: &Command) -> &'static str {
         Command::Liquids(_) => "import.liquids",
         Command::Dem(_) => "import.dem",
         Command::Buildings(_) => "import.buildings",
+        Command::BuildingsChunks(_) => "import.buildings_chunks",
         Command::Foliage(_) => "import.foliage",
         Command::FoliageRepack(_) => "import.foliage_repack",
         Command::Npcs(_) => "import.npcs",
+        Command::Npcs3d(_) => "import.npcs3d",
         Command::CollisionCheck(_) => "import.collision_check",
         Command::RouteData(_) => "import.route_data",
+        Command::RouteDataDb(_) => "import.route_data_db",
         Command::Navmesh(_) => "import.navmesh",
         Command::NavmeshCheck(_) => "import.navmesh_check",
     }
@@ -212,11 +314,15 @@ fn log_file_of(command: &Command) -> Option<&Path> {
         Command::Terrain(scope)
         | Command::Liquids(scope)
         | Command::Dem(scope)
-        | Command::Buildings(scope)
-        | Command::Foliage(scope) => scope.log_file.as_deref(),
-        Command::FoliageRepack(only) | Command::Npcs(only) => only.log_file.as_deref(),
+        | Command::Buildings(scope) => scope.log_file.as_deref(),
+        Command::BuildingsChunks(args) => args.log_file.as_deref(),
+        Command::Foliage(scope) => scope.scope.log_file.as_deref(),
+        Command::FoliageRepack(scope) => scope.log_file.as_deref(),
+        Command::Npcs(args) => args.log_file.as_deref(),
+        Command::Npcs3d(args) => args.log_file.as_deref(),
         Command::CollisionCheck(args) => args.log_file.as_deref(),
         Command::RouteData(args) => args.log_file.as_deref(),
+        Command::RouteDataDb(args) => args.log_file.as_deref(),
         Command::Navmesh(args) => args.scope.log_file.as_deref(),
         Command::NavmeshCheck(_) => None,
     }
@@ -234,7 +340,7 @@ fn log_file_of(command: &Command) -> Option<&Path> {
 /// The exit code.
 fn exit_code(error: &CliError) -> u8 {
     match error {
-        CliError::MissingEnv(_) | CliError::Usage(_) | CliError::DatabaseNotPorted => 2,
+        CliError::MissingEnv(_) | CliError::Usage(_) => 2,
         CliError::NavmeshAdtFailures { .. } => 3,
         _ => 1,
     }

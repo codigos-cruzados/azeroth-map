@@ -1,13 +1,13 @@
 //! Species mesh assembly: the texture atlas, the centred positions, the face-normal orientation, the ambient occlusion
 //! and the bake bounds (port of `_combine_textures` and the CPU part of `load_species_mesh` in `impostor.py`).
 //!
-//! The CLI reads the M2 skin, resolves the effective texture FileDataIDs and decodes the BLP textures. This module
+//! The CLI reads the M2 skin, resolves the effective texture `FileDataIDs` and decodes the BLP textures. This module
 //! receives the resulting triangles and decoded textures, so it stays free of I/O.
 
 use std::collections::BTreeMap;
 
-use image::imageops::{self, FilterType};
 use image::RgbaImage;
+use image::imageops::{self, FilterType};
 
 use crate::ao::vertex_ao;
 use crate::error::{ImpostorError, Result};
@@ -22,7 +22,7 @@ pub struct SpeciesTriangle {
     pub positions: [[f32; 3]; 3],
     /// Corner texture coordinates, unclipped (`GL_REPEAT` and the in-cell `fract` wrap them).
     pub uvs: [[f32; 2]; 3],
-    /// Effective texture FileDataID of the triangle; `0` or an id without a decoded texture drops the triangle.
+    /// Effective texture `FileDataID` of the triangle; `0` or an id without a decoded texture drops the triangle.
     pub texture_fdid: u32,
 }
 
@@ -75,12 +75,12 @@ pub struct SpeciesMesh {
 ///
 /// # Arguments
 ///
-/// * `kept_fdids` - Texture FileDataID of every kept triangle (one entry per triangle).
-/// * `textures` - Decoded RGBA textures keyed by FileDataID.
+/// * `kept_fdids` - Texture `FileDataID` of every kept triangle (one entry per triangle).
+/// * `textures` - Decoded RGBA textures keyed by `FileDataID`.
 ///
 /// # Returns
 ///
-/// `(atlas, grid, cells)` where `cells` maps each FileDataID to its cell index (only filled when `grid >= 2`).
+/// `(atlas, grid, cells)` where `cells` maps each `FileDataID` to its cell index (only filled when `grid >= 2`).
 ///
 /// # Errors
 ///
@@ -89,11 +89,17 @@ pub fn combine_textures(
     kept_fdids: &[u32],
     textures: &BTreeMap<u32, RgbaImage>,
 ) -> Result<(RgbaImage, u32, BTreeMap<u32, u8>)> {
-    let mut fdids: Vec<u32> = kept_fdids.iter().copied().filter(|fdid| textures.contains_key(fdid)).collect();
+    let mut fdids: Vec<u32> = kept_fdids
+        .iter()
+        .copied()
+        .filter(|fdid| textures.contains_key(fdid))
+        .collect();
     fdids.sort_unstable();
     fdids.dedup();
     if fdids.is_empty() {
-        return Err(ImpostorError::Atlas("species has no available textures".to_owned()));
+        return Err(ImpostorError::Atlas(
+            "species has no available textures".to_owned(),
+        ));
     }
     let grid = ceil_sqrt(fdids.len());
     if grid > MAX_ATLAS_GRID {
@@ -102,7 +108,11 @@ pub fn combine_textures(
             fdids.len()
         )));
     }
-    let size = textures.values().map(|image| image.width().max(image.height())).max().unwrap_or(1);
+    let size = textures
+        .values()
+        .map(|image| image.width().max(image.height()))
+        .max()
+        .unwrap_or(1);
     let side = size * grid;
     let mut atlas = RgbaImage::new(side, side);
     let mut cells = BTreeMap::new();
@@ -111,14 +121,21 @@ pub fn combine_textures(
         let row = (index as u32) / grid;
         cells.insert(*fdid, (row * grid + column) as u8);
         let Some(image) = textures.get(fdid) else {
-            return Err(ImpostorError::Atlas(format!("texture {fdid} disappeared from the decoded set")));
+            return Err(ImpostorError::Atlas(format!(
+                "texture {fdid} disappeared from the decoded set"
+            )));
         };
         let tile = if image.dimensions() == (size, size) {
             image.clone()
         } else {
             imageops::resize(image, size, size, FilterType::Lanczos3)
         };
-        imageops::replace(&mut atlas, &tile, i64::from(column * size), i64::from(row * size));
+        imageops::replace(
+            &mut atlas,
+            &tile,
+            i64::from(column * size),
+            i64::from(row * size),
+        );
     }
     Ok((atlas, grid, if grid >= 2 { cells } else { BTreeMap::new() }))
 }
@@ -149,7 +166,7 @@ fn ceil_sqrt(value: usize) -> u32 {
 /// # Arguments
 ///
 /// * `triangles` - Triangles of the highest-detail skin, in M2 space.
-/// * `textures` - Decoded RGBA textures keyed by effective FileDataID.
+/// * `textures` - Decoded RGBA textures keyed by effective `FileDataID`.
 ///
 /// # Returns
 ///
@@ -159,11 +176,19 @@ fn ceil_sqrt(value: usize) -> u32 {
 ///
 /// Returns [`ImpostorError::Atlas`] when no triangle has a decoded texture or the atlas needs more than 16 textures,
 /// and [`ImpostorError::InvalidInput`] when the AO input is inconsistent.
-pub fn build_species_mesh(triangles: &[SpeciesTriangle], textures: &BTreeMap<u32, RgbaImage>) -> Result<SpeciesMesh> {
-    let kept: Vec<SpeciesTriangle> =
-        triangles.iter().copied().filter(|triangle| textures.contains_key(&triangle.texture_fdid)).collect();
+pub fn build_species_mesh(
+    triangles: &[SpeciesTriangle],
+    textures: &BTreeMap<u32, RgbaImage>,
+) -> Result<SpeciesMesh> {
+    let kept: Vec<SpeciesTriangle> = triangles
+        .iter()
+        .copied()
+        .filter(|triangle| textures.contains_key(&triangle.texture_fdid))
+        .collect();
     if kept.is_empty() {
-        return Err(ImpostorError::Atlas("species has no locally readable textures".to_owned()));
+        return Err(ImpostorError::Atlas(
+            "species has no locally readable textures".to_owned(),
+        ));
     }
     let kept_fdids: Vec<u32> = kept.iter().map(|triangle| triangle.texture_fdid).collect();
     let (atlas, atlas_grid, cells) = combine_textures(&kept_fdids, textures)?;
@@ -178,7 +203,10 @@ pub fn build_species_mesh(triangles: &[SpeciesTriangle], textures: &BTreeMap<u32
             }
         }
     }
-    let center_xy = [(minimum[0] + maximum[0]) * 0.5, (minimum[1] + maximum[1]) * 0.5];
+    let center_xy = [
+        (minimum[0] + maximum[0]) * 0.5,
+        (minimum[1] + maximum[1]) * 0.5,
+    ];
     let center3 = [
         f64::from(center_xy[0]),
         f64::from(center_xy[1]),
@@ -199,7 +227,9 @@ pub fn build_species_mesh(triangles: &[SpeciesTriangle], textures: &BTreeMap<u32
             edge1[2] * edge2[0] - edge1[0] * edge2[2],
             edge1[0] * edge2[1] - edge1[1] * edge2[0],
         ];
-        let length = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt().max(1e-9);
+        let length = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2])
+            .sqrt()
+            .max(1e-9);
         let mut normal = [cross[0] / length, cross[1] / length, cross[2] / length];
         let centroid = [
             f64::from((p0[0] + p1[0] + p2[0]) / 3.0),
@@ -212,10 +242,18 @@ pub fn build_species_mesh(triangles: &[SpeciesTriangle], textures: &BTreeMap<u32
         if side < 0.0 {
             normal = [-normal[0], -normal[1], -normal[2]];
         }
-        let cell = if atlas_grid >= 2 { cells.get(&triangle.texture_fdid).copied().unwrap_or(0) } else { 0 };
+        let cell = if atlas_grid >= 2 {
+            cells.get(&triangle.texture_fdid).copied().unwrap_or(0)
+        } else {
+            0
+        };
         face_normals.push(normal);
         for (corner, position) in triangle.positions.iter().enumerate() {
-            positions.push([position[0] - center_xy[0], position[1] - center_xy[1], position[2] - minimum[2]]);
+            positions.push([
+                position[0] - center_xy[0],
+                position[1] - center_xy[1],
+                position[2] - minimum[2],
+            ]);
             uvs.push(triangle.uvs[corner]);
             normals_per_corner.push(normal);
             uv_cells.push(cell);

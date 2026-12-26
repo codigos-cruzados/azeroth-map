@@ -1,0 +1,20 @@
+[package]
+name = "basis"
+description = "Safe wrapper of the Basis Universal UASTC encoder for the foliage impostor baker."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+basis-universal = "0.3"
+impostor = { workspace = true }
+
+[lints.rust]
+missing_docs = "deny"
+# The Basis Universal bindings expose `Compressor::init` and `process` as `unsafe`; this crate is the only place in the
+# workspace that calls them, behind a safe API that validates the input first.
+unsafe_code = "allow"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

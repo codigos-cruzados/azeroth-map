@@ -19,6 +19,23 @@
 //! - [`baker`]: [`baker::ImpostorBaker`], the device-sharing entry point for rayon workers.
 
 #![deny(missing_docs)]
+// The impostor bake ports the Python/NumPy math one to one; these style lints do not change its behaviour.
+#![allow(
+    clippy::similar_names,
+    clippy::doc_markdown,
+    clippy::must_use_candidate,
+    clippy::float_cmp,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::type_complexity,
+    clippy::too_many_lines,
+    clippy::many_single_char_names,
+    clippy::needless_range_loop,
+    clippy::unreadable_literal,
+    clippy::too_many_arguments
+)]
 
 pub mod ao;
 pub mod baker;

@@ -169,17 +169,74 @@ pub fn step<T>(
     name: &'static str,
     body: impl FnOnce() -> Result<T, CliError>,
 ) -> Result<T, CliError> {
+    run_step(name, None, body)
+}
+
+/// Runs a database step on the `maps` table for one map, logging `table` and `map_id` with its events.
+///
+/// Port of the Python importer's `telemetry.step("db.upsert", table="maps", map_id=map_id)`. Otherwise the same as
+/// [`step`].
+///
+/// # Arguments
+///
+/// * `name` - The step name, for example `db.upsert`.
+/// * `map_id` - The map whose `maps` row the step writes.
+/// * `body` - The work of the step.
+///
+/// # Returns
+///
+/// The value returned by `body`.
+///
+/// # Errors
+///
+/// Returns the error of `body` unchanged, after logging it.
+pub fn maps_step<T>(
+    name: &'static str,
+    map_id: i32,
+    body: impl FnOnce() -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    run_step(name, Some(map_id), body)
+}
+
+/// Shared body of [`step`] and [`maps_step`]: the span, the start, end and error events and the duration.
+fn run_step<T>(
+    name: &'static str,
+    map_id: Option<i32>,
+    body: impl FnOnce() -> Result<T, CliError>,
+) -> Result<T, CliError> {
     let span = tracing::info_span!("step", step = name);
     let _entered = span.enter();
     let started = Instant::now();
-    tracing::info!(event = "step.start", step = name);
+    if let Some(map_id) = map_id {
+        tracing::info!(event = "step.start", step = name, table = "maps", map_id);
+    } else {
+        tracing::info!(event = "step.start", step = name);
+    }
     let outcome = body();
     let duration_ms = elapsed_ms(started);
-    match &outcome {
-        Ok(_) => tracing::info!(event = "step.end", step = name, duration_ms),
-        Err(error) => {
-            tracing::error!(event = "step.error", step = name, duration_ms, error_message = %error);
-        }
+    match (&outcome, map_id) {
+        (Ok(_), Some(map_id)) => tracing::info!(
+            event = "step.end",
+            step = name,
+            table = "maps",
+            map_id,
+            duration_ms
+        ),
+        (Ok(_), None) => tracing::info!(event = "step.end", step = name, duration_ms),
+        (Err(error), Some(map_id)) => tracing::error!(
+            event = "step.error",
+            step = name,
+            table = "maps",
+            map_id,
+            duration_ms,
+            error_message = %error
+        ),
+        (Err(error), None) => tracing::error!(
+            event = "step.error",
+            step = name,
+            duration_ms,
+            error_message = %error
+        ),
     }
     outcome
 }
