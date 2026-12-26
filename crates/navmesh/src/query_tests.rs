@@ -1769,3 +1769,82 @@ fn g22_handles_do_not_depend_on_the_order_tiles_are_loaded() {
     };
     assert_eq!(handles_after_loading([0, 1]), handles_after_loading([1, 0]));
 }
+
+#[test]
+fn link_id_is_preserved_when_start_or_end_sits_on_offmesh_endpoint() {
+    let settings = testkit::settings(1);
+    let mut scene = Scene::new();
+    let bottom = point(-70.0, -520.0, 0.0);
+    let top = point(-70.0, -521.0, 40.0);
+    scene.floor(-130.0, -530.0, -10.0, -440.0, 0.0);
+    scene.floor(-130.0, -640.0, -10.0, -515.0, 40.0);
+    scene.link(1, bottom, top);
+    let world = world_of(&scene, &settings, &[adt_a(), adt_b()]);
+
+    let away_low = point(-70.0, -480.0, 0.0);
+    let away_high = point(-70.0, -560.0, 40.0);
+    let cases = [
+        ("both-ends-off0", bottom, top),
+        ("start-off0", bottom, away_high),
+        ("end-off0", away_low, top),
+        ("reversed-both-off0", top, bottom),
+    ];
+
+    for (label, from, to) in cases {
+        let traveller = profile(vec![(1, 30.0)], 1.0);
+        let mut query = world.query(4_096).unwrap();
+        let start = snap_at(&mut query, from);
+        let end = snap_at(&mut query, to);
+        let (corners, _, cost, _) = complete(query.path(&start, &end, &traveller, None).unwrap());
+        let link_corners: Vec<&PathCorner> = corners
+            .iter()
+            .filter(|corner| corner.link_id == Some(1))
+            .collect();
+        assert_eq!(
+            link_corners.len(),
+            1,
+            "{label}: expected exactly one corner with link_id=1, got {corners:?}"
+        );
+        assert_eq!(link_corners[0].area, SurfaceArea::Elevator, "{label}");
+        assert!(
+            cost >= 30.0 * 7.0 - 0.1,
+            "{label}: expected link ride+wait cost (>= 210), got {cost} for {corners:?}"
+        );
+    }
+}
+
+#[test]
+fn path_with_exhaustion_reports_out_of_nodes_flag_separately_from_need_adts() {
+    let settings = testkit::settings(1);
+    let files = testkit::scene_files(MAP, &u_scene(), &[adt_a(), adt_b()], &settings, None);
+    let world = world_with(&settings, &files, &[adt_a()], None);
+    let from_pt = point(-110.0, -490.0, 0.0);
+    let to_pt = point(-30.0, -490.0, 0.0);
+
+    let mut roomy = world.query(4_096).unwrap();
+    let from = snap_at(&mut roomy, from_pt);
+    let to = snap_at(&mut roomy, to_pt);
+    let (outcome, exhausted) = roomy
+        .path_with_exhaustion(&from, &to, &walker(), None)
+        .unwrap();
+    assert!(matches!(&outcome, PathOutcome::NeedAdts(adts) if *adts == [adt_b()]));
+    assert!(!exhausted, "roomy pool must not report out_of_nodes");
+
+    // Pick a tiny node pool so the frontier touches the unloaded border and hits OUT_OF_NODES.
+    let mut saw_exhausted = false;
+    for pool in [1_usize, 2, 3, 4] {
+        let mut tiny = world.query(pool).unwrap();
+        let (o, e) = tiny
+            .path_with_exhaustion(&from, &to, &walker(), None)
+            .unwrap();
+        if e {
+            assert!(
+                matches!(o, PathOutcome::NeedAdts(_) | PathOutcome::Incomplete { .. }),
+                "{o:?}"
+            );
+            saw_exhausted = true;
+            break;
+        }
+    }
+    assert!(saw_exhausted, "expected OUT_OF_NODES with tiny node pool");
+}

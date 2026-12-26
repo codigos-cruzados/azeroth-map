@@ -1560,6 +1560,14 @@ pub fn search_segment(
 ) -> Result<SegmentRoute, SegmentFailure> {
     let objective = segment.objective;
     let end_map_id = segment.to.map_id;
+    // Cross-map ground-only routes can never connect without a transport edge; fail immediately
+    // before constructing the graph or heuristic.
+    if objective == VariantKind::GroundOnly && segment.from.map_id != end_map_id {
+        return Err(SegmentFailure::Unreachable {
+            closest: None,
+            gap_yd: None,
+        });
+    }
     let SearchGraph {
         nodes,
         by_map,

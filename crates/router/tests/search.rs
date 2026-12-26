@@ -2036,3 +2036,60 @@ fn astar_heuristic_guides_search_away_from_decoy_terminals() {
         "goal-directed A* must evaluate only start->end without probing behind-start decoys"
     );
 }
+
+#[test]
+fn cross_map_ground_only_returns_unreachable_with_zero_evals() {
+    let constants = default_constants();
+    let data = RouteDataBuilder::new().constants(constants.clone()).build();
+    let profile = default_profile();
+    let model = CostModel::new(&profile, &default_options(), &constants, &[]).unwrap();
+    let terminals = BTreeMap::new();
+    let start = snapped(0, 0.0, 0.0, 0.0, 1);
+    let end = snapped(1, 50.0, 0.0, 0.0, 2);
+    let mut oracles = FakeOracleSet::default();
+    oracles.insert(FakeOracle::new(0));
+    oracles.insert(FakeOracle::new(1));
+    let nav_gens = BTreeMap::from([(0, Generation(1)), (1, Generation(1))]);
+    let edge_cache = EdgeCache::new();
+    let request_edges = RefCell::new(RequestEdges::new());
+    let clock = ManualClock::new(0);
+    let exposure = ZeroExposure;
+    let ctx = SearchContext {
+        data: &data,
+        terminals: &terminals,
+        nav_generations: &nav_gens,
+        profile: &profile,
+        cost: &model,
+        safer_regions: None,
+        exposure: &exposure,
+        edge_cache: &edge_cache,
+        request_edges: &request_edges,
+        clock: &clock,
+        deadline: Deadline::after(&clock, 5_000),
+    };
+    let mut budget = EvalBudget::default();
+    let mut stats = PlanStats::default();
+    let err = search_segment(
+        &ctx,
+        &mut oracles,
+        &mut budget,
+        &mut stats,
+        &SegmentRequest {
+            index: 0,
+            from: &start,
+            to: &end,
+            hearth: None,
+            objective: VariantKind::GroundOnly,
+        },
+    )
+    .expect_err("cross-map groundOnly must fail immediately");
+    assert_eq!(
+        err,
+        SegmentFailure::Unreachable {
+            closest: None,
+            gap_yd: None,
+        }
+    );
+    assert_eq!(stats.edge_evals, 0);
+    assert_eq!(stats.edges_deferred, 0);
+}

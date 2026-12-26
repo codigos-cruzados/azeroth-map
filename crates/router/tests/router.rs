@@ -938,3 +938,47 @@ fn install_route_data_prunes_map_dropped_concurrently() {
         "dropped map must not leak unusable terminal count into health()"
     );
 }
+
+#[test]
+fn plan_with_stats_preserves_oracle_and_edge_stats_on_error() {
+    let w1 = flat_world_gen1();
+    let clock = Arc::new(ManualClock::new(0));
+    let router = Router::new(
+        RouterConfig {
+            tile_budget_bytes: 128 * 1024 * 1024,
+        },
+        Arc::new(w1.loader()),
+        clock,
+    );
+    router.stage_map(w1.to_generation()).expect("stage gen 1");
+    router.install_route_data(RouteDataBuilder::new().with_grid(1).build());
+
+    // Stop 0 inside the flat floor, stop 1 outside walkable ground -> E8 stop_unwalkable after
+    // querying stop 0 and stop 1 on the oracle.
+    let req = make_request(
+        vec![
+            StopInput {
+                map_id: 1,
+                x: -100.0,
+                y: -100.0,
+                z: Some(0.0),
+            },
+            StopInput {
+                map_id: 1,
+                x: 5_000.0,
+                y: 5_000.0,
+                z: Some(0.0),
+            },
+        ],
+        Some(vec![VariantKind::Fastest]),
+    );
+    let boxed = router
+        .plan_with_stats(&req)
+        .expect_err("expected E8 stop_unwalkable");
+    let (err, stats) = *boxed;
+    assert_eq!(err.status, 422);
+    assert!(
+        stats.queries_created > 0,
+        "oracle queries_created must not be zeroed on error: {stats:?}"
+    );
+}

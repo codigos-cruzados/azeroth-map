@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 use navmesh::{
-    AdtBytes, AdtKey, AreaLookup, Generation, HALF_MAP_YD, NavError, RegionCost, RegionRule,
-    SurfaceArea, TILE_YD, WhpaGraph, WorldPoint, build_whpa, sha256,
+    AdtBytes, AdtKey, AreaLookup, Generation, HALF_MAP_YD, NavError, OffMeshLink, RegionCost,
+    RegionRule, SurfaceArea, TILE_YD, WhpaGraph, WorldPoint, build_whpa, sha256,
 };
 use routedata::curated::HubFaction;
 use routedata::data::RouteData;
@@ -702,4 +702,336 @@ fn spatial_only_region_rule_falls_back_cleanly_to_exact_detour() {
     };
     assert_eq!(oracles.stats().whpa_searches, 0);
     assert!(!oracles.oracle(0).expect("map 0").is_unrefined(&edge));
+}
+
+#[test]
+fn whpa_expands_to_3x3_neighborhood_when_start_adt_is_missing_from_whpa() {
+    let fixture = shared_grid_4x2();
+    let settings = coarse_settings();
+    // Build a WHPA graph that omits the start ADT (32, 32) so single-ADT portal lookup yields 0
+    // links and try_walk_whpa must expand to the 3x3 neighborhood around (32, 32) to reach (35, 32).
+    let adt_shas: Vec<(AdtKey, [u8; 32])> = fixture
+        .world
+        .wnav_bytes
+        .iter()
+        .filter(|(adt, _)| **adt != (AdtKey { ax: 32, ay: 32 }))
+        .map(|(&adt, bytes)| (adt, sha256(bytes)))
+        .collect();
+    let reader = MapAdtBytes(&fixture.world.wnav_bytes);
+    let partial_whpa = Arc::new(
+        build_whpa(
+            0,
+            &settings,
+            &fixture.world.spec.islands,
+            &adt_shas,
+            &[],
+            &[],
+            &reader,
+            &DangerStripAreas,
+        )
+        .expect("build partial whpa"),
+    );
+
+    let cache = stage_lazy(&fixture.world, Some(partial_whpa), 128 * 1024 * 1024);
+    let model = model_for(MovementMode::Walk, false);
+    let clock = ManualClock::new(0);
+    let mut oracles = NavOracles::new(&cache, &model, &clock, Deadline::after(&clock, 10_000));
+
+    let a = snap_must(&mut oracles, &model, -260.0, -260.0);
+    let b = snap_must(&mut oracles, &model, -260.0, -(3.0 * TILE_YD + 260.0));
+    let WalkOutcome::Found(edge) = oracles
+        .oracle(0)
+        .expect("map 0")
+        .walk(&a, &b, model.cost_profile(), None)
+        .expect("neighborhood whpa walk")
+    else {
+        panic!("expected Found from 3x3 neighborhood WHPA expansion");
+    };
+    assert!(
+        oracles.stats().whpa_searches >= 1,
+        "expected WHPA search to succeed via 3x3 neighborhood expansion"
+    );
+    assert_eq!(oracles.stats().chained_fallbacks, 0);
+    assert!(oracles.oracle(0).expect("map 0").is_unrefined(&edge));
+}
+
+#[test]
+fn whpa_expands_to_3x3_neighborhood_when_end_adt_is_missing_from_whpa() {
+    let fixture = shared_grid_4x2();
+    let settings = coarse_settings();
+    let adt_shas: Vec<(AdtKey, [u8; 32])> = fixture
+        .world
+        .wnav_bytes
+        .iter()
+        .filter(|(adt, _)| **adt != (AdtKey { ax: 35, ay: 32 }))
+        .map(|(&adt, bytes)| (adt, sha256(bytes)))
+        .collect();
+    let reader = MapAdtBytes(&fixture.world.wnav_bytes);
+    let partial_whpa = Arc::new(
+        build_whpa(
+            0,
+            &settings,
+            &fixture.world.spec.islands,
+            &adt_shas,
+            &[],
+            &[],
+            &reader,
+            &DangerStripAreas,
+        )
+        .expect("build partial whpa end"),
+    );
+
+    let cache = stage_lazy(&fixture.world, Some(partial_whpa), 128 * 1024 * 1024);
+    let model = model_for(MovementMode::Walk, false);
+    let clock = ManualClock::new(0);
+    let mut oracles = NavOracles::new(&cache, &model, &clock, Deadline::after(&clock, 10_000));
+
+    let a = snap_must(&mut oracles, &model, -260.0, -260.0);
+    let b = snap_must(&mut oracles, &model, -260.0, -(3.0 * TILE_YD + 260.0));
+    let WalkOutcome::Found(edge) = oracles
+        .oracle(0)
+        .expect("map 0")
+        .walk(&a, &b, model.cost_profile(), None)
+        .expect("neighborhood whpa walk end")
+    else {
+        panic!("expected Found from end 3x3 neighborhood WHPA expansion");
+    };
+    assert!(oracles.stats().whpa_searches >= 1);
+    assert_eq!(oracles.stats().chained_fallbacks, 0);
+    assert!(oracles.oracle(0).expect("map 0").is_unrefined(&edge));
+}
+
+/// Builds a 5x1 world (`ax in 32..=36, ay == 32`) whose far ADT `(36, 32)` contains an elevated
+/// pocket linked to the main floor only by a one-way off-mesh drop link (`pocket -> floor`), so
+/// both share an island id while `floor -> pocket` is exhaustively unreachable.
+fn build_sealed_pocket_fixture() -> (BuiltWorld, Arc<WhpaGraph>, f32, f32) {
+    let adts: Vec<AdtKey> = (32..=36).map(|ax| AdtKey { ax, ay: 32 }).collect();
+    let mut scene = SyntheticScene::new();
+    let pocket_x = -260.0_f32;
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "test world bounds fit cleanly in f32"
+    )]
+    let pocket_y = -260.0_f32 - 4.0 * TILE_YD as f32;
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "test world bounds fit cleanly in f32"
+    )]
+    {
+        let north_x = (HALF_MAP_YD - 32.0 * TILE_YD + 10.0) as f32;
+        let south_x = (HALF_MAP_YD - 33.0 * TILE_YD - 10.0) as f32;
+        let west_y = (HALF_MAP_YD - 32.0 * TILE_YD + 10.0) as f32;
+        let east_y = (HALF_MAP_YD - 37.0 * TILE_YD - 10.0) as f32;
+        scene.floor(south_x, east_y, north_x, west_y, 0.0);
+        // Elevated pocket strictly inside (36, 32) (> 120 yd wide so snap escape keeps it open).
+        scene.floor(
+            pocket_x - 80.0,
+            pocket_y - 80.0,
+            pocket_x + 80.0,
+            pocket_y + 80.0,
+            20.0,
+        );
+        scene.link(OffMeshLink {
+            link_id: 77,
+            a: WorldPoint {
+                x: pocket_x,
+                y: pocket_y + 70.0,
+                z: 20.0,
+            },
+            b: WorldPoint {
+                x: pocket_x,
+                y: pocket_y + 110.0,
+                z: 0.0,
+            },
+            radius_yd: 3.0,
+            bidirectional: false,
+        });
+    }
+
+    let settings = coarse_settings();
+    let world = build_world(0, Generation(117), &adts, &scene);
+    let adt_shas: Vec<(AdtKey, [u8; 32])> = world
+        .wnav_bytes
+        .iter()
+        .map(|(&adt, bytes)| (adt, sha256(bytes)))
+        .collect();
+    let reader = MapAdtBytes(&world.wnav_bytes);
+    let whpa = Arc::new(
+        build_whpa(
+            0,
+            &settings,
+            &world.spec.islands,
+            &adt_shas,
+            &[],
+            &[],
+            &reader,
+            &DangerStripAreas,
+        )
+        .expect("build sealed pocket whpa"),
+    );
+    (world, whpa, pocket_x, pocket_y)
+}
+
+fn snap_at_z(
+    oracles: &mut NavOracles<'_>,
+    model: &CostModel,
+    x: f32,
+    y: f32,
+    z: f32,
+) -> SnappedPoint {
+    match oracles
+        .oracle(0)
+        .expect("map 0")
+        .snap(
+            SnapInput {
+                map_id: 0,
+                x: f64::from(x),
+                y: f64::from(y),
+                z: Some(z),
+                radius_yd: 40.0,
+                rule: SnapRule::UserStop,
+            },
+            model.cost_profile(),
+        )
+        .expect("snap at z")
+    {
+        SnapResult::Snapped { at, .. } => at,
+        SnapResult::TooFar { .. } => panic!("expected snap at ({x}, {y}, {z})"),
+    }
+}
+
+#[test]
+fn whpa_caches_proven_sealed_pocket_without_poisoning_reverse_direction() {
+    let (world, whpa, pocket_x, pocket_y) = build_sealed_pocket_fixture();
+    let cache = stage_lazy(&world, Some(whpa), 128 * 1024 * 1024);
+    let model = CostModel::new(
+        &profile_with(MovementMode::Walk, 60),
+        &options_with(false),
+        &default_constants(),
+        &[router::cost::UsableLink {
+            link_id: 77,
+            time_s: 5.0,
+            is_estimated: false,
+        }],
+    )
+    .expect("pocket cost model");
+    let clock = ManualClock::new(0);
+
+    // 1. Cold query from (32, 32) into the one-way pocket proves sealed in 3x3 and caches empty.
+    let mut o1 = NavOracles::new(&cache, &model, &clock, Deadline::after(&clock, 10_000));
+    let start = snap_must(&mut o1, &model, -260.0, -260.0);
+    let pocket = snap_at_z(&mut o1, &model, pocket_x, pocket_y, 20.0);
+    let r1 = o1
+        .oracle(0)
+        .expect("map 0")
+        .walk(&start, &pocket, model.cost_profile(), None)
+        .expect("cold sealed walk");
+    assert!(
+        matches!(r1, WalkOutcome::Absent { .. }),
+        "expected Absent, got {r1:?} (start={start:?}, pocket={pocket:?}, stats={:?})",
+        o1.stats()
+    );
+    assert_eq!(o1.stats().chained_fallbacks, 0);
+    assert_eq!(o1.stats().searches_escalated, 0);
+
+    // 2. Warm query in a fresh scope hits the cached empty entry without running WHPA or Detour.
+    let mut o2 = NavOracles::new(&cache, &model, &clock, Deadline::after(&clock, 10_000));
+    let start2 = snap_must(&mut o2, &model, -260.0, -260.0);
+    let pocket2 = snap_at_z(&mut o2, &model, pocket_x, pocket_y, 20.0);
+    let q_before = o2.stats().queries_created;
+    let r2 = o2
+        .oracle(0)
+        .expect("map 0")
+        .walk(&start2, &pocket2, model.cost_profile(), None)
+        .expect("warm sealed walk");
+    assert!(matches!(r2, WalkOutcome::Absent { .. }));
+    assert_eq!(o2.stats().whpa_searches, 0);
+    assert_eq!(o2.stats().chained_fallbacks, 0);
+    assert_eq!(
+        o2.stats().queries_created - q_before,
+        1,
+        "o1={:?} o2={:?} q_before={q_before}",
+        o1.stats(),
+        o2.stats()
+    );
+
+    // 3. Reverse direction (pocket -> floor) still succeeds via the one-way link.
+    let q_rev = o2.stats().queries_created;
+    let r_rev = o2
+        .oracle(0)
+        .expect("map 0")
+        .walk(&pocket2, &start2, model.cost_profile(), None)
+        .expect("reverse one-way walk");
+    assert!(
+        matches!(r_rev, WalkOutcome::Found(_)),
+        "one-way exit from pocket must still succeed: {r_rev:?} (q_rev_delta={}, o2={:?})",
+        o2.stats().queries_created - q_rev,
+        o2.stats(),
+    );
+}
+
+#[test]
+fn whpa_sealed_pocket_does_not_cache_empty_when_node_limit_hits_with_unloaded_border() {
+    let (world, whpa, pocket_x, pocket_y) = build_sealed_pocket_fixture();
+    let cache = stage_lazy(&world, Some(whpa), 128 * 1024 * 1024);
+    let model = CostModel::new(
+        &profile_with(MovementMode::Walk, 60),
+        &options_with(false),
+        &default_constants(),
+        &[router::cost::UsableLink {
+            link_id: 77,
+            time_s: 5.0,
+            is_estimated: false,
+        }],
+    )
+    .expect("pocket cost model");
+    let clock = ManualClock::new(0);
+
+    // 1. With tiny small+large pools, `OUT_OF_NODES` fires alongside `UNLOADED_BORDER` and must
+    //    NOT cache `proven_empty` in the generation-scoped slot cache.
+    let mut o_tiny =
+        NavOracles::new(&cache, &model, &clock, Deadline::after(&clock, 10_000)).with_pools(1, 2);
+    let start = snap_must(&mut o_tiny, &model, -260.0, -260.0);
+    let pocket = snap_at_z(&mut o_tiny, &model, pocket_x, pocket_y, 20.0);
+    let r_tiny = o_tiny
+        .oracle(0)
+        .expect("map 0")
+        .walk(&start, &pocket, model.cost_profile(), None)
+        .expect("tiny pool walk");
+    assert!(matches!(
+        r_tiny,
+        WalkOutcome::Absent { .. } | WalkOutcome::Unknown { .. }
+    ));
+
+    // 2. A fresh roomy scope with `small_pool = 1` must escalate via `retry_large` (proving step 1
+    //    did not poison the slot cache) and then cache `proven_empty`.
+    let mut o_roomy = NavOracles::new(&cache, &model, &clock, Deadline::after(&clock, 10_000))
+        .with_pools(1, 65_535);
+    let start2 = snap_must(&mut o_roomy, &model, -260.0, -260.0);
+    let pocket2 = snap_at_z(&mut o_roomy, &model, pocket_x, pocket_y, 20.0);
+    let q_roomy = o_roomy.stats().queries_created;
+    let r_roomy = o_roomy
+        .oracle(0)
+        .expect("map 0")
+        .walk(&start2, &pocket2, model.cost_profile(), None)
+        .expect("roomy pool walk");
+    assert!(matches!(r_roomy, WalkOutcome::Absent { .. }));
+    assert!(
+        o_roomy.stats().queries_created - q_roomy > 1,
+        "tiny pool must not have cached proven_empty: delta={}",
+        o_roomy.stats().queries_created - q_roomy
+    );
+
+    // 3. Subsequent warm scope hits the cached `proven_empty` entry in 1 query.
+    let mut o_warm = NavOracles::new(&cache, &model, &clock, Deadline::after(&clock, 10_000));
+    let start3 = snap_must(&mut o_warm, &model, -260.0, -260.0);
+    let pocket3 = snap_at_z(&mut o_warm, &model, pocket_x, pocket_y, 20.0);
+    let q_warm = o_warm.stats().queries_created;
+    let r_warm = o_warm
+        .oracle(0)
+        .expect("map 0")
+        .walk(&start3, &pocket3, model.cost_profile(), None)
+        .expect("warm pool walk");
+    assert!(matches!(r_warm, WalkOutcome::Absent { .. }));
+    assert_eq!(o_warm.stats().queries_created - q_warm, 1);
 }
