@@ -274,3 +274,38 @@ fn parse_hex_key(token: &str) -> Result<Key> {
     }
     Ok(key)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_info_parses_rows_and_selects_product() {
+        let text = "Branch!STRING:0|Product!STRING:0|Build Key!HEX:16|Version!STRING:0\n\
+                    us|wowf|0102030405060708090a0b0c0d0e0f10|1.60.1.71139\n\n\
+                    eu|wow|aabbccdd|1.15.0.1\n";
+        let rows = parse_build_info(text).expect("parse build info");
+        assert_eq!(rows.len(), 2);
+        let row = select_product(&rows, "wowf").expect("select wowf");
+        assert_eq!(row.version(), "1.60.1.71139");
+        assert_eq!(row.build_key(), "0102030405060708090a0b0c0d0e0f10");
+        assert!(select_product(&rows, "missing").is_err());
+        assert!(parse_build_info("").is_err());
+    }
+
+    #[test]
+    fn build_config_and_relative_path_validate_keys() {
+        let key_hex = format!("0123{}", "00".repeat(14));
+        let cfg = parse_build_config(&format!("# comment\nroot = {key_hex}\n"))
+            .expect("parse build config");
+        assert_eq!(cfg.get_keys("root").expect("keys").len(), 1);
+        assert_eq!(cfg.first_key("root").expect("first key")[0], 0x01);
+        assert!(cfg.get_keys("encoding").is_err());
+        assert_eq!(
+            config_relative_path(&key_hex).expect("path"),
+            format!("config/01/23/{key_hex}")
+        );
+        assert!(config_relative_path("abc").is_err());
+        assert!(parse_build_config("no_equals_here\n").is_err());
+    }
+}

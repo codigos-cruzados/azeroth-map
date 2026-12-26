@@ -1,8 +1,6 @@
 [tools]
 node = "26.6.0"
 pnpm = "11.20.0"
-python = "3.12.13"
-uv = "0.12.1"
 rust = { version = "1.96.0", components = "rustfmt,clippy,llvm-tools" }
 "cargo:cargo-deny" = "0.20.2"
 "cargo:cargo-llvm-cov" = "0.6.21"
@@ -45,7 +43,10 @@ run = "docker compose exec router routerd bench"
 
 [tasks.import]
 description = "Run the importer (one-shot) to build the world pyramid from every known map"
-run = "docker compose --profile import run --rm --build importer"
+run = [
+  "node -e \"require('node:fs').mkdirSync('data/routing', { recursive: true })\"",
+  "docker compose --profile import run --rm --build importer",
+]
 
 [tasks."import:rust"]
 description = "Run the Rust importer (wowmap-import, one-shot, profile import); arguments after -- go to wowmap-import (example: mise run import:rust -- --help)"
@@ -55,11 +56,11 @@ run = [
 ]
 
 [tasks."import:route"]
-description = "Build the route files (wowmap-import route-data), then load them into Postgres (importer route-data-db)"
+description = "Build the route files (wowmap-import route-data), then load them into Postgres (wowmap-import route-data-db)"
 run = [
   "node -e \"require('node:fs').mkdirSync('data/routing', { recursive: true })\"",
   "docker compose --profile import run --rm --build wowmap-import route-data",
-  "docker compose --profile import run --rm --build importer route-data-db",
+  "docker compose --profile import run --rm --build wowmap-import route-data-db",
 ]
 
 [tasks.lint]
@@ -106,9 +107,8 @@ description = "Fast static checks for the Stop hook: types and lint only"
 depends = ["typecheck", "lint"]
 
 [tasks.test]
-description = "Run every unit test suite: the importer (pytest), the JavaScript packages and api (vitest), the Rust crates"
+description = "Run every unit test suite: the JavaScript packages and api (vitest) and the Rust crates"
 run = [
-  "uv run --project importer pytest importer/tests",
   "pnpm -r --if-present run test",
   "cargo test --workspace",
   "mise run coverage",

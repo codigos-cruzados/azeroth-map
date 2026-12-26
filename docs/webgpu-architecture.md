@@ -18,7 +18,6 @@ crates/routerd/            Rust: binary routerd (router daemon I/O, threads, HTT
 crates/impostor/          Rust: headless wgpu foliage impostor baker.
 crates/basis/             Rust: safe wrapper around the Basis Universal UASTC encoder.
 crates/cli/                Rust: binary wowmap-import (I/O, threads, logs, Postgres writes, wgpu impostor adapter).
-importer/                  Python importer (runs until each stage is retired).
 docs/                      Architecture, tech stack, performance baselines, travel routing, local URLs.
 scripts/                   Repository scripts (bundle-size, crate graph, traces, annotations).
 tools/log-viewer/          Import log viewer (unchanged).
@@ -403,7 +402,7 @@ Rules:
   channel to the writer), writes outputs through `.part` files and `rename`, and emits progress and logs. The impostor
   render is a wgpu adapter in `cli` (offscreen, headless), with the atlas layout from `bakers`.
 - **Logs:** `tracing` spans per stage and per run; `tracing-subscriber` JSON output; `tracing-opentelemetry` for trace and
-  span ids. Field names are those of the Python importer so `tools/log-viewer` works.
+  span ids. Field names follow `.claude/references/logging.md` so `tools/log-viewer` works.
 - **Parallelism:** every stage uses all cores. Progress is reported from the coordinator thread once per second at most.
 - **Read-only:** the install path is opened read-only; a test (tempdir mirror plus a read-only handle) asserts no writes.
 - **Tests:** golden tests per parser and baker with synthetic fixtures, byte-for-byte or checksum comparison; coverage
@@ -457,7 +456,7 @@ Rules:
 | Shader validation | build step (naga or Dawn)                                | every WGSL file                                                                                    | build fails on error                                       |
 | Visual regression | Playwright, reference GPU                                | map screenshots, UI panels, labels                                                                 | diff threshold per screenshot                              |
 | Performance       | `mise run bench` (Playwright, Elwynn scenario)           | FPS, main-thread task, transferred bytes, lazy-clear warnings                                      | targets in `docs/perf-validation.md` section P; fails on regression |
-| Parity (local)    | Rust against Python on real data, outside the repository | stage outputs (counts, checksums, error bounds)                                                    | summary in `docs/perf-validation.md` section D             |
+| Parity (local)    | Rust against the retired Python importer on real data, outside the repository | stage outputs (counts, checksums, error bounds) | summary in `docs/perf-validation.md` section D |
 
 Fixtures are synthetic and committed. Game data is never committed.
 
@@ -502,7 +501,7 @@ Fixtures are synthetic and committed. Game data is never committed.
 - Allow rules: `mise run *`; read-only git commands (`git status`, `git diff`, `git log`, `git show`, `git branch`); `pnpm *`; `cargo *`. Commit and push are not allowed by default.
 - Hooks:
   - `PreToolUse` (Read, Edit, Write, Bash, Glob, Grep): `.claude/hooks/guard-paths.mjs`. Exits with code 2 when the target path or a Bash command touches a forbidden path, and logs the block.
-  - `PostToolUse` (Edit, Write): `.claude/hooks/format-file.mjs`. Formats and lints the touched file by extension: TypeScript and Svelte (Prettier, ESLint), Rust (`rustfmt`), Python (ruff format). A failure is reported to the agent.
+  - `PostToolUse` (Edit, Write): `.claude/hooks/format-file.mjs`. Formats and lints the touched file by extension: TypeScript and Svelte (Prettier, ESLint) and Rust (`rustfmt`). A failure is reported to the agent.
   - `Stop`: `.claude/hooks/stop-check.mjs`. Runs `mise run check:fast`. Exits with code 2 on failure and passes the output back. Loop guard: when the hook input field `stop_hook_active` is set, the hook exits 0 without blocking.
 
 ### 20.4 Skills (`.claude/skills/{name}/SKILL.md`)

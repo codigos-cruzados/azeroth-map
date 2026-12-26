@@ -308,32 +308,67 @@ impl<S: Subscriber> Layer<S> for JsonLayer {
         let metadata = event.metadata();
         let (trace_id, span_id) = current_ids();
 
-        let mut record = Map::new();
-        record.insert("ts".to_owned(), Value::String(now_rfc3339()));
-        record.insert(
-            "level".to_owned(),
-            Value::String(level_name(*metadata.level()).to_owned()),
-        );
         let event_name = collected
             .event
             .or(collected.message)
             .unwrap_or_else(|| metadata.name().to_owned());
-        record.insert("event".to_owned(), Value::String(event_name));
-        record.insert(
-            "trace_id".to_owned(),
-            trace_id.map_or(Value::Null, Value::String),
+        let mut line = String::with_capacity(192);
+        line.push('{');
+        push_json_pair(
+            &mut line,
+            "ts",
+            &self.redact(Value::String(now_rfc3339())),
+            true,
         );
-        record.insert(
-            "span_id".to_owned(),
-            span_id.map_or(Value::Null, Value::String),
+        push_json_pair(
+            &mut line,
+            "level",
+            &self.redact(Value::String(level_name(*metadata.level()).to_owned())),
+            false,
+        );
+        push_json_pair(
+            &mut line,
+            "event",
+            &self.redact(Value::String(event_name)),
+            false,
+        );
+        push_json_pair(
+            &mut line,
+            "trace_id",
+            &self.redact(trace_id.map_or(Value::Null, Value::String)),
+            false,
+        );
+        push_json_pair(
+            &mut line,
+            "span_id",
+            &self.redact(span_id.map_or(Value::Null, Value::String)),
+            false,
         );
         for (key, value) in collected.fields {
-            record.insert(key, value);
+            push_json_pair(&mut line, &key, &self.redact(value), false);
         }
-        let redacted = self.redact(Value::Object(record));
-        let line = redacted.to_string();
+        line.push('}');
         self.write_line(&line);
     }
+}
+
+/// Appends one `"key":value` entry to a JSON object buffer in emission order.
+///
+/// # Arguments
+///
+/// * `out` - The JSON object buffer being built.
+/// * `key` - The object key name.
+/// * `value` - The already-redacted JSON value.
+/// * `is_first` - Whether this is the first entry in the object.
+fn push_json_pair(out: &mut String, key: &str, value: &Value, is_first: bool) {
+    if !is_first {
+        out.push(',');
+    }
+    let key_json = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_owned());
+    let val_json = serde_json::to_string(value).unwrap_or_else(|_| "null".to_owned());
+    out.push_str(&key_json);
+    out.push(':');
+    out.push_str(&val_json);
 }
 
 impl JsonLayer {
@@ -585,5 +620,60 @@ mod tests {
     #[test]
     fn outside_any_span_there_is_no_trace_id() {
         assert_eq!(current_trace_id(), None);
+    }
+
+    #[test]
+    fn redactions_replace_both_separator_forms_longest_first() {
+        let redactions = super::Redactions::new();
+        redactions.add(r"D:\data\client", "<WOW_ROOT>");
+        redactions.add(r"D:\data", "<DATA>");
+        let out = redactions.apply("open D:\\data\\client\\a and D:/data/client/b");
+        assert_eq!(out, "open <WOW_ROOT>\\a and <WOW_ROOT>/b");
+    }
+
+    #[test]
+    fn json_layer_emits_required_keys_in_order_and_redacts() {
+        use std::fs;
+        use std::sync::Mutex;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("wowmap_telemetry_test_{nanos}.log"));
+        let file = super::open_log_file(&path).expect("open temp log");
+        let redactions = super::Redactions::new();
+        redactions.add("/secret/path", "<ROOT>");
+        let subscriber = tracing_subscriber::registry().with(super::JsonLayer {
+            file: Mutex::new(Some(file)),
+            redactions,
+        });
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(event = "test.event", detail = "/secret/path/file");
+        });
+        let text = fs::read_to_string(&path).expect("read temp log");
+        let _ = fs::remove_file(&path);
+        let line = text.lines().next().expect("one JSON line");
+        let expected_keys = [
+            "\"ts\":",
+            "\"level\":",
+            "\"event\":",
+            "\"trace_id\":",
+            "\"span_id\":",
+            "\"detail\":",
+        ];
+        let mut last_pos = 0;
+        for needle in expected_keys {
+            let pos = line
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing key {needle} in {line}"));
+            assert!(pos >= last_pos, "key {needle} out of order in {line}");
+            last_pos = pos + needle.len();
+        }
+        let parsed: serde_json::Value = serde_json::from_str(line).expect("valid json");
+        assert_eq!(parsed["event"], "test.event");
+        assert_eq!(parsed["detail"], "<ROOT>/file");
+        assert!(!line.contains("/secret/path"));
     }
 }

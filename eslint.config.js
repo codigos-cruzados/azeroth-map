@@ -265,7 +265,6 @@ export default tseslint.config(
       "**/.stryker-tmp/**",
       "**/.svelte-kit/**",
       ".me/**",
-      "importer/**",
       "docs/**",
       "db/**",
       "tools/log-viewer/**",

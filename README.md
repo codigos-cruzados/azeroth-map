@@ -5,7 +5,7 @@ A standalone local map app (`wow-map`) for **WoW Forever**. It reads the local c
 The WebGPU renderer and its UI are in progress (`docs/webgpu-architecture.md`, `docs/travel-routing.md`). Earlier snapshots are tagged at `archive/webgl-renderer` (MapLibre/WebGL2 frontend) and `archive/sdd-specs` (superseded SDD specs).
 
 ## Requirements
-- [mise](https://mise.jdx.dev) (installs Node, pnpm, Python, uv and Rust)
+- [mise](https://mise.jdx.dev) (installs Node, pnpm and Rust)
 - Docker with Compose
 - The WoW Forever install (`_forever_`, for the importer only)
 
@@ -33,7 +33,7 @@ after the one-time certificate step in `docs/urls.md`. Other local URLs are list
 | `mise run logs` | Follows the logs of the services |
 | `mise run build` | Builds the web app (`apps/web/dist`) and the Rust importer |
 | `mise run check` | Typecheck, lint and boundary checks of the TypeScript packages and the Rust crates |
-| `mise run test` | Unit tests: importer, API, packages and crates |
+| `mise run test` | Unit tests: API, packages and crates |
 | `mise run bundle-size` | Checks the shell JavaScript against the 150 KB gzip budget (`--json` for machine output) |
 | `mise run annotations` | Prints the open review annotations from the API |
 | `mise run traces` | Queries the telemetry JSON lines in `.me/traces/` (`-- --trace <id>`, `--service`, `--level`, `--text`, `--since`) |
@@ -50,8 +50,7 @@ OpenTelemetry Collector `4317` (gRPC) and `4318` (HTTP), log viewer `5175`. Conf
 - `packages/api-client/`: `@wowmap/api-client`, the typed client for `/api` with `traceparent` propagation.
 - `api/`: Node, Hono and TypeScript. Applies `db/migrations` at startup and serves `/api/health`, `/api/maps`, `/api/layers` and `/api/annotations`.
 - `db/migrations/`: SQL migrations, applied in order by the API.
-- `crates/`: the Rust importer. `wowread` (parsers), `bakers` (transforms and encoders) and `cli` (`wowmap-import`).
-- `importer/`: the Python importer. It stays until each stage is ported to `crates/`.
+- `crates/`: the Rust importer and router workspace. `wowread` (parsers), `bakers` (transforms and encoders), `navmesh`, `routedata`, `router`, `routerd`, `impostor`, `basis` and `cli` (`wowmap-import`).
 - `docker/web/` (Caddy image for the web app) and `docker/otel-collector/` (collector configuration).
 - `docs/`: architecture, tech stack, performance baselines, travel routing design, and local URLs.
 - `scripts/`: repository scripts (annotations, bundle size, crate graph, traces).

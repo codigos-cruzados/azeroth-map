@@ -46,13 +46,13 @@ One user: the owner, on their own machine, to:
 | Router | Rust binary `routerd` (crates `router` and `routerd`, HTTP server `tiny_http` 0.12.0) in Docker (`router`) | Listens on `127.0.0.1:3103`; reads the tiles volume read-only; called only by the API |
 | Database | PostgreSQL 17 with PostGIS (`postgis/postgis:17-3.5`) | Single source for content and user data; loopback `127.0.0.1:5433` |
 | Tile files | Plain files in the volume `wowmap-tiles` | Not stored in the database |
-| Importer (legacy) | Python 3.12 with uv, `wowread` and `wowmap_import` | Read-only install access; retired stage-by-stage into `crates/` |
+| Importer | Rust Cargo workspace (`crates/`): `wowread`, `bakers`, `navmesh`, `routedata`, `impostor`, `basis`, `cli` (`wowmap-import`) | Read-only install access; replaces the retired Python importer |
 | Logging | OpenTelemetry, W3C trace context, JSON lines | Every request and step logs start, end and duration; no secrets in logs |
 | Log viewer | Node built-ins, vanilla HTML and ES modules | Reads `.me/logs`, never writes |
-| Container runtime | Docker Compose: `db`, `api`, `router`, `logs`, `importer` and `wowmap-import` (profile `import`) | Ports on loopback only |
-| Tool versions | mise: Node 26.6.0, pnpm 11.20.0, Python 3.12.13, uv 0.12.1 | Commands run as `mise run {task}` |
+| Container runtime | Docker Compose: `db`, `api`, `router`, `logs`, `importer` and `wowmap-import` (profile `import`, both running `crates/cli/Dockerfile`) | Ports on loopback only |
+| Tool versions | mise: Node 26.6.0, pnpm 11.20.0, Rust 1.96.0 | Commands run as `mise run {task}` |
 | Packages | pnpm workspace (`api`, `apps/web`, `packages/*`) | Lockfile committed |
-| Tests | pytest (importer), vitest (API, packages, web), `cargo test`, `node --test` (log viewer) | `mise run test` runs all |
+| Tests | vitest (API, packages, web), `cargo test`, `node --test` (log viewer) | `mise run test` runs all |
 | Assets | WoW Forever `_forever_` only (install, QuestieDB Forever, GatherMate2 forever, owner SavedVariables) | Other clients forbidden |
 
 ## Target stack
@@ -74,7 +74,7 @@ One user: the owner, on their own machine, to:
 | Workers | Worker pool for fetch, decode, transcode and parse | `SharedArrayBuffer` only where measured; requires COOP and COEP |
 | Importer | Rust Cargo workspace: `wowread` (pure parsers), `bakers` (pure transforms), `navmesh` (pure Recast/Detour adapter), `routedata` (pure route formats), `cli` (`wowmap-import`, I/O) | `wowread`, `bakers`, `navmesh` and `routedata` perform no I/O; rayon for every stage. The `navmesh` stage bakes `nav/v1` and `walk/v1` into `TILES_DIR` |
 | Importer impostor bake | wgpu (native), offscreen | Replaces moderngl |
-| Importer logs | `tracing` with `tracing-opentelemetry`, JSON lines | Same keys and event names as the Python importer |
+| Importer logs | `tracing` with `tracing-opentelemetry`, JSON lines | Structured event names and trace context per `.claude/references/logging.md` |
 | Rust quality | clippy pedantic (warnings as errors), rustfmt, `#![deny(missing_docs)]` | Part of `mise run check` |
 | TypeScript quality | ESLint flat config (`typescript-eslint`, `eslint-plugin-jsdoc`, boundaries); `tsc` strict; WGSL validated at build | Part of `mise run check` |
 | Serving | Caddy in Docker: HTTP/2 and HTTP/3, Brotli and Zstd, immutable caching, COOP and COEP | Address `127.0.0.1:3100` |
@@ -84,7 +84,7 @@ One user: the owner, on their own machine, to:
 
 ## Development rules
 
-- Every function, method and class has TSDoc (TypeScript), a doc comment (Rust), or a Google-style docstring (Python).
+- Every function, method and class has TSDoc (TypeScript) or a doc comment (Rust).
 - Every UI string is an i18n key with `es` and `en` in the same change. Spanish is neutral, without voseo.
 - Every code identifier, file name, log message, comment, commit and task name is in English.
 - Commits follow Conventional Commits.

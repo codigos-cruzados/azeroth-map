@@ -104,3 +104,36 @@ pub fn maid_index(x: usize, y: usize) -> Result<usize> {
     }
     Ok(y * GRID_SIZE + x)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixtures::chunk;
+
+    #[test]
+    fn maid_index_validates_bounds() {
+        assert_eq!(maid_index(0, 0).expect("origin"), 0);
+        assert_eq!(maid_index(5, 2).expect("slot"), 2 * GRID_SIZE + 5);
+        assert!(maid_index(GRID_SIZE, 0).is_err());
+        assert!(maid_index(0, GRID_SIZE).is_err());
+    }
+
+    #[test]
+    fn parse_maid_reads_entries_and_rejects_missing_or_short_chunk() {
+        let mut payload = vec![0u8; GRID_SIZE * GRID_SIZE * RECORD_LEN];
+        let idx = maid_index(3, 4).expect("index") * RECORD_LEN;
+        payload[idx..idx + 4].copy_from_slice(&1001u32.to_le_bytes());
+        payload[idx + 28..idx + 32].copy_from_slice(&2002u32.to_le_bytes());
+        let wdt = chunk("MAID", &payload);
+
+        let records = parse_maid(&wdt).expect("parse maid");
+        assert_eq!(records.len(), GRID_SIZE * GRID_SIZE);
+        assert!(records[0].is_none());
+        let slot = records[maid_index(3, 4).expect("index")].expect("populated");
+        assert_eq!(slot.root_adt, 1001);
+        assert_eq!(slot.minimap_texture, 2002);
+
+        assert!(parse_maid(&chunk("MVER", &[18, 0, 0, 0])).is_err());
+        assert!(parse_maid(&chunk("MAID", &[0u8; 32])).is_err());
+    }
+}

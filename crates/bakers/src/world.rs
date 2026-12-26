@@ -264,3 +264,115 @@ pub fn validate_layout(placements: &[Placement]) -> Result<(), EncodeError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SQUARE: Footprint = Footprint {
+        min_x: 0,
+        max_x: 9,
+        min_y: 0,
+        max_y: 9,
+    };
+
+    fn test_placement(map_id: u32, world_x: i32, world_y: i32, footprint: Footprint) -> Placement {
+        Placement {
+            map_id,
+            internal_name: "test",
+            world_x,
+            world_y,
+            footprint,
+            exclusion: Exclusion::None,
+            min_terrain_z: None,
+            mccv_void_fade: None,
+        }
+    }
+
+    #[test]
+    fn shipped_layout_is_valid_and_has_expected_baselines() {
+        validate_layout(LAYOUT).expect("shipped layout must validate");
+        assert_eq!(WORLD_SIZE_ADT, 128);
+        let ids: Vec<u32> = LAYOUT.iter().map(|entry| entry.map_id).collect();
+        assert_eq!(ids, vec![0, 1, 2991]);
+        assert_eq!(
+            placement_of(0, LAYOUT).expect("azeroth").min_terrain_z,
+            None
+        );
+        assert_eq!(
+            placement_of(1, LAYOUT).expect("kalimdor").min_terrain_z,
+            None
+        );
+        assert_eq!(
+            placement_of(2991, LAYOUT).expect("zephras").min_terrain_z,
+            Some(200.0)
+        );
+        assert!(matches!(
+            placement_of(9999, LAYOUT),
+            Err(EncodeError::Layout(_))
+        ));
+    }
+
+    #[test]
+    fn shipped_continents_leave_sea_gap_without_overlap() {
+        let kalimdor = placement_of(1, LAYOUT).expect("kalimdor").world_rect();
+        let azeroth = placement_of(0, LAYOUT).expect("azeroth").world_rect();
+        assert_eq!(kalimdor, (4, 52, 32, 87));
+        assert_eq!(azeroth, (79, 101, 38, 79));
+        assert_eq!(azeroth.0 - kalimdor.1 - 1, 26);
+    }
+
+    #[test]
+    fn world_cell_maps_inside_and_rejects_outside_without_clamping() {
+        let azeroth = placement_of(0, LAYOUT).expect("azeroth");
+        assert_eq!(world_cell(&azeroth, 23, 20).expect("min corner"), (79, 38));
+        assert_eq!(world_cell(&azeroth, 45, 61).expect("max corner"), (101, 79));
+        assert!(matches!(
+            world_cell(&azeroth, 22, 20),
+            Err(EncodeError::Layout(_))
+        ));
+        assert!(matches!(
+            world_cell(&azeroth, 46, 61),
+            Err(EncodeError::Layout(_))
+        ));
+    }
+
+    #[test]
+    fn validate_layout_rejects_duplicates_out_of_grid_and_overlaps() {
+        let overlapping = [
+            test_placement(0, 10, 10, SQUARE),
+            test_placement(1, 19, 15, SQUARE),
+        ];
+        assert!(validate_layout(&overlapping).is_err());
+
+        let touching = [
+            test_placement(0, 10, 10, SQUARE),
+            test_placement(1, 20, 10, SQUARE),
+        ];
+        validate_layout(&touching).expect("touching edges do not overlap");
+
+        assert!(validate_layout(&[test_placement(0, 120, 0, SQUARE)]).is_err());
+        assert!(validate_layout(&[test_placement(0, -1, 0, SQUARE)]).is_err());
+
+        let duplicate = [
+            test_placement(0, 0, 0, SQUARE),
+            test_placement(0, 50, 50, SQUARE),
+        ];
+        assert!(validate_layout(&duplicate).is_err());
+    }
+
+    #[test]
+    fn exclusions_match_documented_boundary_cells() {
+        assert!(!Exclusion::None.excludes(26, 56));
+        assert!(Exclusion::GillijimIsland.excludes(25, 56));
+        assert!(Exclusion::GillijimIsland.excludes(27, 57));
+        assert!(!Exclusion::GillijimIsland.excludes(28, 56));
+        assert!(Exclusion::GmIsland.excludes(0, 0));
+        assert!(Exclusion::GmIsland.excludes(2, 2));
+        assert!(!Exclusion::GmIsland.excludes(3, 0));
+        assert!(Exclusion::ZephrasVoidBorder.excludes(25, 22));
+        assert!(Exclusion::ZephrasVoidBorder.excludes(33, 29));
+        assert!(!Exclusion::ZephrasVoidBorder.excludes(27, 23));
+        assert!(!Exclusion::ZephrasVoidBorder.excludes(31, 28));
+    }
+}

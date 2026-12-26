@@ -69,7 +69,7 @@ Read `docs/` before changing architecture or public interfaces, and keep documen
 ## Project overview
 
 <!-- AGENTIC-SETUP:AUTOGEN:overview START -->
-`wow-map` is a standalone local map app for WoW Forever. Its own WebGPU engine (`packages/engine`) renders the world, a Svelte 5 UI (`apps/web`) drives it, a Hono API (`api`) serves search and annotations from PostGIS, and a Rust importer workspace (`crates/`) is replacing the Python importer (`importer`) that builds the tiles from the read-only local client. Everything runs on the owner's machine and imported game data never leaves it.
+`wow-map` is a standalone local map app for WoW Forever. Its own WebGPU engine (`packages/engine`) renders the world, a Svelte 5 UI (`apps/web`) drives it, a Hono API (`api`) serves search and annotations from PostGIS, and the Rust importer workspace (`crates/`) builds the tiles from the read-only local client (replacing the retired Python importer). Everything runs on the owner's machine and imported game data never leaves it.
 
 - **Harness**: Claude Code
 - **Host**: GitHub
@@ -141,7 +141,6 @@ Run from the repository root before pushing:
 | TypeScript: `api`, `apps/web`, `packages/engine`, `packages/api-client` | `mise run lint`, `mise run typecheck`, `mise run boundaries`; tests with `mise run test` (vitest in `api`, `apps/web`, `packages/engine`, `packages/api-client`) |
 | Web bundle: `apps/web` | `mise run bundle-size` (builds, then checks the 150 KB gzip shell budget) |
 | Rust: `crates` | `mise run rust:check`, `mise run crates:check`; tests with `mise run test` (`cargo test --workspace`) |
-| Python: `importer` | tests with `mise run test` (`uv run --project importer pytest importer/tests`) |
 
 If a check fails, fix it before pushing by default. When the developer chooses to push with a failing or skipped check, push and name that check in the PR description and final report; `--no-verify` and skip-flags stay blocked (see "Blocked actions"). Failures are subject to the **Healthy Baseline Rule** below - do not silently classify them as pre-existing.
 
@@ -181,7 +180,7 @@ Moved to `.claude/references/architecture.md`, section "Healthy Baseline Rule".
 
 ## Cross-cutting patterns
 
-- **JSON-lines logs with trace context** in `api` (pino), `apps/web`, `packages/engine`, `importer` and `crates/cli`: a constant event name, variables as snake_case fields, `trace_id` and `span_id` of the active span. Contract: `.claude/references/logging.md`.
+- **JSON-lines logs with trace context** in `api` (pino), `apps/web`, `packages/engine`, `crates/cli` and `crates/routerd`: a constant event name, variables as snake_case fields, `trace_id` and `span_id` of the active span. Contract: `.claude/references/logging.md`.
 - **`traceparent` on every `/api/` request**: `packages/api-client` sends it and `api` continues the trace.
 
 ## Agent discipline
@@ -215,12 +214,12 @@ Format: see `.claude/references/code-path-parity-format.md`. Root keeps a one-li
 - **Curated transport file**: `docs/schemas/transports.v1.schema.json`, `crates/routedata/src/curated.rs`, `crates/routedata/tests/fixtures/transports.example.json` (the field table: required, enums, bounds, patterns). Full row: `.claude/references/code-path-parity.md`.
 - **`WWLK` encoder and reader with the shared fixture**: `crates/bakers/src/walk/mod.rs`, `crates/bakers/tests/fixtures/wwlk/synthetic-v1.{wwlk,json}`, `packages/engine/src/formats/wwlk.ts`, `apps/web/scripts/bench.mjs` (`patchWwlkAddressing`). Full row: `.claude/references/code-path-parity.md`.
 - **C5 schema**: `crates/router/src/api.rs`, `packages/api-client/src/dto.ts`, `api/src/services/route-validation.ts`, `api/test/fixtures/route/*.json`, `docs/route-api.md` (request, response, error and health shapes and fixed error texts). Full row: `.claude/references/code-path-parity.md`.
-- **Route snapshot writer and reader**: `crates/routedata/src/snapshot.rs`, `crates/routedata/tests/fixtures/snapshot.example.json`, `importer/src/wowmap_import/route_data_db.py`, `crates/routerd/src/watch.rs` (snapshot format and transport generation read path). Full row: `.claude/references/code-path-parity.md`.
-- **Innkeeper conversion**: `importer/src/wowmap_import/route_data_db.py`, `importer/src/wowmap_import/coords.py` (`lng_lat_to_client_xy` and `wow_to_lng_lat` round-trip). Full row: `.claude/references/code-path-parity.md`.
+- **Route snapshot writer and reader**: `crates/routedata/src/snapshot.rs`, `crates/routedata/tests/fixtures/snapshot.example.json`, `crates/cli/src/stages/route_data_db.rs`, `crates/routerd/src/watch.rs` (snapshot format and transport generation read path). Full row: `.claude/references/code-path-parity.md`.
+- **Innkeeper conversion**: `crates/bakers/src/coords.rs` (`lng_lat_to_client_xy` and `wow_to_lng_lat` round-trip). Full row: `.claude/references/code-path-parity.md`.
 - **`routerd` and `cli` telemetry twins**: `crates/routerd/src/telemetry.rs`, `crates/cli/src/telemetry.rs` (JSON log keys, key order, trace and span ids). Full row: `.claude/references/code-path-parity.md`.
-- **Client frame**: `importer/src/wowmap_import/coords.py`, `packages/engine/src/tiles/client-frame.ts`, `packages/engine/src/tiles/__fixtures__/client-frame-v1.json` (frame F to engine plane conversion). Full row: `.claude/references/code-path-parity.md`.
-- **Display height**: `importer/src/wowmap_import/buildings.py`, `packages/engine/src/tiles/display-height.ts`, `packages/engine/src/tiles/__fixtures__/display-height-v1.json` (buildings display-height rule). Full row: `.claude/references/code-path-parity.md`.
-- **Display baseline**: `importer/src/wowmap_import/world.py`, `crates/bakers/src/world.rs`, `importer/src/wowmap_import/maps_db.py`, `importer/src/wowmap_import/dem.py`, `crates/bakers/src/dem.rs`, `importer/src/wowmap_import/buildings.py`, `importer/src/wowmap_import/foliage_import.py`, `api/src/db/maps.repository.ts`, `api/src/services/maps.service.ts`, `packages/engine/src/tiles/client-frame.ts` (per-map display baseline `display_baseline_z` / `displayBaselineZYards` parity). Full row: `.claude/references/code-path-parity.md`.
+- **Client frame**: `crates/bakers/src/coords.rs`, `packages/engine/src/tiles/client-frame.ts`, `packages/engine/src/tiles/__fixtures__/client-frame-v1.json` (frame F to engine plane conversion). Full row: `.claude/references/code-path-parity.md`.
+- **Display height**: `crates/bakers/src/buildings/mod.rs`, `crates/bakers/src/buildings/mesh.rs`, `packages/engine/src/tiles/display-height.ts`, `packages/engine/src/tiles/__fixtures__/display-height-v1.json` (buildings display-height rule). Full row: `.claude/references/code-path-parity.md`.
+- **Display baseline**: `crates/bakers/src/world.rs`, `crates/cli/src/db/maps.rs`, `crates/bakers/src/dem.rs`, `crates/cli/src/stages/dem.rs`, `crates/cli/src/stages/buildings.rs`, `crates/cli/src/stages/foliage.rs`, `crates/cli/src/stages/terrain.rs`, `api/src/db/maps.repository.ts`, `api/src/services/maps.service.ts`, `packages/engine/src/tiles/client-frame.ts` (per-map display baseline `display_baseline_z` / `displayBaselineZYards` parity). Full row: `.claude/references/code-path-parity.md`.
 - **`WHPA` v1 hierarchical graph**: `crates/navmesh/src/whpa.rs`, `crates/navmesh/src/index.rs`, `crates/cli/src/stages/navmesh/publish.rs`, `docs/webgpu-architecture.md` (binary `WHPA` v1 wire format, `hpa-{h}.whpa` index naming and generation parity). Full row: `.claude/references/code-path-parity.md`.
 
 ## Anti-degradation governance

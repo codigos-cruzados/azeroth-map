@@ -195,4 +195,74 @@ mod tests {
         }
         assert!(lng_lat_to_client_xy(999_999, 0.0, 0.0).is_err());
     }
+
+    #[test]
+    fn client_frame_fixture_matches_wow_to_world_yards() {
+        use crate::world::{Exclusion, Footprint};
+        use serde_json::Value;
+
+        let raw =
+            include_str!("../../../packages/engine/src/tiles/__fixtures__/client-frame-v1.json");
+        let fixture: Value = serde_json::from_str(raw).expect("valid client-frame fixture");
+        assert_eq!(fixture["version"].as_u64(), Some(1));
+
+        let frames = fixture["frames"].as_array().expect("frames array");
+        let layout: Vec<Placement> = frames
+            .iter()
+            .map(|frame| {
+                let fp = &frame["footprint"];
+                let baseline = frame["displayBaselineZ"].as_f64().unwrap_or(0.0);
+                Placement {
+                    map_id: u32::try_from(frame["mapId"].as_u64().expect("mapId")).expect("u32"),
+                    internal_name: "fixture",
+                    world_x: i32::try_from(frame["worldX"].as_i64().expect("worldX")).expect("i32"),
+                    world_y: i32::try_from(frame["worldY"].as_i64().expect("worldY")).expect("i32"),
+                    footprint: Footprint {
+                        min_x: i32::try_from(fp["minX"].as_i64().expect("minX")).expect("i32"),
+                        max_x: i32::try_from(fp["maxX"].as_i64().expect("maxX")).expect("i32"),
+                        min_y: i32::try_from(fp["minY"].as_i64().expect("minY")).expect("i32"),
+                        max_y: i32::try_from(fp["maxY"].as_i64().expect("maxY")).expect("i32"),
+                    },
+                    exclusion: Exclusion::None,
+                    min_terrain_z: Some(baseline),
+                    mccv_void_fade: None,
+                }
+            })
+            .collect();
+
+        let vectors = fixture["toEngine"].as_array().expect("toEngine array");
+        assert!(!vectors.is_empty());
+        for vector in vectors {
+            let map_id = u32::try_from(vector["mapId"].as_u64().expect("mapId")).expect("u32");
+            let placement = layout
+                .iter()
+                .find(|entry| entry.map_id == map_id)
+                .expect("fixture placement");
+            let x = vector["x"].as_f64().expect("x");
+            let y = vector["y"].as_f64().expect("y");
+            let expected_x = vector["engineX"].as_f64().expect("engineX");
+            let expected_y = vector["engineY"].as_f64().expect("engineY");
+            let (actual_x, actual_y) = wow_to_world_yards(placement, x, y);
+            assert!(
+                (actual_x - expected_x).abs() < 1e-6,
+                "map {map_id} x: {actual_x} vs {expected_x}"
+            );
+            assert!(
+                (actual_y - expected_y).abs() < 1e-6,
+                "map {map_id} y: {actual_y} vs {expected_y}"
+            );
+        }
+    }
+
+    #[test]
+    fn world_uv_lng_lat_and_world_yards_round_trip() {
+        let samples = [(0.05, 0.2), (0.5, 0.5), (0.95, 0.8), (0.25, 0.75)];
+        let extent = f64::from(WORLD_SIZE_ADT) * ADT_SIZE_YARDS;
+        for (u, v) in samples {
+            let (lng, lat) = world_uv_to_lng_lat(u, v);
+            let (wx, wy) = lng_lat_to_world_yards(lng, lat);
+            assert!((wx - u * extent).abs() < 1e-6);
+            assert!((wy - v * extent).abs() < 1e-6);
+        }
+    }
 }

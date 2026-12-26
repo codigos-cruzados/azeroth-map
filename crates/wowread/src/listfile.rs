@@ -110,3 +110,31 @@ impl Listfile {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_filters_normalizes_case_and_skips_malformed_lines() {
+        let raw = b"10;World/Maps/Azeroth/Azeroth.wdt\r\n\
+                    badline\n\
+                    abc;world/skip.wdt\n\
+                    20;\n\
+                    30;World/Maps/Kalimdor/Kalimdor.wdt\n";
+        let list = Listfile::parse(raw, |lowered| lowered.starts_with("world/maps/azeroth/"));
+        assert_eq!(list.len(), 1);
+        assert!(!list.is_empty());
+        assert_eq!(list.fdid_of("WORLD/MAPS/AZEROTH/AZEROTH.WDT"), Some(10));
+        assert_eq!(list.fdid_of("world/maps/kalimdor/kalimdor.wdt"), None);
+        let entries: Vec<(&str, u32)> = list.entries().collect();
+        assert_eq!(entries, vec![("world/maps/azeroth/azeroth.wdt", 10)]);
+        let wanted = HashSet::from([10_u32, 99]);
+        let resolved = list.paths_of(&wanted);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(
+            resolved.get(&10).map(String::as_str),
+            Some("world/maps/azeroth/azeroth.wdt")
+        );
+    }
+}
