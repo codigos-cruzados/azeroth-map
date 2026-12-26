@@ -109,6 +109,11 @@ fn dispatch(command: &Command, redactions: &Redactions) -> Result<(), CliError> 
     match command {
         Command::Terrain(scope) => run_map_scope(scope, redactions, stages::terrain::run_map),
         Command::Liquids(scope) => run_map_scope(scope, redactions, run_liquids_map),
+        Command::Maelstrom(_) => {
+            let settings = Settings::from_env(false)?;
+            register_redactions(&settings, redactions);
+            stages::maelstrom::run_maelstrom(&settings).map(|_| ())
+        }
         Command::Dem(scope) => run_map_scope(scope, redactions, run_dem_map),
         Command::Buildings(scope) => run_map_scope(scope, redactions, run_buildings_map),
         Command::BuildingsChunks(_) => run_buildings_chunks_command(redactions),
@@ -302,6 +307,7 @@ fn step_name(command: &Command) -> &'static str {
     match command {
         Command::Terrain(_) => "import.terrain",
         Command::Liquids(_) => "import.liquids",
+        Command::Maelstrom(_) => "import.maelstrom",
         Command::Dem(_) => "import.dem",
         Command::Buildings(_) => "import.buildings",
         Command::BuildingsChunks(_) => "import.buildings_chunks",
@@ -334,6 +340,7 @@ fn log_file_of(command: &Command) -> Option<&Path> {
         | Command::Dem(scope)
         | Command::Buildings(scope) => scope.log_file.as_deref(),
         Command::BuildingsChunks(args) => args.log_file.as_deref(),
+        Command::Maelstrom(args) => args.log_file.as_deref(),
         Command::Foliage(scope) => scope.scope.log_file.as_deref(),
         Command::FoliageLod0(args) => args.log_file.as_deref(),
         Command::FoliageRepack(scope) => scope.log_file.as_deref(),

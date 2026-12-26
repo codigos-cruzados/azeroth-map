@@ -14,6 +14,7 @@ import {
   effectiveWaterTime,
   evaluateWaterActivity,
   invertMatrix4,
+  isMaelstromVisible,
   packWaterUniform,
 } from "./planner.js";
 
@@ -166,6 +167,31 @@ describe("invertMatrix4 & packWaterUniform", () => {
     expect(packed[27]).toBe(2048);
     expect(packed[28]).toBeGreaterThan(0);
     expect(packed[29]).toBe(CONTINENT_OUTLINE_MAX_ZOOM);
+    expect(packed[30]).toBe(0);
+    expect(packed[31]).toBe(0);
+
+    const textured = packWaterUniform(
+      {
+        viewProjection: vp,
+        originX: camera.state.centerX,
+        originY: camera.state.centerY,
+        zoom: 4.5,
+        timeSeconds: 9.25,
+        animated: true,
+        reducedMotion: false,
+        calm: false,
+        hasCoast: true,
+        liquidsTexSize: 2048,
+        hasMaelstromTex: true,
+        maelstromCenter: MAELSTROM_CENTER_ADT,
+        maelstromRadius: MAELSTROM_RADIUS_ADT,
+      },
+      out,
+      invScratch,
+    );
+    expect(textured[26]).toBe(0);
+    expect(textured[30]).toBe(8.5);
+    expect(textured[31]).toBe(0);
 
     // Non-finite origin or undersized output throws RangeError.
     expect(() =>
@@ -203,5 +229,98 @@ describe("invertMatrix4 & packWaterUniform", () => {
         new Float32Array(10),
       ),
     ).toThrow(RangeError);
+  });
+});
+
+describe("isMaelstromVisible", () => {
+  it("returns true when centered on the Maelstrom and false when zoomed far away or radius is non-positive", () => {
+    const yardsPerAdt = WORLD_EXTENT_YARDS / WORLD_CELLS_PER_AXIS;
+    const maelstromCam = createCamera({
+      viewport: { widthPx: 1280, heightPx: 720 },
+      initial: {
+        centerX: MAELSTROM_CENTER_ADT[0] * yardsPerAdt,
+        centerY: MAELSTROM_CENTER_ADT[1] * yardsPerAdt,
+        zoom: 4,
+        bearingDeg: 0,
+        pitchDeg: 0,
+      },
+      now: () => 0,
+      durationSec: (ms) => ms / 1000,
+      wake: () => undefined,
+    });
+    const maelstromVp = maelstromCam.relativeMatrix(maelstromCam.state.centerX, maelstromCam.state.centerY);
+    expect(
+      isMaelstromVisible(
+        maelstromVp,
+        maelstromCam.state.centerX,
+        maelstromCam.state.centerY,
+        MAELSTROM_CENTER_ADT,
+        MAELSTROM_RADIUS_ADT,
+      ),
+    ).toBe(true);
+    expect(
+      isMaelstromVisible(maelstromVp, maelstromCam.state.centerX, maelstromCam.state.centerY, MAELSTROM_CENTER_ADT, 0),
+    ).toBe(false);
+    expect(
+      isMaelstromVisible(maelstromVp, maelstromCam.state.centerX, maelstromCam.state.centerY, MAELSTROM_CENTER_ADT, -5),
+    ).toBe(false);
+    expect(
+      isMaelstromVisible(
+        maelstromVp,
+        maelstromCam.state.centerX,
+        maelstromCam.state.centerY,
+        MAELSTROM_CENTER_ADT,
+        Number.NaN,
+      ),
+    ).toBe(false);
+
+    const elwynnCam = createCamera({
+      viewport: { widthPx: 1280, heightPx: 720 },
+      initial: {
+        centerX: 89 * yardsPerAdt,
+        centerY: 69.5 * yardsPerAdt,
+        zoom: 8,
+        bearingDeg: 0,
+        pitchDeg: 50,
+      },
+      now: () => 0,
+      durationSec: (ms) => ms / 1000,
+      wake: () => undefined,
+    });
+    const elwynnVp = elwynnCam.relativeMatrix(elwynnCam.state.centerX, elwynnCam.state.centerY);
+    expect(
+      isMaelstromVisible(
+        elwynnVp,
+        elwynnCam.state.centerX,
+        elwynnCam.state.centerY,
+        MAELSTROM_CENTER_ADT,
+        MAELSTROM_RADIUS_ADT,
+      ),
+    ).toBe(false);
+
+    // Partial overlap: camera east of the Maelstrom edge straddles x = 74.0 while all 4 bounding corners lie outside.
+    const straddleCam = createCamera({
+      viewport: { widthPx: 1280, heightPx: 720 },
+      initial: {
+        centerX: (MAELSTROM_CENTER_ADT[0] + MAELSTROM_RADIUS_ADT + 1.0) * yardsPerAdt,
+        centerY: MAELSTROM_CENTER_ADT[1] * yardsPerAdt,
+        zoom: 6,
+        bearingDeg: 0,
+        pitchDeg: 0,
+      },
+      now: () => 0,
+      durationSec: (ms) => ms / 1000,
+      wake: () => undefined,
+    });
+    const straddleVp = straddleCam.relativeMatrix(straddleCam.state.centerX, straddleCam.state.centerY);
+    expect(
+      isMaelstromVisible(
+        straddleVp,
+        straddleCam.state.centerX,
+        straddleCam.state.centerY,
+        MAELSTROM_CENTER_ADT,
+        MAELSTROM_RADIUS_ADT,
+      ),
+    ).toBe(true);
   });
 });

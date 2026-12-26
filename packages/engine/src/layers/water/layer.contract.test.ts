@@ -4,10 +4,16 @@ import { createCamera } from "../../camera/index.js";
 import { AnimationRegistry } from "../../clock/animation-registry.js";
 import { EngineClock } from "../../clock/engine-clock.js";
 import type { FrameBudgetView } from "../../core/budgets.js";
+import { EngineError } from "../../core/errors.js";
 import type { FrameInfo, LayerContext, LayerPassContext, PassPhase } from "../../core/layer.js";
 import type { Logger } from "../../core/logger.js";
 import type { BufferDescriptor, BufferPool, TextureDescriptor, TexturePool } from "../../core/resources.js";
-import type { ScheduleRequest, Scheduler } from "../../core/scheduler.js";
+import {
+  PRIORITY_BAND_BUILDINGS_TEX,
+  schedulerPriority,
+  type ScheduleRequest,
+  type Scheduler,
+} from "../../core/scheduler.js";
 import { WCST_HEADER_BYTES, WCST_MAGIC, WCST_VERSION } from "../../formats/coast.js";
 import { createRegistry } from "../../resources/registry.js";
 import { createUploadQueue } from "../../resources/upload-queue.js";
@@ -16,8 +22,10 @@ import { createTilePlanner } from "../../tiles/index.js";
 import {
   COAST_SAMPLER_DESCRIPTOR,
   LIQUIDS_SAMPLER_DESCRIPTOR,
+  MAELSTROM_SAMPLER_DESCRIPTOR,
   WATER_COAST_TEXTURE_ID,
   WATER_LIQUIDS_TEXTURE_ID,
+  WATER_MAELSTROM_TEXTURE_ID,
   WATER_UNIFORM_BUFFER_ID,
 } from "./adapter.js";
 import { createWaterLayer } from "./layer.js";
@@ -283,8 +291,14 @@ function createTestContext(rig: ReturnType<typeof createFakeGpu>, scheduler: Sch
 interface TestFrameOptions {
   /** Scaled engine time in seconds. */
   readonly timeSeconds?: number;
+  /** Camera centre X in yards. */
+  readonly centerX?: number;
+  /** Camera centre Y in yards. */
+  readonly centerY?: number;
   /** Camera zoom level. */
   readonly zoom?: number;
+  /** Camera pitch in degrees. */
+  readonly pitchDeg?: number;
   /** Whether reduced motion is active. */
   readonly reducedMotion?: boolean;
 }
@@ -292,7 +306,7 @@ interface TestFrameOptions {
 /**
  * Builds a minimal {@link FrameInfo} for contract tests.
  *
- * @param options - Optional time, zoom, and reducedMotion overrides.
+ * @param options - Optional time, position, zoom, pitch, and reducedMotion overrides.
  * @returns FrameInfo and FrameBudgetView.
  */
 function createTestFrame(options: TestFrameOptions = {}): {
@@ -302,7 +316,13 @@ function createTestFrame(options: TestFrameOptions = {}): {
   const timeSeconds = options.timeSeconds ?? 3.5;
   const camera = createCamera({
     viewport: { widthPx: 1280, heightPx: 720 },
-    initial: { centerX: 34133, centerY: 34133, zoom: options.zoom ?? 4, bearingDeg: 0, pitchDeg: 0 },
+    initial: {
+      centerX: options.centerX ?? 34133,
+      centerY: options.centerY ?? 34133,
+      zoom: options.zoom ?? 4,
+      bearingDeg: 0,
+      pitchDeg: options.pitchDeg ?? 0,
+    },
     now: () => timeSeconds,
     durationSec: (ms) => ms / 1000,
     wake: () => undefined,
@@ -409,17 +429,19 @@ describe("WaterLayer contract", () => {
 
     await layer.init(ctx);
 
-    // Registry holds uniform buffer + both 1x1 stand-in textures.
+    // Registry holds uniform buffer and only liquids + coast 1x1 stand-ins (maelstrom allocates lazily).
     expect(registry.get(WATER_UNIFORM_BUFFER_ID)?.bytes).toBe(128);
     expect(registry.get(WATER_LIQUIDS_TEXTURE_ID)?.bytes).toBe(4);
     expect(registry.get(WATER_COAST_TEXTURE_ID)?.bytes).toBe(1);
+    expect(registry.get(WATER_MAELSTROM_TEXTURE_ID)).toBeUndefined();
 
-    // Both 1x1 stand-in textures initialized immediately via writeTexture (0 lazy-clear warnings).
+    // Only liquids and coast stand-ins initialized immediately via writeTexture (0 lazy-clear warnings).
     expect(rig.writeTexture).toHaveBeenCalledTimes(2);
     const coastStandInBuffer = rig.writeTexture.mock.calls[1]?.[1] as ArrayBuffer;
     expect(new Uint8Array(coastStandInBuffer)[0]).toBe(255);
 
-    // Opaque backdrop pipeline has no blend state on the color target.
+    // Only the opaque backdrop pipeline is created on init (no blend state, 5-entry layout, 2 samplers).
+    expect(rig.pipelines).toHaveLength(1);
     const waterTargets = Array.from(rig.pipelines[0]?.fragment?.targets ?? []);
     expect(waterTargets[0]?.blend).toBeUndefined();
 
@@ -427,17 +449,24 @@ describe("WaterLayer contract", () => {
     expect(rig.samplers).toEqual([LIQUIDS_SAMPLER_DESCRIPTOR, COAST_SAMPLER_DESCRIPTOR]);
     const layoutEntries = rig.bindGroupLayouts[0]?.entries ?? [];
     const entriesArray = Array.from(layoutEntries);
+    expect(entriesArray).toHaveLength(5);
     expect(entriesArray[1]?.sampler?.type).toBe("non-filtering");
     expect(entriesArray[3]?.sampler?.type).toBe("filtering");
 
-    // liquids.png requested through scheduler with kind: "png-terrain", followed by 0/0/0.webp coast fallback.
-    expect(requests).toHaveLength(2);
+    // liquids.png and maelstrom.png requested through scheduler, followed by 0/0/0.webp coast fallback.
+    expect(requests).toHaveLength(3);
     expect(requests[0]?.job).toEqual({
       kind: "png-terrain",
       url: "/tiles/world/liquids.png",
       version: 42,
     });
     expect(requests[1]?.job).toEqual({
+      kind: "png-terrain",
+      url: "/tiles/world/maelstrom.png",
+      version: 42,
+    });
+    expect(requests[1]?.priority).toBe(schedulerPriority(PRIORITY_BAND_BUILDINGS_TEX, 0));
+    expect(requests[2]?.job).toEqual({
       kind: "webp",
       output: "rgba8",
       url: "/tiles/world/0/0/0.webp",
@@ -448,6 +477,7 @@ describe("WaterLayer contract", () => {
     expect(registry.get(WATER_UNIFORM_BUFFER_ID)).toBeUndefined();
     expect(registry.get(WATER_LIQUIDS_TEXTURE_ID)).toBeUndefined();
     expect(registry.get(WATER_COAST_TEXTURE_ID)).toBeUndefined();
+    expect(registry.get(WATER_MAELSTROM_TEXTURE_ID)).toBeUndefined();
   });
 
   it("writes uniforms directly via queue.writeBuffer (never uploads) and enforces strict idle & reducedMotion rules", async () => {
@@ -546,8 +576,8 @@ describe("WaterLayer contract", () => {
     // Flush coastLoader microtask -> triggers fallback request for 0/0/0.webp.
     await Promise.resolve();
 
-    expect(requests).toHaveLength(2);
-    expect(requests[1]?.job).toEqual({
+    expect(requests).toHaveLength(3);
+    expect(requests[2]?.job).toEqual({
       kind: "webp",
       output: "rgba8",
       url: "/tiles/world/0/0/0.webp",
@@ -557,7 +587,7 @@ describe("WaterLayer contract", () => {
     const maskData = new Uint8Array(4 * 4 * 4);
     // Mark top-left pixel as opaque land (alpha = 255 >= 96); rest are transparent ocean.
     maskData[3] = 255;
-    requests[1]?.onResult({ ok: true, payload: { width: 4, height: 4, data: maskData }, durationMs: 1 });
+    requests[2]?.onResult({ ok: true, payload: { width: 4, height: 4, data: maskData }, durationMs: 1 });
 
     drainAllUploads();
     expect(registry.get(WATER_COAST_TEXTURE_ID)?.bytes).toBe(16);
@@ -582,10 +612,208 @@ describe("WaterLayer contract", () => {
     await layer.init(ctx);
     await Promise.resolve();
 
-    expect(requests).toHaveLength(2);
-    requests[1]?.onResult({ ok: true, payload: null, durationMs: 1 });
+    expect(requests).toHaveLength(3);
+    requests[2]?.onResult({ ok: true, payload: null, durationMs: 1 });
     drainAllUploads();
     expect(registry.get(WATER_COAST_TEXTURE_ID)?.bytes).toBe(1);
+
+    layer.dispose();
+  });
+
+  it("lazily creates the alpha-blended Maelstrom pipeline on upload and culls draws when off-screen", async () => {
+    const rig = createFakeGpu();
+    const { scheduler, requests } = createFakeScheduler();
+    const requestFrame = vi.fn();
+    const { ctx, registry, drainAllUploads } = createTestContext(rig, scheduler, requestFrame);
+
+    const layer = createWaterLayer({
+      assetVersion: 15,
+      coastLoader: () => Promise.resolve(null),
+    });
+    await layer.init(ctx);
+    await Promise.resolve();
+    expect(rig.pipelines).toHaveLength(1);
+
+    const maelstromPixels = new Uint8Array(4 * 4 * 4);
+    requests[1]?.onResult({ ok: true, payload: { width: 4, height: 4, data: maelstromPixels }, durationMs: 1 });
+    drainAllUploads();
+
+    expect(registry.get(WATER_MAELSTROM_TEXTURE_ID)?.bytes).toBe(64);
+    expect(rig.pipelines).toHaveLength(2);
+    expect(rig.samplers).toEqual([LIQUIDS_SAMPLER_DESCRIPTOR, COAST_SAMPLER_DESCRIPTOR, MAELSTROM_SAMPLER_DESCRIPTOR]);
+    const overlayTargets = Array.from(rig.pipelines[1]?.fragment?.targets ?? []);
+    expect(overlayTargets[0]?.blend).toEqual({
+      color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+      alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
+    });
+    expect(requestFrame).toHaveBeenCalled();
+
+    // Camera over Maelstrom: uniform disables procedural fallback (slot 26 = 0), sets overlay radius (slot 30 = 8.5),
+    // and encodes both backdrop and Maelstrom overlay draws.
+    const nearMaelstrom = createTestFrame({
+      timeSeconds: 2.0,
+      centerX: 65.5 * (1600 / 3),
+      centerY: 63.0 * (1600 / 3),
+      zoom: 4,
+    });
+    layer.update(nearMaelstrom.frame, nearMaelstrom.budget);
+    const uniformBytes = rig.writeBuffer.mock.calls[0]?.[2] as ArrayBuffer;
+    const uniformFloats = new Float32Array(uniformBytes);
+    expect(uniformFloats[26]).toBe(0);
+    expect(uniformFloats[30]).toBe(8.5);
+
+    const visiblePass = createPassContext("opaque");
+    layer.encode(visiblePass.pass, nearMaelstrom.frame);
+    expect(visiblePass.draw).toHaveBeenCalledTimes(2);
+
+    // Camera zoomed into Elwynn Forest: overlay draw is frustum-culled (1 draw only).
+    const elwynn = createTestFrame({
+      timeSeconds: 2.5,
+      centerX: 89 * (1600 / 3),
+      centerY: 69.5 * (1600 / 3),
+      zoom: 8,
+      pitchDeg: 50,
+    });
+    layer.update(elwynn.frame, elwynn.budget);
+    const culledPass = createPassContext("opaque");
+    layer.encode(culledPass.pass, elwynn.frame);
+    expect(culledPass.draw).toHaveBeenCalledTimes(1);
+
+    layer.dispose();
+    expect(registry.get(WATER_MAELSTROM_TEXTURE_ID)).toBeUndefined();
+  });
+
+  it("never creates the Maelstrom pipeline or texture when maelstrom.png is missing", async () => {
+    const rig = createFakeGpu();
+    const { scheduler, requests } = createFakeScheduler();
+    const requestFrame = vi.fn();
+    const { ctx, registry, drainAllUploads } = createTestContext(rig, scheduler, requestFrame);
+
+    const layer = createWaterLayer({
+      assetVersion: 17,
+      coastLoader: () => Promise.resolve(null),
+    });
+    await layer.init(ctx);
+    await Promise.resolve();
+
+    requests[1]?.onResult({ ok: true, payload: null, durationMs: 1 });
+    drainAllUploads();
+    expect(registry.get(WATER_MAELSTROM_TEXTURE_ID)).toBeUndefined();
+    expect(rig.pipelines).toHaveLength(1);
+
+    const { frame, budget } = createTestFrame({ timeSeconds: 2.0 });
+    layer.update(frame, budget);
+    const uniformBytes = rig.writeBuffer.mock.calls[0]?.[2] as ArrayBuffer;
+    const uniformFloats = new Float32Array(uniformBytes);
+    expect(uniformFloats[26]).toBe(8.5);
+    expect(uniformFloats[30]).toBe(0);
+
+    const opaquePass = createPassContext("opaque");
+    layer.encode(opaquePass.pass, frame);
+    expect(opaquePass.draw).toHaveBeenCalledTimes(1);
+
+    layer.dispose();
+  });
+
+  it("falls back to procedural vortex when water/maelstrom is evicted or rejected by VRAM budget", async () => {
+    const rig = createFakeGpu();
+    const { scheduler, requests } = createFakeScheduler();
+    const requestFrame = vi.fn();
+    const { ctx, registry, drainAllUploads } = createTestContext(rig, scheduler, requestFrame);
+
+    const layer = createWaterLayer({
+      assetVersion: 19,
+      coastLoader: () => Promise.resolve(null),
+    });
+    await layer.init(ctx);
+    await Promise.resolve();
+
+    // First verify VRAM budget rejection leaves the overlay unallocated and uncompiled.
+    const registerSpy = vi.spyOn(registry, "register").mockReturnValueOnce(false);
+    const maelstromPixels = new Uint8Array(4 * 4 * 4);
+    requests[1]?.onResult({ ok: true, payload: { width: 4, height: 4, data: maelstromPixels }, durationMs: 1 });
+    drainAllUploads();
+    registerSpy.mockRestore();
+
+    expect(registry.get(WATER_MAELSTROM_TEXTURE_ID)).toBeUndefined();
+    expect(rig.pipelines).toHaveLength(1);
+
+    const nearMaelstrom = createTestFrame({
+      timeSeconds: 2.0,
+      centerX: 65.5 * (1600 / 3),
+      centerY: 63.0 * (1600 / 3),
+      zoom: 4,
+    });
+    layer.update(nearMaelstrom.frame, nearMaelstrom.budget);
+    const rejectedFloats = new Float32Array(rig.writeBuffer.mock.calls[0]?.[2] as ArrayBuffer);
+    expect(rejectedFloats[26]).toBe(8.5);
+    expect(rejectedFloats[30]).toBe(0);
+
+    // Upload succeeds, enabling the overlay; then simulate VRAM eviction of water/maelstrom.
+    requests[1]?.onResult({ ok: true, payload: { width: 4, height: 4, data: maelstromPixels }, durationMs: 1 });
+    drainAllUploads();
+    expect(registry.get(WATER_MAELSTROM_TEXTURE_ID)?.bytes).toBe(64);
+    expect(rig.pipelines).toHaveLength(2);
+
+    layer.update(nearMaelstrom.frame, nearMaelstrom.budget);
+    const activePass = createPassContext("opaque");
+    layer.encode(activePass.pass, nearMaelstrom.frame);
+    expect(activePass.draw).toHaveBeenCalledTimes(2);
+
+    ctx.textures.release(WATER_MAELSTROM_TEXTURE_ID);
+    registry.remove(WATER_MAELSTROM_TEXTURE_ID);
+
+    layer.update(nearMaelstrom.frame, nearMaelstrom.budget);
+    const evictedFloats = new Float32Array(rig.writeBuffer.mock.calls[2]?.[2] as ArrayBuffer);
+    expect(evictedFloats[26]).toBe(8.5);
+    expect(evictedFloats[30]).toBe(0);
+
+    const fallbackPass = createPassContext("opaque");
+    layer.encode(fallbackPass.pass, nearMaelstrom.frame);
+    expect(fallbackPass.draw).toHaveBeenCalledTimes(1);
+
+    layer.dispose();
+  });
+
+  it("keeps procedural fallback when maelstrom.png decode fails or returns an invalid payload shape", async () => {
+    const rig = createFakeGpu();
+    const { scheduler, requests } = createFakeScheduler();
+    const requestFrame = vi.fn();
+    const { ctx, registry, drainAllUploads } = createTestContext(rig, scheduler, requestFrame);
+
+    const layer = createWaterLayer({
+      assetVersion: 21,
+      coastLoader: () => Promise.resolve(null),
+    });
+    await layer.init(ctx);
+    await Promise.resolve();
+
+    requests[1]?.onResult({ ok: false, error: new EngineError("worker-failed", "decode failed") });
+    requests[1]?.onResult({
+      ok: true,
+      payload: { width: 4, height: 4, data: new Uint8Array(12) },
+      durationMs: 1,
+    });
+    requests[1]?.onResult({ ok: true, payload: "invalid-shape", durationMs: 1 });
+    drainAllUploads();
+
+    expect(registry.get(WATER_MAELSTROM_TEXTURE_ID)).toBeUndefined();
+    expect(rig.pipelines).toHaveLength(1);
+
+    const { frame, budget } = createTestFrame({
+      timeSeconds: 2.0,
+      centerX: 65.5 * (1600 / 3),
+      centerY: 63.0 * (1600 / 3),
+      zoom: 4,
+    });
+    layer.update(frame, budget);
+    const uniformFloats = new Float32Array(rig.writeBuffer.mock.calls[0]?.[2] as ArrayBuffer);
+    expect(uniformFloats[26]).toBe(8.5);
+    expect(uniformFloats[30]).toBe(0);
+
+    const opaquePass = createPassContext("opaque");
+    layer.encode(opaquePass.pass, frame);
+    expect(opaquePass.draw).toHaveBeenCalledTimes(1);
 
     layer.dispose();
   });

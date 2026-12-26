@@ -10,6 +10,7 @@
 //! - `dem`: Terrain-RGB elevation tiles (`z0..z7`) of the DEM pyramid;
 //! - `foliage`: `WTI1` instance tiles, `WMSH` near-camera meshes, impostor repack, impostor math and vertex AO;
 //! - `liquid`: liquid classification, transparency masks, downhill flow and the RGB world liquid map;
+//! - `maelstrom`: opaque RGB8 whirlpool texture packer for `world/maelstrom.png`;
 //! - `points`: flight, transport and QuestieDB service points;
 //! - `navsource`: the navmesh collision source of one collision gather (solid triangles, liquid surfaces, area paints and off-mesh links);
 //! - `navcheck`: pure raw-collision checks of a navmesh path (wall hits and cliff drops);
@@ -65,6 +66,7 @@ pub mod error;
 pub mod foliage;
 pub mod ktx2;
 pub mod liquid;
+pub mod maelstrom;
 pub mod meshopt;
 pub mod navcheck;
 pub mod navsource;

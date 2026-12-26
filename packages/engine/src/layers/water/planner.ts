@@ -51,6 +51,12 @@ export interface WaterUniformInput {
   readonly hasCoast: boolean;
   /** Width of the currently bound `liquids` texture in texels. */
   readonly liquidsTexSize: number;
+  /**
+   * Whether a baked Maelstrom whirlpool texture has been uploaded. When `true` and `maelstromRadius > 0`,
+   * `maelstrom.z` is set to `0` to suppress the flat procedural fallback in `water.wgsl` and `outline.z` carries the
+   * active overlay radius for `maelstrom.wgsl`.
+   */
+  readonly hasMaelstromTex?: boolean;
   /** World-cell `[x, y]` centre of The Maelstrom in ADT units. */
   readonly maelstromCenter: readonly [number, number];
   /** Radius of The Maelstrom in ADT units. */
@@ -273,15 +279,95 @@ export function packWaterUniform(
   data[22] = input.zoom;
   data[23] = input.hasCoast ? 1.0 : 0.0;
 
+  const useMaelstromTex = input.hasMaelstromTex === true && input.maelstromRadius > 0;
   data[24] = input.maelstromCenter[0];
   data[25] = input.maelstromCenter[1];
-  data[26] = input.maelstromRadius;
+  data[26] = useMaelstromTex ? 0 : input.maelstromRadius;
   data[27] = Math.max(1, input.liquidsTexSize);
 
   data[28] = continentOutlineStrength(input.zoom);
   data[29] = CONTINENT_OUTLINE_MAX_ZOOM;
-  data[30] = 0;
+  data[30] = useMaelstromTex ? input.maelstromRadius : 0;
   data[31] = 0;
 
   return data;
+}
+
+/**
+ * Tests conservatively whether the Maelstrom bounding square `[cx ± r, cy ± r]` on `z = 0` intersects the camera
+ * frustum using zero heap allocations.
+ *
+ * @param viewProjection - Column-major 4x4 RTC view-projection matrix relative to `(originX, originY)`.
+ * @param originX - Camera origin X in world yards.
+ * @param originY - Camera origin Y in world yards.
+ * @param centerAdt - Maelstrom `[x, y]` centre in ADT cells.
+ * @param radiusAdt - Maelstrom radius in ADT cells.
+ * @returns `true` when the bounding square may be visible; `false` when wholly outside any clip plane or invalid.
+ */
+export function isMaelstromVisible(
+  viewProjection: ArrayLike<number>,
+  originX: number,
+  originY: number,
+  centerAdt: readonly [number, number],
+  radiusAdt: number,
+): boolean {
+  const hasValidParams =
+    viewProjection.length >= 16 &&
+    Number.isFinite(radiusAdt) &&
+    radiusAdt > 0 &&
+    Number.isFinite(centerAdt[0]) &&
+    Number.isFinite(centerAdt[1]) &&
+    Number.isFinite(originX) &&
+    Number.isFinite(originY);
+  if (!hasValidParams) {
+    return false;
+  }
+
+  const yardsPerAdt = WORLD_EXTENT_YARDS / WORLD_CELLS_PER_AXIS;
+  const minX = (centerAdt[0] - radiusAdt) * yardsPerAdt - originX;
+  const maxX = (centerAdt[0] + radiusAdt) * yardsPerAdt - originX;
+  const minY = (centerAdt[1] - radiusAdt) * yardsPerAdt - originY;
+  const maxY = (centerAdt[1] + radiusAdt) * yardsPerAdt - originY;
+
+  const m0 = at(viewProjection, 0);
+  const m1 = at(viewProjection, 1);
+  const m3 = at(viewProjection, 3);
+  const m4 = at(viewProjection, 4);
+  const m5 = at(viewProjection, 5);
+  const m7 = at(viewProjection, 7);
+  const m12 = at(viewProjection, 12);
+  const m13 = at(viewProjection, 13);
+  const m15 = at(viewProjection, 15);
+
+  let outLeft = 0;
+  let outRight = 0;
+  let outBottom = 0;
+  let outTop = 0;
+  let outBehind = 0;
+
+  for (let i = 0; i < 4; i += 1) {
+    const x = (i & 1) === 0 ? minX : maxX;
+    const y = (i & 2) === 0 ? minY : maxY;
+    const cx = m0 * x + m4 * y + m12;
+    const cy = m1 * x + m5 * y + m13;
+    const cw = m3 * x + m7 * y + m15;
+    if (cw <= 0) {
+      outBehind += 1;
+    }
+    if (cx + cw < 0) {
+      outLeft += 1;
+    }
+    if (cw - cx < 0) {
+      outRight += 1;
+    }
+    if (cy + cw < 0) {
+      outBottom += 1;
+    }
+    if (cw - cy < 0) {
+      outTop += 1;
+    }
+  }
+
+  const fullyOutside = outBehind === 4 || outLeft === 4 || outRight === 4 || outBottom === 4 || outTop === 4;
+  return !fullyOutside;
 }
