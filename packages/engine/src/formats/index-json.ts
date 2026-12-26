@@ -89,6 +89,18 @@ export interface FoliageTileEntry {
   readonly bytes: number;
 }
 
+/** Optional world-scale LOD 0 canopy metadata (`lod0.bin`). */
+export interface FoliageLod0Entry {
+  /** Buffer file name relative to `foliage/`. */
+  readonly file: string;
+  /** Number of tree instances stored in the buffer. */
+  readonly count: number;
+  /** Encoded buffer byte length. */
+  readonly bytes: number;
+  /** Total instances seen across WTI tiles before subsampling, when recorded. */
+  readonly totalInstances?: number;
+}
+
 /** Parsed `foliage/index.json`, version 1. */
 export interface FoliageIndex {
   /** Always `1`. */
@@ -111,6 +123,8 @@ export interface FoliageIndex {
   readonly importedAtMs: number;
   /** Supercompression marker of the pages, `"zstd"` after `foliage-repack`. Absent before. */
   readonly supercompression?: string;
+  /** Optional world-scale LOD 0 canopy metadata (`FLT0`), absent on older indexes. */
+  readonly lod0?: FoliageLod0Entry;
   /** Atlas pages. */
   readonly pages: readonly FoliagePageEntry[];
   /** Species table. */
@@ -272,6 +286,17 @@ export function parseFoliageIndex(json: unknown): FoliageIndex {
     };
   });
   const supercompression = optionalString(FOLIAGE, root, "supercompression", "$");
+  let lod0: FoliageLod0Entry | undefined;
+  if (root["lod0"] !== undefined) {
+    const lod0Obj = expectObject(FOLIAGE, root["lod0"], "$.lod0");
+    const totalInstances = optionalInteger(FOLIAGE, lod0Obj, "totalInstances", "$.lod0");
+    lod0 = {
+      file: expectString(FOLIAGE, lod0Obj, "file", "$.lod0"),
+      count: expectInteger(FOLIAGE, lod0Obj, "count", "$.lod0"),
+      bytes: expectInteger(FOLIAGE, lod0Obj, "bytes", "$.lod0"),
+      ...(totalInstances === undefined ? {} : { totalInstances }),
+    };
+  }
   return {
     version: 1,
     partial: expectBoolean(FOLIAGE, root, "partial", "$"),
@@ -283,6 +308,7 @@ export function parseFoliageIndex(json: unknown): FoliageIndex {
     maxLayers: expectInteger(FOLIAGE, root, "maxLayers", "$"),
     importedAtMs: expectNumber(FOLIAGE, root, "importedAtMs", "$"),
     ...(supercompression === undefined ? {} : { supercompression }),
+    ...(lod0 === undefined ? {} : { lod0 }),
     pages,
     species,
     tiles,
@@ -496,4 +522,23 @@ function optionalString(
   path: string,
 ): string | undefined {
   return object[key] === undefined ? undefined : expectString(format, object, key, path);
+}
+
+/**
+ * Reads an optional integer field.
+ *
+ * @param format - Format name for the error message.
+ * @param object - Parent object.
+ * @param key - Field name.
+ * @param path - JSON path of the parent, for the message.
+ * @returns The integer, or `undefined` when the field is absent.
+ * @throws {FormatError} With code `invalid-index` when the field is present but not an integer.
+ */
+function optionalInteger(
+  format: string,
+  object: Record<string, unknown>,
+  key: string,
+  path: string,
+): number | undefined {
+  return object[key] === undefined ? undefined : expectInteger(format, object, key, path);
 }

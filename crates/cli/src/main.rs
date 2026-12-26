@@ -53,6 +53,7 @@ use crate::settings::Settings;
 use crate::stages::buildings::validate_map_ids;
 use crate::stages::buildings_chunks::run_buildings_chunks;
 use crate::stages::foliage::{FoliageOptions, run_foliage};
+use crate::stages::foliage_lod0::{FoliageLod0Args, run_foliage_lod0};
 use crate::stages::foliage_repack::{parse_pages_arg, run_foliage_repack};
 use crate::stages::npcs::{NpcsArgs, run_npcs_import};
 use crate::stages::npcs3d::{Npcs3dArgs, run_npcs3d};
@@ -112,6 +113,7 @@ fn dispatch(command: &Command, redactions: &Redactions) -> Result<(), CliError> 
         Command::Buildings(scope) => run_map_scope(scope, redactions, run_buildings_map),
         Command::BuildingsChunks(_) => run_buildings_chunks_command(redactions),
         Command::Foliage(scope) => run_foliage_scope(scope, redactions),
+        Command::FoliageLod0(args) => run_foliage_lod0_command(args, redactions),
         Command::FoliageRepack(scope) => run_repack(scope, redactions),
         Command::Npcs(args) => run_npcs(args, redactions),
         Command::Npcs3d(args) => run_npcs3d_command(args, redactions),
@@ -219,8 +221,23 @@ fn run_foliage_scope(scope: &FoliageScope, redactions: &Redactions) -> Result<()
         meshes: scope.meshes,
         meshes_only: scope.meshes_only,
         write_bin: !scope.no_atlas_bin,
+        workers: scope.workers,
     };
     run_foliage(&settings, &map_ids, write_db, &options).map(|_| ())
+}
+
+/// Runs the `foliage-lod0` stage over `TILES_DIR/foliage` or `--output`.
+fn run_foliage_lod0_command(
+    args: &FoliageLod0Args,
+    redactions: &Redactions,
+) -> Result<(), CliError> {
+    let settings = Settings::tiles_only_from_env()?;
+    register_redactions(&settings, redactions);
+    let foliage_dir = args
+        .output
+        .clone()
+        .unwrap_or_else(|| settings.tiles_dir.join("foliage"));
+    run_foliage_lod0(&foliage_dir, args.max_trees).map(|_| ())
 }
 
 /// Runs the `foliage-repack` stage.
@@ -289,6 +306,7 @@ fn step_name(command: &Command) -> &'static str {
         Command::Buildings(_) => "import.buildings",
         Command::BuildingsChunks(_) => "import.buildings_chunks",
         Command::Foliage(_) => "import.foliage",
+        Command::FoliageLod0(_) => "import.foliage_lod0",
         Command::FoliageRepack(_) => "import.foliage_repack",
         Command::Npcs(_) => "import.npcs",
         Command::Npcs3d(_) => "import.npcs3d",
@@ -317,6 +335,7 @@ fn log_file_of(command: &Command) -> Option<&Path> {
         | Command::Buildings(scope) => scope.log_file.as_deref(),
         Command::BuildingsChunks(args) => args.log_file.as_deref(),
         Command::Foliage(scope) => scope.scope.log_file.as_deref(),
+        Command::FoliageLod0(args) => args.log_file.as_deref(),
         Command::FoliageRepack(scope) => scope.log_file.as_deref(),
         Command::Npcs(args) => args.log_file.as_deref(),
         Command::Npcs3d(args) => args.log_file.as_deref(),

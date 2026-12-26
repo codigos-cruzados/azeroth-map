@@ -6,6 +6,7 @@ use bakers::foliage::repack::DEFAULT_ZSTD_LEVEL;
 use clap::{Args, Parser, Subcommand};
 
 use crate::stages::buildings_chunks::BuildingsChunksArgs;
+use crate::stages::foliage_lod0::FoliageLod0Args;
 use crate::stages::npcs::NpcsArgs;
 use crate::stages::npcs3d::Npcs3dArgs;
 use crate::stages::route_data_db::RouteDataDbArgs;
@@ -38,6 +39,8 @@ pub enum Command {
     BuildingsChunks(BuildingsChunksArgs),
     /// Write foliage species metadata, `WTI1` instance tiles, near meshes and the impostor atlas.
     Foliage(FoliageScope),
+    /// Build world-scale `foliage/lod0.bin` (`FLT0`) from existing `WTI1` v1 tiles.
+    FoliageLod0(FoliageLod0Args),
     /// Losslessly Zstd-compress the foliage KTX2 pages into `foliage/pages-z`.
     FoliageRepack(RepackScope),
     /// Decode `QuestieDB` NPCs into Postgres.
@@ -210,7 +213,7 @@ pub struct FoliageScope {
 /// # Errors
 ///
 /// Returns an error string when `text` is not an integer `>= 1`.
-fn parse_positive_usize(text: &str) -> Result<usize, String> {
+pub(crate) fn parse_positive_usize(text: &str) -> Result<usize, String> {
     let value: usize = text
         .parse()
         .map_err(|_| format!("must be a positive integer, got {text:?}"))?;

@@ -66,15 +66,32 @@ describe("parseFoliageIndex", () => {
     lod0: { file: "lod0.bin", count: 10, bytes: 168 },
   };
 
-  it("accepts version 1 foliage index with optional lod0 metadata present", () => {
-    const parsed = parseFoliageIndex(validFoliage);
-    expect(parsed.version).toBe(1);
-    expect(parsed.pages).toHaveLength(1);
+  it("accepts version 1 foliage index with optional lod0 metadata present or absent", () => {
+    const withLod0 = parseFoliageIndex(validFoliage);
+    expect(withLod0.version).toBe(1);
+    expect(withLod0.pages).toHaveLength(1);
+    expect(withLod0.lod0).toEqual({ file: "lod0.bin", count: 10, bytes: 168 });
+
+    const withTotal = parseFoliageIndex({
+      ...validFoliage,
+      lod0: { file: "lod0.bin", count: 10, bytes: 168, totalInstances: 42 },
+    });
+    expect(withTotal.lod0).toEqual({ file: "lod0.bin", count: 10, bytes: 168, totalInstances: 42 });
+
+    const withoutLod0 = parseFoliageIndex({ ...validFoliage, lod0: undefined });
+    expect(withoutLod0.lod0).toBeUndefined();
   });
 
-  it("rejects unsupported versions and missing required fields", () => {
+  it("rejects unsupported versions, missing required fields, and malformed lod0", () => {
     expect(() => parseFoliageIndex({ ...validFoliage, version: 2 })).toThrow(FormatError);
     expect(() => parseFoliageIndex({ ...validFoliage, pages: undefined })).toThrow(FormatError);
     expect(() => parseFoliageIndex({ ...validFoliage, tileSize: "128" })).toThrow(FormatError);
+    expect(() => parseFoliageIndex({ ...validFoliage, lod0: { file: "lod0.bin" } })).toThrow(FormatError);
+    expect(() =>
+      parseFoliageIndex({
+        ...validFoliage,
+        lod0: { file: "lod0.bin", count: 10, bytes: 168, totalInstances: "many" },
+      }),
+    ).toThrow(FormatError);
   });
 });

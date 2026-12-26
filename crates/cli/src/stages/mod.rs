@@ -5,6 +5,7 @@ pub mod buildings_chunks;
 pub mod collision_check;
 pub mod dem;
 pub mod foliage;
+pub mod foliage_lod0;
 pub mod foliage_repack;
 pub mod liquids;
 pub mod navmesh;
