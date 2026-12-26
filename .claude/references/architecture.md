@@ -104,8 +104,7 @@ When you need authoritative, version-specific API docs for a library this repo u
 | `vite.dev` | Vite (`apps/web`) |
 | `doc.rust-lang.org`, `docs.rs` | Rust and crates (`crates`) |
 | `tailwindcss.com` | Tailwind CSS (`apps/web`) |
-| `vitest.dev` | Vitest (`api`, `apps/web`, `packages/engine`) |
-| `docs.pytest.org` | pytest (`importer`) |
+| `vitest.dev` | Vitest (`api`, `apps/web`, `packages/engine`, `packages/api-client`) |
 | `svelte.dev` | Svelte 5 (`apps/web`) |
 | `hono.dev` | Hono (`api`) |
 | `postgis.net` | PostGIS (`db`, `api`) |
@@ -153,6 +152,52 @@ The marker syntax is described here, not quoted: `validate-artifacts.mjs` and `p
 ## Moved from root
 
 <!-- Add entries below this line: moved sections, each under the root heading it came from. The skill only appends below (a new heading, skipped when it exists) and never edits existing entries. -->
+
+## Agentic setup
+
+- `CLAUDE.md` imports root `AGENTS.md`. `.gemini/settings.json` makes Gemini read it too. `.agents/skills.json` exposes `.claude/skills` to Antigravity without duplicating files.
+- Nested `AGENTS.md` files in `apps/web`, `packages/engine`, `packages/api-client`, `api` and `crates` hold that package's commands and hard constraints. They link to `docs/` by path and never copy doc text.
+- Claude Code: `.claude/settings.json` (committed) holds the permission rules and the hooks in `.claude/hooks/` (path guard, formatter on edit, and the `check:fast` stop check). Project skills are in `.claude/skills/` and subagents in `.claude/agents/`. `.claude/settings.local.json` stays local and is never committed.
+- Antigravity bridges `.claude/hooks/` and `.claude/settings.json` via the user's global hook; `.mcp.json` wires `context7`, `playwright` and `chrome-devtools` for Claude Code while Antigravity uses global `mcp_config.json` (details in `ONBOARDING.md`).
+- Module boundaries are enforced twice: `eslint.config.js` (editor and `mise run lint`) and `.dependency-cruiser.cjs` (`mise run boundaries`). The Rust crate graph is checked by `scripts/check-crate-graph.mjs`; `deny.toml` configures cargo-deny.
+
+## Branch workflow
+
+- **`feature/<slug>`**: new work, an improvement, a task. Base: `main`; merges back via PR.
+- **`bugfix/<slug>`**: a fix for a defect (an issue labelled `bug`). Base: `main`; merges back via PR.
+- `<slug>` is a short kebab-case slug of the issue title (or of the task summary when there is no issue), with no issue number. No other prefix exists.
+- Create branches with `/pl-address-issue` (it picks the prefix from the issue's `bug` label; `--bugfix` / `--feature` override); the skill documents its flags.
+- **Branch in place**: In standalone single-checkout CLI sessions, run `git pull --ff-only` on `main`, then `git switch -c <prefix>/<slug>`; use a dedicated worktree only on request. Inside an Orca-managed child worktree (`orca.yaml` and `.worktreeinclude` already provisioned the isolated checkout and env files), work directly on the worktree's branch without switching `main` or nesting `.worktrees/`.
+- **Work goes through a branch and a PR by default.** The PR body says `Closes #N` for the issue it resolves; every commit carries `Refs: #N`. When the developer asks for a direct commit to `main`, make it and name it in the final report.
+- **On a `feature/` or `bugfix/` branch, commit, push and open the PR without asking** once the gates pass (tests, lint and format where configured, and the review step): `gh pr create` into `main`, then report the commit hash and the PR URL. A failing gate stops everything: no commit, push, PR or issue write. The developer opts out in words or with `--no-push`. On `main`, commit or push only on the developer's word. Never `--force` a shared branch, never rewrite shared history.
+- **Merging is manual by default, with local opt-in.** Do not run `gh pr merge` on your own initiative unless the developer asks or pre-authorizes `gh pr merge` in gitignored `.claude/settings.local.json` (`permissions.allow`). When pre-authorized there (overriding `/pl-address-issue` Step 11's manual-merge default), wait for required CI checks to pass, run `gh pr merge <n> --squash --delete-branch` into `main`, switch back to `main`, and fast-forward pull.
+
+## Blocked actions
+
+**What is blocked.** Only the `PreToolUse` hooks in `.claude/hooks/` and the `deny` list in `.claude/settings.json` block a call. Every other rule in root `AGENTS.md` is a default the agent follows and reports on when the developer chooses otherwise.
+
+- **Shell commands** (`block-dangerous-commands` hook, Bash and PowerShell): `git push --force`, `-f` or a `+refspec` (also denied in settings); `git push --force-with-lease` except to a named `feature/` or `bugfix/` branch (`git push --force-with-lease origin <branch>`); `git reset --hard`; `git branch -D` / `--delete --force`; skipping git hooks (`--no-verify`, `--skip-pre-commit`, `git commit -n`, `git -c core.hooksPath=...`); a recursive delete of `.git`, `/`, a drive root, `~`/`$HOME` or `.` (the repo root); `git add` / `git stage` of a real `.env*` file or a `secrets/` path (env templates such as `.example.env`, `.prod.example.env`, legacy `.env.example` are allowed); a repo-wide `eslint` or `prettier --write` run (no path, `.`, `*`, `**/`); `--break-system-packages`; shells nested too deep to inspect.
+- **File edits** (`block-protected-paths` hook): `.env*` (env templates allowed), `secrets/`, lockfiles (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`), `.deploy/**/*.env`, `configs.production.json`, the leak-gate configs `lefthook.yml` and `.gitleaks.toml`, and the repo-specific patterns in the hook; focused tests (`.only`, `fdescribe`, `fit`) in any test file.
+- **Denied in settings**: every GitHub delete (`gh repo delete`, `gh issue delete`, `gh release delete`, `gh project delete`, `gh project item-delete`, `gh run delete`, `gh label delete`, `gh cache delete`, `gh secret delete`, `gh variable delete`, `gh api` with `-X DELETE` / `--method DELETE`). `gh api repos/...` calls that send a method or fields prompt for confirmation; `gh pr merge` (unless allowlisted locally in `.claude/settings.local.json`), `gh pr close` and other unlisted writes prompt too.
+- **Blocked actions go to the developer as one script.** When a task needs one or more actions that a `deny` rule or a hook blocks, do not retry them or look for another route. Write them, in order, into a single Bash script `.me/<task>/run-blocked.sh` (starting with `set -e`), show it with one line per action and why, and ask the developer to run `! bash .me/<task>/run-blocked.sh`. The `!` prefix runs Bash, also on Windows, so the script is never PowerShell. Continue once the developer confirms it ran.
+
+## Verification before push
+
+| Stack | Gate |
+|---|---|
+| TypeScript: `api`, `apps/web`, `packages/engine`, `packages/api-client` | `mise run lint`, `mise run typecheck`, `mise run boundaries`; tests with `mise run test` (vitest in `api`, `apps/web`, `packages/engine`, `packages/api-client`) |
+| Web bundle: `apps/web` | `mise run bundle-size` (builds, then checks the 150 KB gzip shell budget) |
+| Rust: `crates` | `mise run rust:check`, `mise run crates:check`; tests with `mise run test` (`cargo test --workspace`) |
+| Agent docs | `mise run agent-docs:check` (`validate-artifacts.mjs` and root `AGENTS.md` <= 22,000 B LF) |
+
+If a check fails, fix it before pushing by default. When the developer chooses to push with a failing or skipped check, push and name that check in the PR description and final report; `--no-verify` and skip-flags stay blocked. Failures are subject to the Healthy Baseline Rule.
+
+## Scratchpad
+
+- Everything that is not versioned goes in ONE folder per task: `.me/<slug>/`, the slug of the work's branch (e.g. `.me/add-login/` for `feature/add-login`). That covers issue briefs, plans, agent-generated docs, logs and command output, disposable scripts, sample repos, proposed file copies, binary fixtures and experiment notes. `.me/` is gitignored, except `.me/research/`, which is versioned.
+- Never write scratch output to `/tmp`, `%TEMP%`, a tool-provided scratchpad or any other location. Every subagent prompt names the task folder explicitly.
+- Do NOT drop `NOTES.md`, `IMPLEMENTATION_PLAN.md`, or similar files into source trees. Use the scratchpad.
+- Place manual git worktrees under `.me/<task>/worktrees/<slug>`, never under `.worktrees/`: ESLint (`mise run check:fast` / `mise run lint`) ignores `.me/**` but walks `.worktrees/`.
 
 ## Triage vs implementation mode
 

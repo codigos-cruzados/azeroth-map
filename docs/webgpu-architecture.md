@@ -474,7 +474,7 @@ Fixtures are synthetic and committed. Game data is never committed.
   `std::fs`, `std::net`, `std::env`, `std::process`, `std::thread`). `#![deny(missing_docs)]` in every crate. Clippy pedantic
   with warnings as errors. rustfmt check. `scripts/check-crate-graph.mjs` reads `cargo metadata` and enforces the workspace dependency allow-list for every crate (`wowread`, `navmesh`, `routedata`, `bakers`, `router`, `routerd`, `cli`).
 - **Coverage:** thresholds in `mise run test` (vitest config and `mise run coverage`, which runs
-  `cargo llvm-cov --fail-under-lines 90` on `navmesh`, `routedata` and `router`).
+  `cargo llvm-cov --fail-under-lines 90` on `wowread`, `bakers`, `navmesh`, `routedata` and `router`).
 - **Module graph (CI):** dependency-cruiser rejects cycles and layer violations; eslint-plugin-boundaries reports the same rules in the editor (section 20.6).
 - **Bundle budget:** `scripts/bundle-size.mjs` (`mise run bundle-size`, part of `check`) reports gzip sizes and fails
   over 150 KB for the shell.
@@ -498,7 +498,7 @@ Fixtures are synthetic and committed. Game data is never committed.
 ### 20.3 Claude Code project configuration (`.claude/`, committed)
 
 - `settings.json` holds the permission rules and the hooks. `settings.local.json` is never committed.
-- Deny rules: reads, edits and writes under `.me/sessions/**`; writes to the WoW install path (`G:\BattleNet\World of Warcraft\_forever_`), which is read-only for every tool.
+- Deny rules: reads, edits and writes under `.me/sessions/**`; writes to the WoW install path (`$WOW_INSTALL/_forever_`, resolved from env or gitignored `.env` with the owner default in `.claude/hooks/guard-paths.mjs`), which is read-only for every tool.
 - Allow rules: `mise run *`; read-only git commands (`git status`, `git diff`, `git log`, `git show`, `git branch`); `pnpm *`; `cargo *`. Commit and push are not allowed by default.
 - Hooks:
   - `PreToolUse` (Read, Edit, Write, Bash, Glob, Grep): `.claude/hooks/guard-paths.mjs`. Exits with code 2 when the target path or a Bash command touches a forbidden path, and logs the block.
@@ -516,15 +516,14 @@ Fixtures are synthetic and committed. Game data is never committed.
 
 ### 20.5 Subagents (`.claude/agents/{name}.md`)
 
-| Agent           | Access                | Purpose                                                                                                 |
-| --------------- | --------------------- | ------------------------------------------------------------------------------------------------------- |
-| `reviewer`      | read-only             | Bugs, module boundaries, docs sync                                                                      |
-| `test-writer`   | edits test files only | Tests for a named change                                                                                |
-| `perf-profiler` | read and run          | CDP CPU profile and WebGPU call tracing, per the method recorded in `.me/research/` (performance topic) |
+| Agent           | Access       | Purpose                                                                                                 |
+| --------------- | ------------ | ------------------------------------------------------------------------------------------------------- |
+| `perf-profiler` | read and run | CDP CPU profile and WebGPU call tracing, per the method recorded in `.me/research/` (performance topic) |
 
+- Concern-split review agents (`secrets`, `logic`, `test`, `security`, `patterns`, `architecture`) and `issue-implementer` live in `.claude/agents/` (see `ONBOARDING.md`).
 - Each agent file sets `model` and `effort`.
 - No agent spawns another agent.
-- `isolation: worktree` is not used. Worktrees are created by hand at `X:\Github\Personal\worktrees\wow-map\{name}` and passed to the agent as its working directory.
+- `isolation: worktree` is not used. Branch in place or use an Orca-managed child worktree; manual worktrees live under `.me/<task>/worktrees/<slug>` (never `.worktrees/`) or outside the repository.
 
 ### 20.6 Guardrails
 
@@ -539,7 +538,6 @@ Fixtures are synthetic and committed. Game data is never committed.
 - GitHub Actions workflows use `jdx/mise-action`, which reads `mise.toml`.
 - Hosted jobs: `check`, `test`, boundaries (dependency-cruiser and the crate-graph check), `build`, and the bundle-size budget. Hosted jobs check correctness only.
 - Performance: `mise run bench` runs on the owner's GPU machine. Engine changes do not merge without a bench result attached to the pull request.
-- Review: `anthropics/claude-code-action` runs on every pull request. Its focus is bugs, boundary violations, missing tests and docs, and doc drift.
 
 ### 20.8 Verification tools for agents
 

@@ -101,3 +101,8 @@ Every workflow below is a **skill**; this repo has no slash commands. Invoke a s
 - **Hooks and denies**: `.claude/settings.json` and `.claude/hooks/*.mjs` are bridged in Antigravity by the user's global `enforce-repo-rules.mjs` `PreToolUse` hook; no `.agents/hooks.json` is needed.
 - **MCP**: Antigravity does not read repo-root `.mcp.json` (it wires `context7`, `playwright` and `chrome-devtools`); configure the servers you need in `~/.gemini/config/mcp_config.json`.
 - **Repo tasks**: `mise run annotations` inspects open map review annotations; `mise run check` and `mise run test` run typechecks and unit tests.
+
+## Machine-local paths
+
+- Copy `.env.example` to gitignored `.env` and set `WOW_INSTALL` to your WoW Forever install folder (the parent of `Data/` and `.build.info`). Docker Compose and `.claude/hooks/guard-paths.mjs` both read `WOW_INSTALL` (falling back to the repository owner's default when unset).
+- Optional personal paths (such as `WOW_FOREVER_KB_DIR` or extra tool-path denies for your install location) belong in gitignored `.claude/settings.local.json` or your shell environment, never in tracked docs.

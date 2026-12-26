@@ -20,51 +20,27 @@ Read `docs/` before changing architecture or public interfaces, and keep documen
   (`POST /api/annotations/:id/replies`) and resolve the ones you fix (`PATCH /api/annotations/:id/status`).
 
 ## Agentic setup
-- `CLAUDE.md` imports this file. `.gemini/settings.json` makes Gemini read it too. No other copy exists.
-- Nested `AGENTS.md` files in `apps/web`, `packages/engine`, `packages/api-client`, `api` and `crates` hold that
-  package's commands and hard constraints. They link to `docs/` by path and never copy doc text.
-- Claude Code: `.claude/settings.json` (committed) holds the permission rules and the hooks in `.claude/hooks/`
-  (path guard, formatter on edit, and the `check:fast` stop check). Project skills are in `.claude/skills/` and
-  subagents in `.claude/agents/`. `.claude/settings.local.json` stays local and is never committed.
-- Module boundaries are enforced twice: `eslint.config.js` (editor and `mise run lint`) and `.dependency-cruiser.cjs`
-  (`mise run boundaries`). The Rust crate graph is checked by `scripts/check-crate-graph.mjs`; `deny.toml` configures
-  cargo-deny.
-- Commits go through lefthook (format, lint) and commitlint (Conventional Commits). Hooks are never skipped.
-- Run every command through mise: `mise run check` before a pull request, `mise run test` for the suites.
-- Look up library APIs with Context7 before writing code that uses them.
-- Pass local Docker env overrides via `.me/<task>/docker.env` (never edit `.env`). Rebuild `web` with current `GIT_COMMIT` and `GIT_BRANCH` before live checks.
-- Run formatting and lint (`prettier`, `eslint`) only on modified files; baseline untouched files stay as-is on Windows.
-- Run a live Chromium/Playwright WebGPU verification pass against real local tiles/routes in addition to `mise run bench` (synthetic tiles) before merging renderer or routing PRs. Keep at most one browser session active per run.
-- Close completed GitHub issues with `ul-attach-evidence`: post an acceptance-criteria proof table, measured gates, and PR/commit links on the issue before closing. Because this repository is public and Blizzard/addon content stays local, post text and numeric proof only on GitHub and keep game-derived screenshots local under `.me/<task>/`.
+- `CLAUDE.md` imports this file; `.gemini/settings.json` reads it too; `.agents/skills.json` exposes `.claude/skills` to Antigravity (details: `ONBOARDING.md`).
+- Nested `AGENTS.md` files (`apps/web`, `packages/engine`, `packages/api-client`, `api`, `crates`) hold package commands and constraints; they link to `docs/` without duplicating text.
+- `.claude/settings.json` holds permissions and hooks (`.claude/hooks/`); `.claude/settings.local.json` stays local. Full setup notes: `.claude/references/architecture.md` ("Agentic setup").
+- Module boundaries run twice: `eslint.config.js` (`mise run lint`) and `.dependency-cruiser.cjs` (`mise run boundaries`). Crate graph: `scripts/check-crate-graph.mjs`; Cargo audit: `deny.toml`.
+- Commits run lefthook (format, lint, gitleaks) and commitlint (Conventional Commits). Never skip hooks.
+- Run commands through mise (`mise run check`, `mise run test`). Look up library APIs with Context7 first (`.claude/references/architecture.md`).
+- Local Docker env overrides go in `.me/<task>/docker.env` (never edit `.env`). Rebuild `web` with current `GIT_COMMIT` and `GIT_BRANCH` before live checks.
+- Format and lint (`prettier`, `eslint`) only on modified files; leave untouched baseline files as-is on Windows.
+- Before merging renderer or routing PRs, run a live Chromium/Playwright WebGPU pass against real local tiles/routes in addition to `mise run bench` (at most one active browser session per run).
+- Before closing a completed GitHub issue, post an acceptance-criteria proof table, measured gates, and PR/commit links on the issue. Because this repository is public and Blizzard/addon content stays local, post text and numeric proof only on GitHub and keep game-derived screenshots local under `.me/<task>/`.
 
 ## Project rules
-- **WebGPU layer resource discipline:** New engine layers must bound slot residency to pool capacity, protect active `uploading` slots in `VramLru`, cancel off-screen `UploadQueue` jobs with `ImageBitmap` cleanup, schedule secondary layers/overlays below `imagery`/`dem` via `PRIORITY_BAND_*`, align 2.5D `heightRangeYards` and error thresholds with terrain (`0.55 * tiltFactorFromPitch`), and keep idle GPU submits at `0`.
-- **Never read, search or edit `.me/sessions/`** (exported session transcripts). They are a backup for the owner,
-  not context for agents.
-- **Every function, method and class is documented.** TSDoc in TypeScript, doc comments in Rust, Google-style docstrings
-  in Python. Each doc covers what it does, each parameter, the return value and the errors raised. When a signature
-  changes, its doc and every caller change in the same change. The target gates (ESLint with `eslint-plugin-jsdoc`,
-  `#![deny(missing_docs)]`, ruff and pydoclint for Python) enforce this in `mise run check` once they are added.
-- **No PO before/after reports** in this repo. The owner declined that flow on 2026-11-28, so don't ask again and
-  don't write anything under `X:\Reports` for wow-map.
-- The WoW install (`G:\BattleNet\World of Warcraft\_forever_`) is a **read-only** data source, mounted read-only
-  into the importer. Never write to it, and never build features that export data back into the game.
-- Imported Blizzard and addon data (tiles, models, the QuestieDB, GatherMate2 and FlowUp content) stays local. Don't
-  commit it, and don't publish it.
-- Don't copy or use FlowUp's walk grid or route files (All Rights Reserved).
-- **Research lives in `.me/research/<topic>/`** (scripts in `scripts/`, results in `findings.md`), versioned in git so
-  nothing is lost. Downloaded files and game-derived content never go there: they stay in a temp folder.
-- Research and reference notes: `X:\Github\Personal\wow-forever-kb\docs` (`01`, `05` and `23` especially).
+- **Never read, search or edit `.me/sessions/`** (exported session transcripts).
+- **Every function, method and class is documented.** TSDoc in TypeScript (`eslint-plugin-jsdoc`), doc comments in Rust (`#![deny(missing_docs)]`), covering purpose, parameters, return value and errors. Update callers and docs together when a signature changes.
+- **No external PO before/after reports** for this repository.
+- The WoW install (`$WOW_INSTALL/_forever_`, configured in gitignored `.env`, see `.env.example`) is **read-only**. Never write to it or export data back into the game.
+- Imported Blizzard and addon data (tiles, models, QuestieDB, GatherMate2, FlowUp) stays local. Never commit or publish it, and never use FlowUp's walk grid or route files.
+- **Research lives in `.me/research/<topic>/`** (`scripts/`, `findings.md`), versioned in git; downloaded or game-derived files stay in a temp folder.
+- Optional local WoW Forever knowledge-base notes (`$WOW_FOREVER_KB_DIR`, notes `01`, `05`, `23` when present locally).
 
-> Portability: this file follows the open AGENTS.md convention so any compliant coding agent can
-> adopt the workflow. For Claude Code, the root `CLAUDE.md` imports this file via a single line,
-> `@AGENTS.md`, because Claude Code doesn't auto-load AGENTS.md. Keep AGENTS.md canonical and let
-> other agent-specific files point here rather than duplicating content.
-
-## Dual-harness notes (Claude Code and Antigravity)
-
-- `AGENTS.md` is canonical (`CLAUDE.md` imports `@AGENTS.md`; `.gemini/settings.json` makes Gemini read it too); `.agents/skills.json` exposes `.claude/skills` to Antigravity without duplicating files.
-- `.claude/hooks/` and `.claude/settings.json` are canonical (bridged in Antigravity by the user's global hook); `.mcp.json` wires `context7`, `playwright` and `chrome-devtools` for Claude Code while Antigravity uses global `mcp_config.json` (details in `ONBOARDING.md`).
+> Portability: root `CLAUDE.md` imports `@AGENTS.md`; keep `AGENTS.md` canonical.
 
 ## Project overview
 
@@ -82,18 +58,10 @@ Read `docs/` before changing architecture or public interfaces, and keep documen
 
 ## Branch types
 
-- **`feature/<slug>`**: new work, an improvement, a task. Base: `main`; merges back via PR.
-- **`bugfix/<slug>`**: a fix for a defect (an issue labelled `bug`). Base: `main`; merges back via PR.
-- `<slug>` is a short kebab-case slug of the issue title (or of the task summary when there is no issue), with no issue number. No other prefix exists.
-
-### Workflow rules
-
-- Create branches with `/pl-address-issue` (it picks the prefix from the issue's `bug` label; `--bugfix` / `--feature` override); the skill documents its flags.
-- **Branch in place**: In standalone single-checkout CLI sessions, run `git pull --ff-only` on `main`, then `git switch -c <prefix>/<slug>`; use a dedicated worktree only on request. Inside an Orca-managed child worktree (`orca.yaml` and `.worktreeinclude` already provisioned the isolated checkout and env files), work directly on the worktree's branch without switching `main` or nesting `.worktrees/`.
-- **Work goes through a branch and a PR by default.** The PR body says `Closes #N` for the issue it resolves; every commit carries `Refs: #N`. When the developer asks for a direct commit to `main`, make it and name it in the final report.
-- **On a `feature/` or `bugfix/` branch, commit, push and open the PR without asking** once the gates pass (tests, lint and format where configured, and the review step): `gh pr create` into `main`, then report the commit hash and the PR URL. A failing gate stops everything: no commit, push, PR or issue write. The developer opts out in words or with `--no-push`. On `main`, commit or push only on the developer's word. Never `--force` a shared branch, never rewrite shared history.
-- **Merging is manual by default, with local opt-in.** Do not run `gh pr merge` on your own initiative unless the developer asks or pre-authorizes `gh pr merge` in gitignored `.claude/settings.local.json` (`permissions.allow`). When pre-authorized there (overriding `/pl-address-issue` Step 11's manual-merge default), wait for required CI checks to pass, run `gh pr merge <n> --squash --delete-branch` into `main`, switch back to `main`, and fast-forward pull.
-- Opening, reviewing and closing PRs: see "Scope constraint".
+- **`feature/<slug>`** / **`bugfix/<slug>`** (kebab-case, no issue number), cut from `main` and merged via PR.
+- Branch in place (`git pull --ff-only`, `git switch -c <prefix>/<slug>`); inside an Orca-managed worktree, stay on its branch.
+- PR body carries `Closes #N` (`Part of #N` if partial); commits carry `Refs: #N`. On `feature/`/`bugfix/` branches, once gates and review pass, commit, push and open the PR without asking (`--no-push` opts out). On `main`, ask before committing or pushing. Never force-push or rewrite shared history.
+- Merging is manual unless pre-authorized in `.claude/settings.local.json` (`gh pr merge <n> --squash --delete-branch`, then switch to `main` and fast-forward pull). Full rules: `.claude/references/architecture.md` ("Branch workflow").
 
 ## Triage vs implementation mode
 
@@ -125,50 +93,24 @@ When invoked on a specific issue (or a described task), all actions target only 
 
 ## Blocked actions
 
-**What is blocked.** Only the `PreToolUse` hooks in `.claude/hooks/` and the `deny` list in `.claude/settings.json` block a call. Every other rule in this file is a default the agent follows and reports on when the developer chooses otherwise.
-
-- **Shell commands** (`block-dangerous-commands` hook, Bash and PowerShell): `git push --force`, `-f` or a `+refspec` (also denied in settings); `git push --force-with-lease` except to a named `feature/` or `bugfix/` branch (`git push --force-with-lease origin <branch>`); `git reset --hard`; `git branch -D` / `--delete --force`; skipping git hooks (`--no-verify`, `--skip-pre-commit`, `git commit -n`, `git -c core.hooksPath=...`); a recursive delete of `.git`, `/`, a drive root, `~`/`$HOME` or `.` (the repo root); `git add` / `git stage` of a real `.env*` file or a `secrets/` path (env templates such as `.example.env`, `.prod.example.env`, legacy `.env.example` are allowed); a repo-wide `eslint` or `prettier --write` run (no path, `.`, `*`, `**/`); `--break-system-packages`; shells nested too deep to inspect.
-- **File edits** (`block-protected-paths` hook): `.env*` (env templates allowed), `secrets/`, lockfiles (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`), `.deploy/**/*.env`, `configs.production.json`, the leak-gate configs `lefthook.yml` and `.gitleaks.toml`, and the repo-specific patterns in the hook; focused tests (`.only`, `fdescribe`, `fit`) in any test file.
-- **Denied in settings**: every GitHub delete (`gh repo delete`, `gh issue delete`, `gh release delete`, `gh project delete`, `gh project item-delete`, `gh run delete`, `gh label delete`, `gh cache delete`, `gh secret delete`, `gh variable delete`, `gh api` with `-X DELETE` / `--method DELETE`). `gh api repos/...` calls that send a method or fields prompt for confirmation; `gh pr merge` (unless allowlisted locally in `.claude/settings.local.json`), `gh pr close` and other unlisted writes prompt too.
-- **Blocked actions go to the developer as one script.** When a task needs one or more actions that a `deny` rule or a hook blocks, do not retry them or look for another route. Write them, in order, into a single Bash script `.me/<task>/run-blocked.sh` (starting with `set -e`), show it with one line per action and why, and ask the developer to run `! bash .me/<task>/run-blocked.sh`. The `!` prefix runs Bash, also on Windows, so the script is never PowerShell. Continue once the developer confirms it ran.
+Only `.claude/hooks/` and `.claude/settings.json` `deny` rules block calls; full list in `.claude/references/architecture.md` ("Blocked actions").
+When blocked, write the actions in order into `.me/<task>/run-blocked.sh` (`set -e`) and ask the developer to run `! bash .me/<task>/run-blocked.sh`. Never retry or work around a block.
 
 ## Verification before push
 
-Run from the repository root before pushing:
-
-| Stack | Gate |
-|---|---|
-| TypeScript: `api`, `apps/web`, `packages/engine`, `packages/api-client` | `mise run lint`, `mise run typecheck`, `mise run boundaries`; tests with `mise run test` (vitest in `api`, `apps/web`, `packages/engine`, `packages/api-client`) |
-| Web bundle: `apps/web` | `mise run bundle-size` (builds, then checks the 150 KB gzip shell budget) |
-| Rust: `crates` | `mise run rust:check`, `mise run crates:check`; tests with `mise run test` (`cargo test --workspace`) |
-
-If a check fails, fix it before pushing by default. When the developer chooses to push with a failing or skipped check, push and name that check in the PR description and final report; `--no-verify` and skip-flags stay blocked (see "Blocked actions"). Failures are subject to the **Healthy Baseline Rule** below - do not silently classify them as pre-existing.
+Run from repo root before pushing (`mise run check` covers static checks + `agent-docs:check`; `mise run test` runs vitest, cargo tests, and 5-crate Rust coverage >= 90%; `mise run bundle-size` checks the 150 KB shell / 30 KB route gzip budgets). Failing checks stop the push under the Healthy Baseline Rule; `--no-verify` stays blocked.
 
 ## Commit message format
 
-Shape: `<type>(<scope>): <subject>`, a blank line, the body (why, then what), a blank line, the trailers. Full template: `.claude/references/git-conventions.md`. The `commit-msg` hook (commitlint, `@commitlint/config-conventional`) rejects any other type and a capitalized subject.
-
-- **`<type>`**, closed list: `feat`, `fix`, `refactor` (same behavior), `perf`, `test`, `docs`, `chore` (tooling, config, deps), `build` (packaging, containers), `ci`.
-- **`(<scope>)`**: optional; a subproject directory name or one of the fixed scopes `deps` and `unscoped` (Healthy Baseline Rule commits).
-- **Subject**: imperative, first letter lowercase, no period, <=50 characters (line total <=72).
-- **Body**: required unless the subject is self-evidently complete. First why (1-3 lines), then 2-5 bullets of what changed. Wrap at 72 columns, max 12 lines.
-- **Trailers**: `BREAKING CHANGE:` first when applicable; `Declared-change:` optional, naming the touched shared surface (`api-contract`, `db-schema`, `tile-format`, `wmb2-format`); `Refs: #15` naming the issue the commit belongs to (one trailer per issue; omitted only when there is no issue); `Co-Authored-By: <Model> <model noreply address>` mandatory on every agent commit, naming the model, and last; omitted on human commits.
-- **Banned**: `WIP`, `fixes`, `ajustes` as the whole subject, an issue number in the subject, `Closes #N` in a commit (it belongs in the PR body), attributing failures as pre-existing without evidence.
+`<type>(<scope>): <subject>` (types: `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `chore`, `build`, `ci`; subject lowercase, imperative, no period, <=50 chars; line <=72). Body: why then what (<=12 lines, 72 cols). Trailers: `BREAKING CHANGE:`, `Declared-change:`, `Refs: #N`, and mandatory `Co-Authored-By: <Model> <noreply>` last on agent commits. Never put `Closes #N` in commits. Full template: `.claude/references/git-conventions.md`.
 
 ## PR description format
 
-Moved to `.claude/references/architecture.md`, section "PR description format". The sections of a PR come from `.github/pull_request_template.md`, which wins over the section names in that reference; never attach game-derived screenshots.
+Sections come from `.github/pull_request_template.md` (see `.claude/references/architecture.md`). Never attach game-derived screenshots.
 
 ## Local environment
 
-- **Source of Truth**: `docker-compose.yml` is the local compose project.
-- **The Split**:
-  - **Infra** (databases, observability): `db`, `otel-collector` -> Always in Docker.
-  - **Sourced components** (built from repo): the compose services built from this repo (grep the compose file for the current list) -> Run on **host-dev** (hot reload) during active editing; run in **Docker** otherwise.
-- **Booting**: `docker compose -f docker-compose.yml up -d` (always detached). Output directed to `.me/<slug>/logs/`.
-- **Switching to Host-Dev**: Stop only the component being edited (`docker compose -f docker-compose.yml stop <service>`), run host dev command pointing to `localhost:<published-port>`.
-- **Resets**: never remove a volume (`docker compose down -v`, `docker volume rm`, a volume prune) without the owner's explicit OK. The volumes hold the imported tile pyramid, the database and the owner's annotations. `docker compose -f docker-compose.yml down` keeps the volumes and is the routine stop.
-- Full addressing rules, port allocation, verification layout and cleanup: see `.claude/references/local-env.md`.
+`docker-compose.yml` is the source of truth: infra (`db`, `otel-collector`) in Docker; sourced services on host-dev while editing, Docker otherwise. Always `up -d`. Routine stop is `docker compose down`; never remove volumes (`-v`, `volume rm`, prune) without explicit owner OK. Full runbook: `.claude/references/local-env.md`.
 
 ## Data changes
 
@@ -210,17 +152,17 @@ Format: see `.claude/references/code-path-parity-format.md`. Root keeps a one-li
 <!-- AGENTIC-SETUP:AUTOGEN:code-path-parity-header END -->
 
 <!-- Add parity rows below this line. The skill never edits below. -->
-- **Area table**: `crates/navmesh/src/area.rs`, `crates/router/src/cost.rs`, `packages/engine/src/tiles/walk-classes.ts` (ids, flags, names, producers, area costs, exclusions, `INCLUDE_IMPASSABLE`, engine walkability classes and legend). Full row: `.claude/references/code-path-parity.md`.
-- **Curated transport file**: `docs/schemas/transports.v1.schema.json`, `crates/routedata/src/curated.rs`, `crates/routedata/tests/fixtures/transports.example.json` (the field table: required, enums, bounds, patterns). Full row: `.claude/references/code-path-parity.md`.
-- **`WWLK` encoder and reader with the shared fixture**: `crates/bakers/src/walk/mod.rs`, `crates/bakers/tests/fixtures/wwlk/synthetic-v1.{wwlk,json}`, `packages/engine/src/formats/wwlk.ts`, `apps/web/scripts/bench.mjs` (`patchWwlkAddressing`). Full row: `.claude/references/code-path-parity.md`.
-- **C5 schema**: `crates/router/src/api.rs`, `packages/api-client/src/dto.ts`, `api/src/services/route-validation.ts`, `api/test/fixtures/route/*.json`, `docs/route-api.md` (request, response, error and health shapes and fixed error texts). Full row: `.claude/references/code-path-parity.md`.
-- **Route snapshot writer and reader**: `crates/routedata/src/snapshot.rs`, `crates/routedata/tests/fixtures/snapshot.example.json`, `crates/cli/src/stages/route_data_db.rs`, `crates/routerd/src/watch.rs` (snapshot format and transport generation read path). Full row: `.claude/references/code-path-parity.md`.
-- **Innkeeper conversion**: `crates/bakers/src/coords.rs` (`lng_lat_to_client_xy` and `wow_to_lng_lat` round-trip). Full row: `.claude/references/code-path-parity.md`.
-- **`routerd` and `cli` telemetry twins**: `crates/routerd/src/telemetry.rs`, `crates/cli/src/telemetry.rs` (JSON log keys, key order, trace and span ids). Full row: `.claude/references/code-path-parity.md`.
-- **Client frame**: `crates/bakers/src/coords.rs`, `packages/engine/src/tiles/client-frame.ts`, `packages/engine/src/tiles/__fixtures__/client-frame-v1.json` (frame F to engine plane conversion). Full row: `.claude/references/code-path-parity.md`.
-- **Display height**: `crates/bakers/src/buildings/mod.rs`, `crates/bakers/src/buildings/mesh.rs`, `packages/engine/src/tiles/display-height.ts`, `packages/engine/src/tiles/__fixtures__/display-height-v1.json` (buildings display-height rule). Full row: `.claude/references/code-path-parity.md`.
-- **Display baseline**: `crates/bakers/src/world.rs`, `crates/cli/src/db/maps.rs`, `crates/bakers/src/dem.rs`, `crates/cli/src/stages/dem.rs`, `crates/cli/src/stages/buildings.rs`, `crates/cli/src/stages/foliage.rs`, `crates/cli/src/stages/terrain.rs`, `api/src/db/maps.repository.ts`, `api/src/services/maps.service.ts`, `packages/engine/src/tiles/client-frame.ts` (per-map display baseline `display_baseline_z` / `displayBaselineZYards` parity). Full row: `.claude/references/code-path-parity.md`.
-- **`WHPA` v1 hierarchical graph**: `crates/navmesh/src/whpa.rs`, `crates/navmesh/src/index.rs`, `crates/cli/src/stages/navmesh/publish.rs`, `docs/webgpu-architecture.md` (binary `WHPA` v1 wire format, `hpa-{h}.whpa` index naming and generation parity). Full row: `.claude/references/code-path-parity.md`.
+- **Area table**: `crates/navmesh/src/area.rs`, `crates/router/src/cost.rs`, `packages/engine/src/tiles/walk-classes.ts`
+- **Curated transports**: `docs/schemas/transports.v1.schema.json`, `crates/routedata/src/curated.rs`, `crates/routedata/tests/fixtures/transports.example.json`
+- **`WWLK` v1**: `crates/bakers/src/walk/mod.rs`, `crates/bakers/tests/fixtures/wwlk/synthetic-v1.{wwlk,json}`, `packages/engine/src/formats/wwlk.ts`, `apps/web/scripts/bench.mjs`
+- **C5 schema**: `crates/router/src/api.rs`, `packages/api-client/src/dto.ts`, `api/src/services/route-validation.ts`, `api/test/fixtures/route/*.json`, `docs/route-api.md`
+- **Route snapshot**: `crates/routedata/src/snapshot.rs`, `crates/routedata/tests/fixtures/snapshot.example.json`, `crates/cli/src/stages/route_data_db.rs`, `crates/routerd/src/watch.rs`
+- **Innkeeper conversion**: `crates/bakers/src/coords.rs`
+- **Telemetry twins**: `crates/routerd/src/telemetry.rs`, `crates/cli/src/telemetry.rs`
+- **Client frame**: `crates/bakers/src/coords.rs`, `packages/engine/src/tiles/client-frame.ts`, `packages/engine/src/tiles/__fixtures__/client-frame-v1.json`
+- **Display height**: `crates/bakers/src/buildings/mod.rs`, `crates/bakers/src/buildings/mesh.rs`, `packages/engine/src/tiles/display-height.ts`, `packages/engine/src/tiles/__fixtures__/display-height-v1.json`
+- **Display baseline**: `crates/bakers/src/world.rs`, `crates/cli/src/db/maps.rs`, `crates/bakers/src/dem.rs`, `crates/cli/src/stages/{dem,buildings,foliage,terrain}.rs`, `api/src/db/maps.repository.ts`, `api/src/services/maps.service.ts`, `packages/engine/src/tiles/client-frame.ts`
+- **`WHPA` v1**: `crates/navmesh/src/whpa.rs`, `crates/navmesh/src/index.rs`, `crates/cli/src/stages/navmesh/publish.rs`, `docs/webgpu-architecture.md`
 
 ## Anti-degradation governance
 
@@ -228,10 +170,8 @@ Moved to `.claude/references/architecture.md`, section "Anti-degradation governa
 
 ## Scratchpad
 
-- Everything that is not versioned goes in ONE folder per task: `.me/<slug>/`, the slug of the work's branch (e.g. `.me/add-login/` for `feature/add-login`). That covers issue briefs, plans, agent-generated docs, logs and command output, disposable scripts, sample repos, proposed file copies, binary fixtures and experiment notes. `.me/` is gitignored, except `.me/research/`, which is versioned (see "Project rules").
-- Never write scratch output to `/tmp`, `%TEMP%`, a tool-provided scratchpad or any other location. Every subagent prompt names the task folder explicitly.
-- Do NOT drop `NOTES.md`, `IMPLEMENTATION_PLAN.md`, or similar files into source trees. Use the scratchpad.
-- Place git worktrees under `.me/<task>/worktrees/<slug>`, never under `.worktrees/`: ESLint (`mise run check:fast` / `mise run lint`) ignores `.me/**` but walks `.worktrees/`.
+- Put unversioned task files (plans, logs, disposable scripts, binary fixtures) in `.me/<slug>/` (gitignored except `.me/research/`). Never use `/tmp`, `%TEMP%`, or source-tree `NOTES.md`.
+- Manual worktrees go under `.me/<task>/worktrees/<slug>`, never `.worktrees/` (ESLint ignores `.me/**` but walks `.worktrees/`).
 
 ## Per-subproject guidance
 

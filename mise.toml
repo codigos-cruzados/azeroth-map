@@ -87,6 +87,10 @@ run = "pnpm run boundaries"
 description = "Check the Rust crate graph: wowread and navmesh depend on no workspace crate, bakers on wowread and navmesh, router on navmesh and routedata, cli on wowread and bakers; only navmesh declares navmesh-rs"
 run = "node scripts/check-crate-graph.mjs"
 
+[tasks."agent-docs:check"]
+description = "Validate agent artifacts and enforce the root AGENTS.md byte budget (<= 22,000 B LF)"
+run = "node scripts/check-agent-docs.mjs"
+
 [tasks."rust:check"]
 description = "Check Rust formatting (rustfmt) and lint with clippy pedantic, warnings as errors"
 run = [
@@ -100,7 +104,7 @@ run = "cargo deny check"
 
 [tasks.check]
 description = "Run every static check: formatting, lint, types, boundaries, Rust lint and graph, dependency audit"
-depends = ["format:check", "lint", "typecheck", "boundaries", "rust:check", "crates:check", "deny"]
+depends = ["format:check", "lint", "typecheck", "boundaries", "rust:check", "crates:check", "agent-docs:check", "deny"]
 
 [tasks."check:fast"]
 description = "Fast static checks for the Stop hook: types and lint only"

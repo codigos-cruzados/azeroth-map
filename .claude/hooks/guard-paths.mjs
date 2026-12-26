@@ -5,7 +5,8 @@
  * Blocks any tool call whose input touches a forbidden path:
  *
  * - `.me/sessions/` (exported session transcripts, never agent context), and
- * - the WoW install `G:\BattleNet\World of Warcraft\_forever_` (a read-only data source).
+ * - the WoW install `<WOW_INSTALL>/_forever_` (a read-only data source; `WOW_INSTALL` resolves from the environment,
+ *   then `<CLAUDE_PROJECT_DIR>/.env`, falling back to the owner's default install path).
  *
  * The hook reads the tool-call JSON on stdin. When a path matches, it writes the reason to stderr and exits with
  * code 2, which makes Claude Code reject the call and show the reason to the agent. Otherwise it exits with 0.
@@ -13,8 +14,13 @@
  *
  * Logs are JSON lines on stderr. They never contain file contents, only the tool name and the rule that matched.
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+
+/**
+ * Default WoW install root used when neither `process.env.WOW_INSTALL` nor `.env` sets `WOW_INSTALL`.
+ */
+const DEFAULT_WOW_INSTALL = "G:/BattleNet/World of Warcraft";
 
 /**
  * Tool input fields that carry a path or a path-like pattern, per tool. Text bodies (`content`, `old_string`,
@@ -33,28 +39,132 @@ const PATH_FIELDS = {
 };
 
 /**
- * Forbidden path rules. Each pattern runs on a normalised string (lower case, forward slashes, no repeated
- * slashes), so `X:\Github\...\.me\sessions\a.jsonl`, `.me/sessions/a` and `cat .me/sessions/a` all match.
+ * Escapes regex metacharacters so a literal filesystem path can be embedded safely inside a `RegExp`.
  *
- * @type {ReadonlyArray<{ readonly name: string, readonly pattern: RegExp, readonly reason: string }>}
+ * @param {string} text Raw text to escape.
+ * @returns {string} Escaped regex source fragment.
  */
-const FORBIDDEN = [
-  {
-    name: "session-transcripts",
-    pattern: /(?:^|[^a-z0-9_.-])\.me\/sessions(?:\/|$|[\s'"`])/,
-    reason: ".me/sessions/ holds exported session transcripts. Agents never read, search or edit them (AGENTS.md).",
-  },
-  {
-    name: "wow-install-windows",
-    pattern: /(?:^|[^a-z0-9])g:\/battlenet\/world of warcraft\/_forever_(?:\/|$|[\s'"`])/,
-    reason: "The WoW install (G:\\BattleNet\\World of Warcraft\\_forever_) is read-only and off limits to tools.",
-  },
-  {
-    name: "wow-install-git-bash",
-    pattern: /(?:^|[^a-z0-9])\/g\/battlenet\/world of warcraft\/_forever_(?:\/|$|[\s'"`])/,
-    reason: "The WoW install (G:\\BattleNet\\World of Warcraft\\_forever_) is read-only and off limits to tools.",
-  },
-];
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Removes surrounding matching quotes or an unquoted inline comment from a `.env` value.
+ *
+ * @param {string} raw Raw value substring after `=`.
+ * @returns {string} Trimmed unquoted value.
+ */
+function parseEnvValue(raw) {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.startsWith("#")) {
+    return "";
+  }
+  const doubleQuoted = trimmed.match(/^"([^"]*)"(?:\s*#.*)?$/);
+  if (doubleQuoted !== null) {
+    return doubleQuoted[1].trim();
+  }
+  const singleQuoted = trimmed.match(/^'([^']*)'(?:\s*#.*)?$/);
+  if (singleQuoted !== null) {
+    return singleQuoted[1].trim();
+  }
+  const commentMatch = trimmed.match(/^(.*?)\s+#/);
+  const withoutComment = commentMatch === null ? trimmed : commentMatch[1];
+  return withoutComment.trim();
+}
+
+/**
+ * Resolves the configured WoW install root from `process.env.WOW_INSTALL`, else `<projectDir>/.env`, else
+ * {@link DEFAULT_WOW_INSTALL}.
+ *
+ * @param {string} projectDir Repository root directory containing an optional `.env` file.
+ * @returns {string} Resolved WoW install root path.
+ */
+function resolveWowInstall(projectDir) {
+  const fromEnv = typeof process.env.WOW_INSTALL === "string" ? process.env.WOW_INSTALL.trim() : "";
+  if (fromEnv.length > 0) {
+    return fromEnv;
+  }
+
+  const envPath = resolve(projectDir, ".env");
+  if (existsSync(envPath)) {
+    try {
+      const content = readFileSync(envPath, "utf8");
+      const lines = content.split(/\r?\n/);
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed.length === 0 || trimmed.startsWith("#")) {
+          continue;
+        }
+        const match = trimmed.match(/^(?:export\s+)?WOW_INSTALL\s*=\s*(.*)$/);
+        if (match !== null) {
+          const parsed = parseEnvValue(match[1]);
+          if (parsed.length > 0) {
+            return parsed;
+          }
+        }
+      }
+    } catch (error) {
+      log("warn", "guard.dotenv_read_failed", { message: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
+  return DEFAULT_WOW_INSTALL;
+}
+
+/**
+ * Builds the forbidden path rules for the current project root, protecting `.me/sessions/` and `<WOW_INSTALL>/_forever_`
+ * across Windows, Git Bash, and POSIX path notations.
+ *
+ * @param {string} projectDir Repository root directory.
+ * @returns {ReadonlyArray<{ readonly name: string, readonly pattern: RegExp, readonly reason: string }>} Active rules.
+ */
+function buildForbiddenRules(projectDir) {
+  /** @type {Array<{ readonly name: string, readonly pattern: RegExp, readonly reason: string }>} */
+  const rules = [
+    {
+      name: "session-transcripts",
+      pattern: /(?:^|[^a-z0-9_.-])\.me\/sessions(?:\/|$|[\s'"`])/,
+      reason: ".me/sessions/ holds exported session transcripts. Agents never read, search or edit them (AGENTS.md).",
+    },
+  ];
+
+  const rawRoot = resolveWowInstall(projectDir);
+  const normalizedRoot = normalise(rawRoot).replace(/\/+$/, "");
+  const baseRoot = normalizedRoot.endsWith("/_forever_")
+    ? normalizedRoot.slice(0, -"/_forever_".length)
+    : normalizedRoot;
+  if (baseRoot.length === 0 || baseRoot === "/") {
+    return rules;
+  }
+
+  const installLabel = "The WoW install (<WOW_INSTALL>/_forever_) is read-only and off limits to tools.";
+  const windowsMatch = baseRoot.match(/^([a-z]):\/(.+)$/);
+  if (windowsMatch !== null) {
+    const drive = windowsMatch[1];
+    const rest = windowsMatch[2];
+    const winTarget = `${drive}:/${rest}/_forever_`;
+    const bashTarget = `/${drive}/${rest}/_forever_`;
+    rules.push({
+      name: "wow-install-windows",
+      pattern: new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(winTarget)}(?:/|$|[\\s'"\`])`),
+      reason: installLabel,
+    });
+    rules.push({
+      name: "wow-install-git-bash",
+      pattern: new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(bashTarget)}(?:/|$|[\\s'"\`])`),
+      reason: installLabel,
+    });
+    return rules;
+  }
+
+  const posixTarget = `${baseRoot}/_forever_`;
+  rules.push({
+    name: "wow-install-posix",
+    pattern: new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(posixTarget)}(?:/|$|[\\s'"\`])`),
+    reason: installLabel,
+  });
+  return rules;
+}
 
 /**
  * Writes one structured log record as a JSON line on stderr.
@@ -112,13 +222,14 @@ function pathValues(toolName, toolInput) {
  * Finds the first forbidden rule that one of the values matches.
  *
  * @param {string[]} values Raw path-like values from the tool input.
+ * @param {ReadonlyArray<{ readonly name: string, readonly pattern: RegExp, readonly reason: string }>} rules Active rules.
  * @returns {{ readonly name: string, readonly reason: string, readonly value: string } | undefined} The matching
  * rule and the value that matched, or undefined when every value is allowed.
  */
-function findViolation(values) {
+function findViolation(values, rules) {
   for (const value of values) {
     const normalised = normalise(value);
-    for (const rule of FORBIDDEN) {
+    for (const rule of rules) {
       if (rule.pattern.test(normalised)) {
         return { name: rule.name, reason: rule.reason, value };
       }
@@ -149,16 +260,15 @@ function guard(rawInput) {
       ? /** @type {Record<string, unknown>} */ (hookInput.tool_input)
       : {};
 
-  const violation = findViolation(pathValues(toolName, toolInput));
+  const projectDir = resolve(process.env.CLAUDE_PROJECT_DIR ?? ".");
+  const violation = findViolation(pathValues(toolName, toolInput), buildForbiddenRules(projectDir));
   if (violation === undefined) {
     log("debug", "guard.allowed", { tool: toolName });
     return 0;
   }
 
   log("warn", "guard.blocked", { tool: toolName, rule: violation.name });
-  process.stderr.write(
-    `Blocked ${toolName}: ${violation.reason} Use another path. Project root: ${resolve(process.env.CLAUDE_PROJECT_DIR ?? ".")}\n`,
-  );
+  process.stderr.write(`Blocked ${toolName}: ${violation.reason} Use another path. Project root: ${projectDir}\n`);
   return 2;
 }
 

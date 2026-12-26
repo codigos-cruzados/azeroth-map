@@ -16,7 +16,7 @@ Docs: `docs/webgpu-architecture.md` (sections 3 to 12, 18 and 19), `docs/perf-va
 
 - `src/index.ts`: the only public entry. `src/core/compose.ts`: the composition root, the only place that wires adapters.
 - `src/core/`: interfaces.
-- Pure: `src/{tiles,camera,budget,formats,stats}/`, `src/clock/{clock,easing}.ts`, `src/resources/{registry,vram-lru}.ts`.
+- Pure: `src/{tiles,camera,budget,formats,stats}/`, `src/clock/{engine-clock,easing,animation-registry,frame-demand,tween}.ts`, `src/resources/{registry,vram-lru,chunking,upload-queue}.ts`, `src/picking/pick-table.ts`.
   - Pure overlay/routing files under `src/tiles/` (`client-frame.ts`, `display-height.ts`, `terrain-grid.ts`, `terrain-surface.ts`, `overlay-variants.ts`, `walk-index.ts`, `walk-classes.ts`) and `src/formats/` (`wwlk.ts`): pure, no GPU, no fetch.
 - Adapters: `src/{device,workers,log}/`, `src/clock/frame-loop.ts`, `src/resources/{texture-pool,buffer-pool}.ts`.
 - Layers: `src/layers/<name>/`. `planner.ts` is pure; `adapter.ts` and `layer.ts` use the GPU.
@@ -37,6 +37,7 @@ Docs: `docs/webgpu-architecture.md` (sections 3 to 12, 18 and 19), `docs/perf-va
 - Never set `needsFrame: true` from per-frame uniform writes that drain in the same frame; preserve 0 rAF frames and 0 GPU submits during stationary idle.
 - Skip empty compute passes when no active layer uses compute.
 - Keep `camera/` and `tiles/` hot paths cached and allocation-free per frame.
+- **WebGPU layer resource discipline:** bound slot residency to pool capacity, protect active `uploading` slots in `VramLru`, cancel off-screen `UploadQueue` jobs with `ImageBitmap` cleanup, schedule secondary layers/overlays below `imagery`/`dem` via `PRIORITY_BAND_*`, align 2.5D `heightRangeYards` and error thresholds with terrain (`0.55 * tiltFactorFromPitch`), and keep idle GPU submits at `0`.
 - Reuse a persistent `OffscreenCanvas` per decode worker and omit per-tile debug `postMessage` logs on hot paths.
 
 ## Overview
