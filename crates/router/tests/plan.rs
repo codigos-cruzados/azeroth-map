@@ -16,7 +16,7 @@ use router::api::{
     RouterProfile, RouterRouteRequestV1, StopInput, UnavailableCode, WarningCode,
 };
 use router::clock::Deadline;
-use router::cost::CostModel;
+use router::cost::{CostModel, UsableLink};
 use router::danger::MaskCache;
 use router::edgecache::EdgeCache;
 use router::model::{LegMode, ResolvedOptions, ResolvedProfile, VariantKind};
@@ -1390,6 +1390,356 @@ fn safer_with_equal_materialized_danger_is_demoted_to_no_safer_route() {
         "no remaining variant may reference removed safer: {:?}",
         resp.variants
     );
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    reason = "integration test covering whole-second safer demotion and keep rules"
+)]
+fn safer_whole_second_demotion_matrix() {
+    let data = synthetic_grid_data();
+    let (hx, hy) = cell_center(0, 4);
+    let mut req = base_request(vec![
+        StopInput {
+            map_id: MAP_A,
+            x: hx,
+            y: hy,
+            z: Some(0.0),
+        },
+        StopInput {
+            map_id: MAP_A,
+            x: hx,
+            y: hy - 100.0,
+            z: Some(0.0),
+        },
+    ]);
+    req.options = Some(RouteOptions {
+        variants: Some(vec![VariantKind::Fastest, VariantKind::Safer]),
+        avoid_steep: Some(false),
+        use_hearthstone: Some(false),
+        densify_yd: Some(0.0),
+    });
+
+    let profile = ResolvedProfile::from_request(&req);
+    let options = ResolvedOptions::from_request(&req);
+    let cost =
+        CostModel::new(&profile, &options, &data.snapshot().constants, &[]).expect("cost model");
+
+    // Build a polyline staying inside AREA_HIGH (rows 4..8, cols 0..16) with exact total length
+    // `target_duration_s * 7.0` yd so build_legs materializes that exact danger_sec.
+    let zigzag_in_high = |target_duration_s: f64, y_shift: f32| -> Vec<WorldPoint> {
+        let mut remaining = target_duration_s * 7.0;
+        let span = 400.0_f64;
+        let y0 = hy as f32 + y_shift;
+        let mut pts = vec![WorldPoint {
+            x: hx as f32,
+            y: y0,
+            z: 0.0,
+        }];
+        let mut going_west = true;
+        while remaining > span {
+            let next_y = if going_west { y0 - span as f32 } else { y0 };
+            pts.push(WorldPoint {
+                x: hx as f32,
+                y: next_y,
+                z: 0.0,
+            });
+            remaining -= span;
+            going_west = !going_west;
+        }
+        let last_y = if going_west {
+            y0 - remaining as f32
+        } else {
+            y0 - span as f32 + remaining as f32
+        };
+        pts.push(WorldPoint {
+            x: hx as f32,
+            y: last_y,
+            z: 0.0,
+        });
+        pts
+    };
+
+    let run_case = |fast_pts: &[WorldPoint], safe_pts: &[WorldPoint]| {
+        let mut oracle = FakeOracle::new(MAP_A);
+        oracle.set_walk(
+            100,
+            101,
+            WalkOutcome::Found(walk_edge_exact(fast_pts, &cost)),
+        );
+        oracle.set_walk_script(
+            100,
+            101,
+            RegionTag::Blocked,
+            WalkScript::Outcome(WalkOutcome::Found(walk_edge_exact(safe_pts, &cost))),
+        );
+        let mut oracles = FakeOracleSet::default();
+        oracles.insert(oracle);
+        let clock = ManualClock::new(0);
+        let edge_cache = EdgeCache::new();
+        let masks = MaskCache::new();
+        let terminals = BTreeMap::new();
+        let nav_gens = default_nav_gens();
+        let excluded_elevators = BTreeSet::new();
+        let inputs = PlanInputs {
+            route: &data,
+            terminals: &terminals,
+            usable_links: &[],
+            nav_generations: &nav_gens,
+            maps_with_excluded_elevators: &excluded_elevators,
+            edge_cache: &edge_cache,
+            masks: &masks,
+            clock: &clock,
+            deadline: Deadline::after(&clock, 5_000),
+        };
+        plan_request(&inputs, &req, &mut oracles)
+            .expect("plan_request")
+            .0
+    };
+
+    // 1. 182.8 s vs 183.2 s both round to 183 s -> demoted to no_safer_route.
+    let resp_jitter = run_case(&zigzag_in_high(183.2, 0.0), &zigzag_in_high(182.8, -1.0));
+    assert!(
+        resp_jitter
+            .variants
+            .iter()
+            .all(|v| v.kind != VariantKind::Safer)
+    );
+    assert!(
+        resp_jitter
+            .unavailable
+            .iter()
+            .any(|u| u.kind == VariantKind::Safer && u.code == UnavailableCode::NoSaferRoute)
+    );
+
+    // 2. 182.0 s vs 183.0 s differs by a whole second -> kept.
+    let resp_whole = run_case(&zigzag_in_high(183.0, 0.0), &zigzag_in_high(182.0, -1.0));
+    let fast_whole = resp_whole
+        .variants
+        .iter()
+        .find(|v| v.kind == VariantKind::Fastest)
+        .expect("fastest");
+    let safe_whole = resp_whole
+        .variants
+        .iter()
+        .find(|v| v.kind == VariantKind::Safer)
+        .unwrap_or_else(|| {
+            panic!(
+                "safer with 182s vs 183s must be kept; variants={:?} unavailable={:?}",
+                resp_whole
+                    .variants
+                    .iter()
+                    .map(|v| (v.kind, v.summary.danger_sec, v.summary.danger_stops))
+                    .collect::<Vec<_>>(),
+                resp_whole.unavailable
+            )
+        });
+    assert!((fast_whole.summary.danger_sec - 183.0).abs() < 0.1);
+    assert!((safe_whole.summary.danger_sec - 182.0).abs() < 0.1);
+    assert!(
+        resp_whole
+            .unavailable
+            .iter()
+            .all(|u| u.kind != VariantKind::Safer)
+    );
+
+    // 3. 0.0 s vs 0.4 s rounds to 0 s on both, but zero danger keeps safer.
+    let (sx, sy) = cell_center(0, 1);
+    let mut zero_req = req.clone();
+    zero_req.stops = vec![
+        StopInput {
+            map_id: MAP_A,
+            x: hx,
+            y: hy,
+            z: Some(0.0),
+        },
+        StopInput {
+            map_id: MAP_A,
+            x: hx,
+            y: hy - 2.8,
+            z: Some(0.0),
+        },
+    ];
+    let z_start = WorldPoint {
+        x: hx as f32,
+        y: hy as f32,
+        z: 0.0,
+    };
+    let z_end_fast = WorldPoint {
+        x: hx as f32,
+        y: (hy - 2.8) as f32,
+        z: 0.0,
+    };
+    let z_safe_a = WorldPoint {
+        x: sx as f32,
+        y: sy as f32,
+        z: 0.0,
+    };
+    let z_safe_b = WorldPoint {
+        x: (sx + 2.8) as f32,
+        y: sy as f32,
+        z: 0.0,
+    };
+    let mut z_oracle = FakeOracle::new(MAP_A);
+    z_oracle.set_walk(
+        100,
+        101,
+        WalkOutcome::Found(walk_edge_exact(&[z_start, z_end_fast], &cost)),
+    );
+    z_oracle.set_walk_script(
+        100,
+        101,
+        RegionTag::Blocked,
+        WalkScript::Outcome(WalkOutcome::Found(walk_edge_exact(
+            &[z_safe_a, z_safe_b],
+            &cost,
+        ))),
+    );
+    let mut z_oracles = FakeOracleSet::default();
+    z_oracles.insert(z_oracle);
+    let z_clock = ManualClock::new(0);
+    let z_cache = EdgeCache::new();
+    let z_masks = MaskCache::new();
+    let z_terms = BTreeMap::new();
+    let z_gens = default_nav_gens();
+    let z_excl = BTreeSet::new();
+    let z_inputs = PlanInputs {
+        route: &data,
+        terminals: &z_terms,
+        usable_links: &[],
+        nav_generations: &z_gens,
+        maps_with_excluded_elevators: &z_excl,
+        edge_cache: &z_cache,
+        masks: &z_masks,
+        clock: &z_clock,
+        deadline: Deadline::after(&z_clock, 5_000),
+    };
+    let (resp_zero, _) = plan_request(&z_inputs, &zero_req, &mut z_oracles).expect("zero case");
+    let z_fast_d = resp_zero
+        .variants
+        .iter()
+        .find(|v| v.kind == VariantKind::Fastest)
+        .expect("fastest")
+        .summary
+        .danger_sec;
+    let z_safe_d = resp_zero
+        .variants
+        .iter()
+        .find(|v| v.kind == VariantKind::Safer)
+        .expect("safer with 0.0s vs 0.4s must be kept")
+        .summary
+        .danger_sec;
+    assert!((z_fast_d - 0.4).abs() < 0.05, "got {z_fast_d}");
+    assert!(z_safe_d == 0.0, "got {z_safe_d}");
+    assert!(
+        resp_zero
+            .unavailable
+            .iter()
+            .all(|u| u.kind != VariantKind::Safer)
+    );
+
+    // 4. Same rounded danger_sec (~183 s) with fewer danger_stops on safer -> kept.
+    let usable = [UsableLink {
+        link_id: 1,
+        time_s: 1.0,
+        is_estimated: false,
+    }];
+    let lift_cost = CostModel::new(&profile, &options, &data.snapshot().constants, &usable)
+        .expect("lift cost model");
+    let fast_walk_pts = zigzag_in_high(183.2, 0.0);
+    let mut fast_corners: Vec<Corner> = fast_walk_pts
+        .iter()
+        .map(|&point| Corner {
+            point,
+            area: SurfaceArea::Ground,
+            indoor: false,
+            link_id: None,
+        })
+        .collect();
+    let lift_from = *fast_walk_pts.last().expect("last");
+    let lift_to = WorldPoint {
+        x: lift_from.x,
+        y: lift_from.y,
+        z: 20.0,
+    };
+    fast_corners.push(Corner {
+        point: lift_from,
+        area: SurfaceArea::Elevator,
+        indoor: false,
+        link_id: Some(1),
+    });
+    fast_corners.push(Corner {
+        point: lift_to,
+        area: SurfaceArea::Ground,
+        indoor: false,
+        link_id: None,
+    });
+    let (lift_dur, _) = lift_cost.walk_duration(&fast_corners);
+    let fast_len: f64 = fast_corners
+        .windows(2)
+        .map(|p| {
+            let dx = f64::from(p[1].point.x) - f64::from(p[0].point.x);
+            let dy = f64::from(p[1].point.y) - f64::from(p[0].point.y);
+            let dz = f64::from(p[1].point.z) - f64::from(p[0].point.z);
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        })
+        .sum();
+    let fast_with_lift = WalkEdge {
+        corners: fast_corners,
+        duration_s: lift_dur,
+        length_yd: fast_len,
+        approximate: None,
+        tiles_missing: false,
+    };
+    let mut s_oracle = FakeOracle::new(MAP_A);
+    s_oracle.set_walk(100, 101, WalkOutcome::Found(fast_with_lift));
+    s_oracle.set_walk_script(
+        100,
+        101,
+        RegionTag::Blocked,
+        WalkScript::Outcome(WalkOutcome::Found(walk_edge_exact(
+            &zigzag_in_high(182.8, -1.0),
+            &lift_cost,
+        ))),
+    );
+    let mut s_oracles = FakeOracleSet::default();
+    s_oracles.insert(s_oracle);
+    let s_clock = ManualClock::new(0);
+    let s_cache = EdgeCache::new();
+    let s_masks = MaskCache::new();
+    let s_terms = BTreeMap::new();
+    let s_gens = default_nav_gens();
+    let s_excl = BTreeSet::new();
+    let s_inputs = PlanInputs {
+        route: &data,
+        terminals: &s_terms,
+        usable_links: &usable,
+        nav_generations: &s_gens,
+        maps_with_excluded_elevators: &s_excl,
+        edge_cache: &s_cache,
+        masks: &s_masks,
+        clock: &s_clock,
+        deadline: Deadline::after(&s_clock, 5_000),
+    };
+    let (resp_stops, _) = plan_request(&s_inputs, &req, &mut s_oracles).expect("stops case");
+    let fastest_stops = resp_stops
+        .variants
+        .iter()
+        .find(|v| v.kind == VariantKind::Fastest)
+        .expect("fastest")
+        .summary
+        .danger_stops;
+    let safer_stops = resp_stops
+        .variants
+        .iter()
+        .find(|v| v.kind == VariantKind::Safer)
+        .expect("safer with fewer danger_stops must be kept")
+        .summary
+        .danger_stops;
+    assert_eq!(fastest_stops, 2);
+    assert_eq!(safer_stops, 0);
 }
 
 #[test]

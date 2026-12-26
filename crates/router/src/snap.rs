@@ -198,6 +198,54 @@ fn build_too_far<B: SnapBackend>(
     })
 }
 
+/// Retained levels within `radius_yd` and the subset that passed the escape test.
+struct TestedLevels<L> {
+    all: Vec<L>,
+    escaping: Vec<L>,
+}
+
+/// Filters `levels` to `radius_yd`, keeps at most [`SNAP_MAX_LEVELS`] closest (ties to higher `z`),
+/// and runs the escape test on each retained level.
+///
+/// # Errors
+/// Propagates any [`OracleError`] from [`SnapBackend::escapes`].
+fn select_and_test_levels<B: SnapBackend>(
+    backend: &mut B,
+    mut levels: Vec<B::Level>,
+    radius_yd: f32,
+) -> Result<TestedLevels<B::Level>, OracleError> {
+    // Drop polygons outside the horizontal radius_yd circle (caught only by square AABB overlap)
+    // so they cannot shadow closer walkable levels.
+    levels.retain(|lvl| backend.moved_yd(lvl) <= radius_yd);
+    if levels.is_empty() {
+        return Ok(TestedLevels {
+            all: Vec::new(),
+            escaping: Vec::new(),
+        });
+    }
+
+    // Step 3: keep at most SNAP_MAX_LEVELS with smallest moved_yd, ties to the higher level.
+    levels.sort_by(|a, b| {
+        backend
+            .moved_yd(a)
+            .total_cmp(&backend.moved_yd(b))
+            .then_with(|| backend.point(b).z.total_cmp(&backend.point(a).z))
+    });
+    levels.truncate(SNAP_MAX_LEVELS);
+
+    // Step 4: drop sealed pockets unless every level is closed.
+    let mut escaping = Vec::with_capacity(levels.len());
+    for level in &levels {
+        if backend.escapes(level)? {
+            escaping.push(level.clone());
+        }
+    }
+    Ok(TestedLevels {
+        all: levels,
+        escaping,
+    })
+}
+
 /// Executes the full XY snap procedure (part 04 section 5.2) over `backend`.
 ///
 /// On [`SnapResult::Snapped`], returns `Some(chosen_level)` so the caller can register its opaque
@@ -220,7 +268,7 @@ pub fn snap_point<B: SnapBackend>(
         .levels
         .iter()
         .any(|lvl| backend.moved_yd(lvl) <= input.radius_yd);
-    let (mut levels, truncated_guessed) = if narrow_has_within_radius {
+    let (levels, mut truncated_guessed) = if narrow_has_within_radius {
         (narrow.levels, narrow.truncated_guessed)
     } else {
         let wide = resolve_column(backend, input.map_id, input.x, input.y, input.radius_yd)?;
@@ -228,35 +276,30 @@ pub fn snap_point<B: SnapBackend>(
         (wide.levels, wide.truncated_guessed)
     };
 
-    // Drop polygons outside the horizontal radius_yd circle (caught only by square AABB overlap)
-    // so they cannot shadow closer walkable levels.
-    levels.retain(|lvl| backend.moved_yd(lvl) <= input.radius_yd);
-
-    if levels.is_empty() {
+    let tested = select_and_test_levels(backend, levels, input.radius_yd)?;
+    if tested.all.is_empty() {
         let too_far = build_too_far(backend, input, tiles_missing)?;
         return Ok((too_far, None));
     }
 
-    // Step 3: keep at most SNAP_MAX_LEVELS with smallest moved_yd, ties to the higher level.
-    levels.sort_by(|a, b| {
-        backend
-            .moved_yd(a)
-            .total_cmp(&backend.moved_yd(b))
-            .then_with(|| backend.point(b).z.total_cmp(&backend.point(a).z))
-    });
-    levels.truncate(SNAP_MAX_LEVELS);
-
-    // Step 4: drop sealed pockets unless every level is closed.
-    let mut escaping = Vec::with_capacity(levels.len());
-    for level in &levels {
-        if backend.escapes(level)? {
-            escaping.push(level.clone());
+    // If the narrow column only hit sealed pockets (for example a counter, roof or lift pillar),
+    // widen to input.radius_yd and prefer escaping levels before falling back to the sealed ones.
+    let mut kept = if tested.escaping.is_empty() {
+        if narrow_has_within_radius && input.radius_yd > SNAP_NARROW_HALF_YD {
+            let wide = resolve_column(backend, input.map_id, input.x, input.y, input.radius_yd)?;
+            tiles_missing |= wide.tiles_missing;
+            let wide_tested = select_and_test_levels(backend, wide.levels, input.radius_yd)?;
+            if wide_tested.escaping.is_empty() {
+                tested.all
+            } else {
+                truncated_guessed = wide.truncated_guessed;
+                wide_tested.escaping
+            }
+        } else {
+            tested.all
         }
-    }
-    let mut kept = if escaping.is_empty() {
-        levels
     } else {
-        escaping
+        tested.escaping
     };
 
     // Order kept levels highest first for level selection and alternatives.
