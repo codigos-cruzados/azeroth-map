@@ -114,6 +114,7 @@ depends = ["typecheck", "lint"]
 description = "Run every unit test suite: the JavaScript packages and api (vitest) and the Rust crates"
 run = [
   "pnpm -r --if-present run test",
+  "node --test scripts/agent-docs.test.mjs",
   "cargo test --workspace",
   "mise run coverage",
 ]

@@ -45,13 +45,32 @@ function parseWarningCount(output) {
 }
 
 /**
- * Runs `.claude/scripts/validate-artifacts.mjs` against the repository root.
+ * Parses an optional `--root <dir>` argument from `process.argv`.
  *
+ * @returns {string | null} Resolved target root path, or `null` when arguments are invalid.
+ */
+function parseTargetRoot() {
+  const index = process.argv.indexOf("--root");
+  if (index === -1) {
+    return REPO_ROOT;
+  }
+  const value = process.argv[index + 1];
+  if (value === undefined || value.length === 0 || value.startsWith("--")) {
+    log("error", "agent_docs.invalid_args", { message: "--root requires a directory path" });
+    return null;
+  }
+  return resolve(value);
+}
+
+/**
+ * Runs `.claude/scripts/validate-artifacts.mjs` against the target root directory.
+ *
+ * @param {string} targetRoot Target repository root passed to the validator.
  * @returns {{ readonly ok: boolean, readonly warnings: number }} Validation outcome and warning count.
  */
-function runArtifactValidator() {
+function runArtifactValidator(targetRoot) {
   const validatorPath = resolve(REPO_ROOT, ".claude", "scripts", "validate-artifacts.mjs");
-  const result = spawnSync(process.execPath, [validatorPath, "--root", REPO_ROOT], {
+  const result = spawnSync(process.execPath, [validatorPath, "--root", targetRoot], {
     cwd: REPO_ROOT,
     encoding: "utf8",
   });
@@ -72,25 +91,43 @@ function runArtifactValidator() {
 }
 
 /**
- * Measures LF-normalized UTF-8 byte length of root `AGENTS.md`.
+ * Measures LF-normalized UTF-8 byte length of `<targetRoot>/AGENTS.md`.
  *
- * @returns {number} Byte count after normalizing CRLF to LF.
- * @throws {Error} When `AGENTS.md` cannot be read.
+ * @param {string} targetRoot Target repository root containing `AGENTS.md`.
+ * @returns {number | null} Byte count after normalizing CRLF to LF, or `null` when `AGENTS.md` cannot be read.
  */
-function measureRootAgentsBytes() {
-  const raw = readFileSync(resolve(REPO_ROOT, "AGENTS.md"), "utf8");
-  const normalized = raw.replace(/\r\n/g, "\n");
-  return Buffer.byteLength(normalized, "utf8");
+function measureRootAgentsBytes(targetRoot) {
+  const agentsPath = resolve(targetRoot, "AGENTS.md");
+  try {
+    const raw = readFileSync(agentsPath, "utf8");
+    const normalized = raw.replace(/\r\n/g, "\n");
+    return Buffer.byteLength(normalized, "utf8");
+  } catch (error) {
+    log("error", "agent_docs.root_read_failed", {
+      message: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
 }
 
 /**
  * Entry point running both agent-doc checks and setting `process.exitCode`.
  */
 function main() {
-  const validator = runArtifactValidator();
-  const rootBytes = measureRootAgentsBytes();
-  const withinBudget = rootBytes <= MAX_ROOT_AGENTS_BYTES;
+  const targetRoot = parseTargetRoot();
+  if (targetRoot === null) {
+    process.exitCode = 1;
+    return;
+  }
 
+  const validator = runArtifactValidator(targetRoot);
+  const rootBytes = measureRootAgentsBytes(targetRoot);
+  if (rootBytes === null) {
+    process.exitCode = 1;
+    return;
+  }
+
+  const withinBudget = rootBytes <= MAX_ROOT_AGENTS_BYTES;
   if (!withinBudget) {
     log("error", "agent_docs.root_bytes_exceeded", {
       root_bytes: rootBytes,
