@@ -634,8 +634,9 @@ fn try_recover_unreachable_fastest(
 }
 
 /// Demotes `safer` to `unavailable` with [`UnavailableCode::NoSaferRoute`] if materialized danger
-/// at displayed precision (`summary.danger_sec`, `summary.danger_stops`) is not strictly lower than
-/// `fastest`, promoting any variant that referenced `same_as: Some(VariantKind::Safer)`.
+/// at UI displayed whole-second precision (`summary.danger_sec.round()`, `summary.danger_stops`)
+/// is not strictly lower than `fastest` (keeping `safer` when it reduces danger to exactly `0.0`
+/// from a positive `fastest`), promoting any variant that referenced `same_as: Some(VariantKind::Safer)`.
 fn demote_equal_danger_safer(variants: &mut Vec<RouteVariant>, unavailable: &mut Vec<Unavailable>) {
     let Some(fastest_summary) = variants
         .iter()
@@ -651,9 +652,14 @@ fn demote_equal_danger_safer(variants: &mut Vec<RouteVariant>, unavailable: &mut
         variants[safer_pos].summary.danger_sec,
         variants[safer_pos].summary.danger_stops,
     );
-    let strictly_safer = match safer_summary.0.total_cmp(&fastest_summary.0) {
+    let safer_round = safer_summary.0.round();
+    let fastest_round = fastest_summary.0.round();
+    let strictly_safer = match safer_round.total_cmp(&fastest_round) {
         Ordering::Less => true,
-        Ordering::Equal => safer_summary.1 < fastest_summary.1,
+        Ordering::Equal => {
+            (safer_summary.0 == 0.0 && fastest_summary.0 > 0.0)
+                || safer_summary.1 < fastest_summary.1
+        }
         Ordering::Greater => false,
     };
     if strictly_safer {
@@ -1378,7 +1384,7 @@ mod tests {
     }
 
     #[test]
-    fn demote_equal_danger_safer_keeps_strictly_lower_danger_sec_and_handles_missing_variants() {
+    fn demote_equal_danger_safer_uses_whole_second_precision_and_zero_exception() {
         let mut variants = Vec::new();
         let mut unavailable = Vec::new();
         demote_equal_danger_safer(&mut variants, &mut unavailable);
@@ -1394,6 +1400,7 @@ mod tests {
         demote_equal_danger_safer(&mut variants, &mut unavailable);
         assert!(unavailable.is_empty());
 
+        // 11.9 s vs 12.0 s both display as 12 s and safer does not reduce stops (5 vs 0) -> demoted.
         variants.push(RouteVariant {
             kind: VariantKind::Safer,
             same_as: None,
@@ -1401,6 +1408,26 @@ mod tests {
             summary: summary(11.9, 5),
             legs: Vec::new(),
         });
+        demote_equal_danger_safer(&mut variants, &mut unavailable);
+        assert!(variants.iter().all(|v| v.kind != VariantKind::Safer));
+        assert_eq!(unavailable.len(), 1);
+
+        // 11.0 s vs 12.0 s differs by a whole second -> kept.
+        unavailable.clear();
+        variants.push(RouteVariant {
+            kind: VariantKind::Safer,
+            same_as: None,
+            fully_avoids_danger: Some(false),
+            summary: summary(11.0, 5),
+            legs: Vec::new(),
+        });
+        demote_equal_danger_safer(&mut variants, &mut unavailable);
+        assert!(variants.iter().any(|v| v.kind == VariantKind::Safer));
+        assert!(unavailable.is_empty());
+
+        // 0.0 s vs 0.4 s rounds to 0 s on both, but zero-danger exception keeps safer.
+        variants[0].summary = summary(0.4, 0);
+        variants[1].summary = summary(0.0, 0);
         demote_equal_danger_safer(&mut variants, &mut unavailable);
         assert!(variants.iter().any(|v| v.kind == VariantKind::Safer));
         assert!(unavailable.is_empty());

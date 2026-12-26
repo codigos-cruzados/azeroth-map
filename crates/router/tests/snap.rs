@@ -569,3 +569,140 @@ fn snap_falls_back_to_wide_when_narrow_only_hits_distant_aabb() {
         SnapResult::TooFar { .. } => panic!("expected Snapped on wide fallback"),
     }
 }
+
+#[test]
+fn snap_widens_to_radius_when_narrow_only_hits_sealed_pocket() {
+    // Narrow 0.5 yd query hits only a sealed pocket (e.g. counter/roof). Wide 40 yd query holds
+    // both the sealed pocket, a closer escaping floor, and a higher escaping floor.
+    let make_backend = || {
+        FakeColumnBackend::new(vec![
+            (
+                SNAP_NARROW_HALF_YD,
+                BackendColumn {
+                    levels: vec![FakeLevel::new(0.0, 0.0, 8.0, 0.1, false)],
+                    empty: false,
+                    truncated: false,
+                    tiles_missing: false,
+                },
+            ),
+            (
+                40.0,
+                BackendColumn {
+                    levels: vec![
+                        FakeLevel::new(0.0, 0.0, 8.0, 0.1, false),
+                        FakeLevel::new(6.0, 0.0, 2.0, 6.0, true),
+                        FakeLevel::new(10.0, 0.0, 12.0, 10.0, true),
+                        FakeLevel::new(50.0, 0.0, 20.0, 50.0, true),
+                    ],
+                    empty: false,
+                    truncated: false,
+                    tiles_missing: true,
+                },
+            ),
+        ])
+    };
+
+    // UserStop picks highest escaping level within radius_yd (z = 12, ignores 50 yd outside radius).
+    let mut b_user = make_backend();
+    let (res_user, chosen_user) = snap_point(
+        &mut b_user,
+        &input_xy(0.0, 0.0, None, 40.0, SnapRule::UserStop),
+    )
+    .expect("user stop widens to escaping wide floor");
+    assert!(chosen_user.is_some());
+    assert_eq!(b_user.queried_extents, vec![SNAP_NARROW_HALF_YD, 40.0]);
+    match res_user {
+        SnapResult::Snapped {
+            at,
+            moved_yd,
+            level_guessed,
+            alternatives,
+            tiles_missing,
+        } => {
+            assert!((at.point.z - 12.0).abs() < 1e-4);
+            assert!((moved_yd - 10.0).abs() < 1e-4);
+            assert!(level_guessed);
+            assert!(tiles_missing);
+            assert_eq!(alternatives.len(), 1);
+            assert!((alternatives[0].z - 2.0).abs() < 1e-4);
+        }
+        SnapResult::TooFar { .. } => panic!("expected Snapped for UserStop"),
+    }
+
+    // Bind picks lowest escaping level within radius_yd (z = 2).
+    let mut b_bind = make_backend();
+    let (res_bind, chosen_bind) =
+        snap_point(&mut b_bind, &input_xy(0.0, 0.0, None, 40.0, SnapRule::Bind))
+            .expect("bind widens to escaping wide floor");
+    assert!(chosen_bind.is_some());
+    assert_eq!(b_bind.queried_extents, vec![SNAP_NARROW_HALF_YD, 40.0]);
+    match res_bind {
+        SnapResult::Snapped {
+            at,
+            moved_yd,
+            level_guessed,
+            alternatives,
+            tiles_missing,
+        } => {
+            assert!((at.point.z - 2.0).abs() < 1e-4);
+            assert!((moved_yd - 6.0).abs() < 1e-4);
+            assert!(level_guessed);
+            assert!(tiles_missing);
+            assert_eq!(alternatives.len(), 1);
+            assert!((alternatives[0].z - 12.0).abs() < 1e-4);
+        }
+        SnapResult::TooFar { .. } => panic!("expected Snapped for Bind"),
+    }
+}
+
+#[test]
+fn snap_keeps_sealed_narrow_pocket_when_wide_column_also_has_no_escaping_level() {
+    let mut backend = FakeColumnBackend::new(vec![
+        (
+            SNAP_NARROW_HALF_YD,
+            BackendColumn {
+                levels: vec![FakeLevel::new(0.0, 0.0, 8.0, 0.1, false)],
+                empty: false,
+                truncated: false,
+                tiles_missing: false,
+            },
+        ),
+        (
+            40.0,
+            BackendColumn {
+                levels: vec![
+                    FakeLevel::new(0.0, 0.0, 8.0, 0.1, false),
+                    FakeLevel::new(12.0, 0.0, 0.0, 12.0, false),
+                ],
+                empty: false,
+                truncated: true,
+                tiles_missing: true,
+            },
+        ),
+    ]);
+    let (res, chosen) = snap_point(
+        &mut backend,
+        &input_xy(0.0, 0.0, None, 40.0, SnapRule::UserStop),
+    )
+    .expect("sealed pocket kept when nothing escapes");
+    assert!(chosen.is_some());
+    assert_eq!(
+        backend.queried_extents,
+        vec![SNAP_NARROW_HALF_YD, 40.0, 20.0]
+    );
+    match res {
+        SnapResult::Snapped {
+            at,
+            moved_yd,
+            level_guessed,
+            tiles_missing,
+            ..
+        } => {
+            assert!((at.point.z - 8.0).abs() < 1e-4);
+            assert!((moved_yd - 0.1).abs() < 1e-4);
+            assert!(!level_guessed);
+            assert!(tiles_missing);
+        }
+        SnapResult::TooFar { .. } => panic!("expected Snapped fallback to sealed narrow pocket"),
+    }
+}
