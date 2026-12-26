@@ -681,7 +681,7 @@ export function registerLayers(
     terrain: terrain.surface,
     tilesBaseUrl,
     heightRangeYards,
-    ...(debug?.walkability ? { debugClassTarget: true } : {}),
+    ...(debug?.walkability ? { debugClassTarget: true, debugDepthSource: buildings.depthSource } : {}),
   });
   const route = factories.createRouteLayer({
     terrain: terrain.surface,
@@ -1302,7 +1302,13 @@ export class EngineBridge {
       }
     }
     const expected =
-      picked !== null && picked.surface !== null ? walkability.classAt(picked.surface.x, picked.surface.y) : null;
+      picked !== null && picked.surface !== null
+        ? walkability.classAt(
+            picked.surface.x,
+            picked.surface.y,
+            picked.layerId === "buildings" ? picked.surface.displayedZ : undefined,
+          )
+        : null;
     return {
       layer: picked?.layerId ?? null,
       drawn,

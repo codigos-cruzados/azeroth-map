@@ -65,6 +65,7 @@ function makeFakeController(overrides: Partial<ProfileController> = {}): Profile
     save: () => Promise.resolve(null),
     remove: () => Promise.resolve(false),
     innkeeperName: overrides.innkeeperName ?? (() => null),
+    setLocale: () => {},
     clearProblems: () => {},
     dispose: () => {},
   };

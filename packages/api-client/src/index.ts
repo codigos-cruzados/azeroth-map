@@ -41,6 +41,12 @@ export interface RequestOptions {
   readonly signal?: AbortSignal;
 }
 
+/** Options of {@link ApiClient.getRouteCatalog}. */
+export interface RouteCatalogOptions extends RequestOptions {
+  /** Optional display language for flight node names (`"en"` or `"es"`). */
+  readonly lang?: SearchLang;
+}
+
 /** Options of `createApiClient`. Every field is optional. */
 export interface ApiClientOptions {
   /**
@@ -92,15 +98,15 @@ export interface ApiClient {
   listLayerPoints(layer: LayerName, mapId: number, options?: RequestOptions): Promise<LayerFeatureCollection>;
 
   /**
-   * `GET /api/route-data/catalog?faction=`: flight nodes and innkeepers the profile editor offers for one faction.
+   * `GET /api/route-data/catalog?faction=&lang=`: flight nodes and innkeepers the profile editor offers for one faction.
    *
    * @param faction - Player faction.
-   * @param options - Cancellation.
+   * @param options - Optional cancellation signal and display language (`"en"` or `"es"`).
    * @returns The catalog of the current route-data generation.
-   * @throws ApiError with `code` `invalid_faction` on a 400, or `route_data_unavailable` on a 503.
+   * @throws ApiError with `code` `invalid_faction` or `invalid_lang` on a 400, or `route_data_unavailable` on a 503.
    * @throws NetworkError when no response arrives.
    */
-  getRouteCatalog(faction: Faction, options?: RequestOptions): Promise<RouteCatalogDto>;
+  getRouteCatalog(faction: Faction, options?: RouteCatalogOptions): Promise<RouteCatalogDto>;
 
   /**
    * `GET /api/search?q=&lang=es|en&limit=`: full-text and fuzzy search across map points and NPCs.
@@ -372,10 +378,14 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
     },
 
     async getRouteCatalog(faction, request) {
+      const params = new URLSearchParams({ faction });
+      if (request?.lang !== undefined) {
+        params.set("lang", request.lang);
+      }
       const spec: RequestSpec = {
         method: "GET",
         path: "/api/route-data/catalog",
-        query: new URLSearchParams({ faction }),
+        query: params,
         signal: request?.signal,
       };
       return readJson<RouteCatalogDto>(await send(config, spec), spec);

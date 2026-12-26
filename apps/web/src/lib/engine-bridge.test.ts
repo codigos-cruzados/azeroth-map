@@ -244,7 +244,11 @@ describe("EngineBridge Phase A layer wiring", () => {
   it("registers all layers in order: buildings, walkability, route, icons, labels last, and forwards debug flags", () => {
     const rig = createFakeRegistrationRig();
     const waterLayer: WaterLayer = { ...stubLayer("water"), setAnimated: vi.fn() };
-    const buildingsLayer: BuildingsLayer = { ...stubLayer("buildings"), indexLoaded: false };
+    const buildingsLayer: BuildingsLayer = {
+      ...stubLayer("buildings"),
+      indexLoaded: false,
+      depthSource: { encodeDebugDepth: vi.fn() },
+    };
     const walkabilityLayer: WalkabilityLayer = {
       ...stubLayer("walkability"),
       setMapFrames: vi.fn(),
@@ -316,6 +320,7 @@ describe("EngineBridge Phase A layer wiring", () => {
       tilesBaseUrl: "/tiles",
       heightRangeYards: DEFAULT_TERRAIN_HEIGHT_RANGE_YARDS,
       debugClassTarget: true,
+      debugDepthSource: buildingsLayer.depthSource,
     });
     expect(createRouteLayer).toHaveBeenCalledWith({
       terrain: rig.terrainSurface,
@@ -399,7 +404,11 @@ async function createAttachedBridgeRig(): Promise<{
 
   let latestLabels: readonly MapLabel[] = [];
   const waterLayer: WaterLayer = { ...stubLayer("water"), setAnimated: vi.fn() };
-  const buildingsLayer: BuildingsLayer = { ...stubLayer("buildings"), indexLoaded: false };
+  const buildingsLayer: BuildingsLayer = {
+    ...stubLayer("buildings"),
+    indexLoaded: false,
+    depthSource: { encodeDebugDepth: vi.fn() },
+  };
   const walkabilitySetMapFrames = vi.fn();
   const walkabilityLayer: WalkabilityLayer = {
     ...stubLayer("walkability"),
@@ -730,7 +739,11 @@ describe("EngineBridge route and walkability integration", () => {
   it("queues setMapFrames and setRoute before attach and replays them once layers register", async () => {
     const rig = createFakeRegistrationRig();
     const waterLayer: WaterLayer = { ...stubLayer("water"), setAnimated: vi.fn() };
-    const buildingsLayer: BuildingsLayer = { ...stubLayer("buildings"), indexLoaded: false };
+    const buildingsLayer: BuildingsLayer = {
+      ...stubLayer("buildings"),
+      indexLoaded: false,
+      depthSource: { encodeDebugDepth: vi.fn() },
+    };
     const walkabilitySetMapFrames = vi.fn();
     const walkabilityLayer: WalkabilityLayer = {
       ...stubLayer("walkability"),
@@ -835,12 +848,17 @@ describe("EngineBridge route and walkability integration", () => {
   it("probeRouteFlush hides the route layer, summarizes picks, and restores visibility even when a pick rejects", async () => {
     const rig = createFakeRegistrationRig();
     const waterLayer: WaterLayer = { ...stubLayer("water"), setAnimated: vi.fn() };
-    const buildingsLayer: BuildingsLayer = { ...stubLayer("buildings"), indexLoaded: false };
+    const buildingsLayer: BuildingsLayer = {
+      ...stubLayer("buildings"),
+      indexLoaded: false,
+      depthSource: { encodeDebugDepth: vi.fn() },
+    };
+    const walkabilityClassAt = vi.fn((x: number, y: number) => (x === 500 && y === 600 ? "walkable" : null));
     const walkabilityLayer: WalkabilityLayer = {
       ...stubLayer("walkability"),
       setMapFrames: vi.fn(),
       legend: [],
-      classAt: vi.fn((x: number, y: number) => (x === 500 && y === 600 ? "walkable" : null)),
+      classAt: walkabilityClassAt,
       debugClassAt: vi.fn((pxX: number) => Promise.resolve(pxX === 10 ? 8 : pxX === 20 ? 99 : null)),
     };
     const probeSamples = vi.fn(() => [
@@ -987,6 +1005,21 @@ describe("EngineBridge route and walkability integration", () => {
       drawn: null,
       expected: "walkable",
     });
+
+    // On a building pick, walkabilityAt passes picked.surface.displayedZ to classAt for 3D surface lookup.
+    pick.mockResolvedValueOnce({
+      layerId: "buildings",
+      featureId: 42,
+      worldX: 500,
+      worldY: 600,
+      surface: { x: 500, y: 600, displayedZ: 12.5 },
+    });
+    expect(await bridge.walkabilityAt(10, 20)).toEqual({
+      layer: "buildings",
+      drawn: "walkable",
+      expected: "walkable",
+    });
+    expect(walkabilityClassAt).toHaveBeenLastCalledWith(500, 600, 12.5);
 
     bridge.dispose();
   });

@@ -148,6 +148,10 @@ export class BuildingsGpu {
   private pipeline: GPURenderPipeline | undefined;
   /** Lazily created picking render pipeline (`r32uint` target). */
   private pickPipeline: GPURenderPipeline | undefined;
+  /** Lazily created depth-only debug pipeline for overlay readback occlusion. */
+  private debugDepthPipeline: GPURenderPipeline | undefined;
+  /** Format key of {@link debugDepthPipeline} (`"{colorFormat}:{depthFormat}"`). */
+  private debugDepthPipelineKey: string | undefined;
   /** Cached shader module reused for the picking pipeline. */
   private shaderModule: GPUShaderModule | undefined;
   /** Shared bind group layout. */
@@ -692,6 +696,119 @@ export class BuildingsGpu {
   }
 
   /**
+   * Encodes depth-only draws for all committed building batches into an open debug render pass with colour writes
+   * disabled so transparent overlays can depth-test against opaque buildings without cross-layer imports.
+   *
+   * Lazily creates the depth-only pipeline on first call (zero cost when debug overlays are disabled).
+   *
+   * @param renderPass - Open render pass encoder.
+   * @param draws - Committed non-foliage batch draws for the current frame.
+   * @param colorFormat - Format of the render pass colour attachment (for example `"r8uint"`).
+   * @param depthFormat - Format of the render pass depth attachment (for example `"depth32float"`).
+   */
+  encodeDebugDepth(
+    renderPass: GPURenderPassEncoder,
+    draws: readonly CommittedBuildingDraw[],
+    colorFormat: GPUTextureFormat,
+    depthFormat: GPUTextureFormat,
+  ): void {
+    const frameBuf = this.ctx.buffers.get(BUILDING_FRAME_BUFFER_ID);
+    const drawBuf = this.ctx.buffers.get(BUILDING_DRAW_BUFFER_ID);
+    const texArray = this.ctx.textures.get(BUILDING_TEX_ARRAY_ID) ?? this.ctx.textures.get(BUILDING_WHITE_STANDIN_ID);
+    if (draws.length === 0 || frameBuf === undefined || drawBuf === undefined || texArray === undefined) {
+      return;
+    }
+    const pipeline = this.ensureDebugDepthPipeline(colorFormat, depthFormat);
+    if (pipeline === undefined) {
+      return;
+    }
+
+    const bg = this.bindGroupFor(frameBuf, drawBuf, texArray);
+    renderPass.setPipeline(pipeline);
+
+    let lastVbId: string | undefined;
+    let lastIbId: string | null | undefined;
+    for (const item of draws) {
+      const vb = this.ctx.buffers.get(item.mesh.vertexBufferId);
+      if (vb === undefined) {
+        continue;
+      }
+      if (lastVbId !== item.mesh.vertexBufferId) {
+        renderPass.setVertexBuffer(0, vb);
+        lastVbId = item.mesh.vertexBufferId;
+      }
+      const dynamicOffset = item.uniformSlot * BUILDING_DRAW_UNIFORM_STRIDE;
+      renderPass.setBindGroup(0, bg, [dynamicOffset]);
+
+      if (item.batch.indexed && item.mesh.indexBufferId !== null) {
+        const ib = this.ctx.buffers.get(item.mesh.indexBufferId);
+        if (ib === undefined) {
+          continue;
+        }
+        if (lastIbId !== item.mesh.indexBufferId) {
+          renderPass.setIndexBuffer(ib, "uint32");
+          lastIbId = item.mesh.indexBufferId;
+        }
+        renderPass.drawIndexed(item.batch.count, 1, item.batch.first, 0, 0);
+      } else {
+        renderPass.draw(item.batch.count, 1, item.batch.first, 0);
+      }
+    }
+  }
+
+  /**
+   * Lazily creates the depth-only debug render pipeline for `(colorFormat, depthFormat)`.
+   *
+   * @param colorFormat - Target colour attachment format (`"r8uint"`).
+   * @param depthFormat - Target depth attachment format (`"depth32float"`).
+   * @returns The depth-only pipeline, or `undefined` before `build()`.
+   */
+  private ensureDebugDepthPipeline(
+    colorFormat: GPUTextureFormat,
+    depthFormat: GPUTextureFormat,
+  ): GPURenderPipeline | undefined {
+    const key = `${colorFormat}:${depthFormat}`;
+    if (this.debugDepthPipeline !== undefined && this.debugDepthPipelineKey === key) {
+      return this.debugDepthPipeline;
+    }
+    if (this.shaderModule === undefined || this.layout === undefined) {
+      return undefined;
+    }
+    const gpu = this.ctx.gpu;
+    gpu.pushErrorScope("validation");
+    this.debugDepthPipeline = gpu.createRenderPipeline({
+      label: "buildings-debug-depth-pipeline",
+      layout: gpu.createPipelineLayout({ bindGroupLayouts: [this.layout] }),
+      vertex: {
+        module: this.shaderModule,
+        entryPoint: "vs_main",
+        buffers: [
+          {
+            arrayStride: BUILDING_VERTEX_BYTES,
+            stepMode: "vertex",
+            attributes: [
+              { shaderLocation: 0, offset: 0, format: "float32x3" },
+              { shaderLocation: 1, offset: 12, format: "float32x2" },
+              { shaderLocation: 2, offset: 20, format: "float32x3" },
+              { shaderLocation: 3, offset: 32, format: "unorm8x4" },
+            ],
+          },
+        ],
+      },
+      fragment: {
+        module: this.shaderModule,
+        entryPoint: "fs_depth_only",
+        targets: [{ format: colorFormat, writeMask: 0 }],
+      },
+      primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "back" },
+      depthStencil: { format: depthFormat, depthWriteEnabled: true, depthCompare: "greater-equal" },
+    });
+    this.debugDepthPipelineKey = key;
+    this.reportValidation();
+    return this.debugDepthPipeline;
+  }
+
+  /**
    * Lazily creates the `r32uint` picking render pipeline on first picking pass.
    *
    * @returns The picking pipeline, or `undefined` before `build()`.
@@ -773,6 +890,8 @@ export class BuildingsGpu {
     }
     this.pipeline = undefined;
     this.pickPipeline = undefined;
+    this.debugDepthPipeline = undefined;
+    this.debugDepthPipelineKey = undefined;
     this.shaderModule = undefined;
     this.layout = undefined;
     this.sampler = undefined;

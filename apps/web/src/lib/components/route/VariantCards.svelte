@@ -37,18 +37,17 @@
             ? 'border-primary bg-primary/10'
             : 'border-border bg-card hover:bg-accent/50'}"
         >
-          <div class="flex items-start justify-between gap-1.5">
-            <span class="min-w-0 text-xs leading-tight font-semibold text-foreground">{card.title}</span>
-            <span class="shrink-0 whitespace-nowrap font-mono text-xs font-medium text-foreground">
-              {card.durationText}
-            </span>
-          </div>
-
-          <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
-            {#if card.summary.distanceYd > 0}
-              <span>{card.distanceText}</span>
-            {/if}
-            <span>{card.fareText}</span>
+          <div class="flex flex-col gap-0.5">
+            <span class="text-xs leading-tight font-semibold text-foreground">{card.title}</span>
+            <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
+              <span class="whitespace-nowrap font-mono text-xs font-medium text-foreground">
+                {card.durationText}
+              </span>
+              {#if card.summary.distanceYd > 0}
+                <span class="whitespace-nowrap">{card.distanceText}</span>
+              {/if}
+              <span class="whitespace-nowrap">{card.fareText}</span>
+            </div>
           </div>
 
           {#if card.sameAsMessage !== null}

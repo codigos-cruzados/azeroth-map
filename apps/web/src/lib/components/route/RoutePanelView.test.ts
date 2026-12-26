@@ -5,6 +5,7 @@ import { render } from "svelte/server";
 import { describe, expect, it } from "vitest";
 import type { RouteMode, RouteStyle } from "$lib/engine-bridge";
 import routeEn from "$lib/i18n/route.en.json";
+import routeEs from "$lib/i18n/route.es.json";
 import type { ProfileController } from "$lib/route/profile-controller.svelte";
 import type { RouteMessageKey } from "$lib/route/route-i18n.svelte";
 import type { MessageContext, RouteMessage } from "$lib/route/route-messages";
@@ -270,6 +271,42 @@ describe("RoutePanelView server rendering", () => {
     expect(body).not.toContain(">0 yd<");
   });
 
+  it("stacks variant card titles above duration and metrics so Spanish labels never collide with wide durations", () => {
+    const trEs = (key: RouteMessageKey, params: Readonly<Record<string, string | number>> = {}): string => {
+      const template = routeEs[key];
+      return template.replace(/\{(\w+)\}/g, (match, name: string) =>
+        Object.hasOwn(params, name) ? String(params[name]) : match,
+      );
+    };
+    const esCtx: MessageContext = { tr: trEs, mapName: (mapId: number) => `Mapa ${String(mapId)}` };
+    const response = loadFixture("danger-safer.json");
+    const cheapest = response.variants.find((variant) => variant.kind === "cheapest");
+    if (cheapest !== undefined) {
+      cheapest.sameAs = null;
+      cheapest.summary.durationSec = 776;
+    }
+    const groundOnly = response.variants.find((variant) => variant.kind === "groundOnly");
+    if (groundOnly !== undefined) {
+      groundOnly.sameAs = null;
+      groundOnly.summary.durationSec = 123;
+    }
+    const store = makeFakeStore({
+      stops: [makeStop(0), makeStop(1)],
+      status: "ready",
+      response,
+      selectedVariant: "fastest",
+    });
+    const { body } = render(RoutePanelView, {
+      props: { store, styles: FAKE_STYLES, tr: trEs, ctx: esCtx, locale: "es", onClose: () => {} },
+    });
+
+    expect(body).toContain("flex flex-col gap-0.5");
+    expect(body).toContain("Más barata / Eco");
+    expect(body).toContain("Solo por tierra");
+    expect(body).toContain("12 min 56 s");
+    expect(body).toContain("2 min 3 s");
+  });
+
   it("shows an inline hint when useHearthstone is on while the active profile has hearthstone disabled", () => {
     const fakeProfiles: ProfileController = {
       profiles: [
@@ -300,6 +337,7 @@ describe("RoutePanelView server rendering", () => {
       save: () => Promise.resolve(null),
       remove: () => Promise.resolve(false),
       innkeeperName: () => null,
+      setLocale: () => {},
       clearProblems: () => {},
       dispose: () => {},
     };

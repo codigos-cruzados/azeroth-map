@@ -7,6 +7,7 @@
 
 import screenLineSource from "../../camera/screen-line.wgsl?raw";
 import type { LayerContext, LayerPassContext } from "../../core/layer.js";
+import type { OpaqueDepthSource } from "../../core/opaque-depth.js";
 import type { BufferDescriptor, ResourceDescriptor, TextureDescriptor } from "../../core/resources.js";
 import type { TerrainSurfaceSource } from "../../core/terrain-surface.js";
 import { type DrapeDepthMode, drapeDepthState } from "../../tiles/overlay-variants.js";
@@ -851,6 +852,7 @@ export class WalkabilityGpu {
    * @param terrain - Displayed terrain surface source.
    * @param surfaces - Resident cell surface draws to record.
    * @param is2d - `true` when the camera is in flat 2D (`pitchDeg <= FLAT_PITCH_EPSILON_DEG`).
+   * @param opaqueDepth - Optional opaque occluder depth hook (for example buildings) drawn depth-only before drape/surfaces.
    * @returns The class code (`0..255`), or `null`.
    */
   async readDebugClassAt(
@@ -859,6 +861,7 @@ export class WalkabilityGpu {
     terrain: TerrainSurfaceSource,
     surfaces: readonly SurfaceDrawEntry[],
     is2d: boolean,
+    opaqueDepth?: OpaqueDepthSource,
   ): Promise<number | null> {
     if (
       !this.debugClassTarget ||
@@ -898,6 +901,9 @@ export class WalkabilityGpu {
       },
     });
     if (this.lookupInitialized && this.group1 !== undefined && this.lodSlices !== undefined && terrain.dem !== null) {
+      if (opaqueDepth !== undefined) {
+        opaqueDepth.encodeDebugDepth(debugPass, "r8uint", this.ctx.depthFormat);
+      }
       const group0 = this.group0For(terrain.dem);
       this.encodeDrapeAndSurfaces(
         debugPass,

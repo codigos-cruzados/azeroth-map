@@ -104,3 +104,14 @@ fn fs_pick_depth(input: VertexOutput) -> PickDepthOutput {
   out.depth = input.position.z;
   return out;
 }
+
+@fragment
+fn fs_depth_only(input: VertexOutput) -> @location(0) u32 {
+  let texel = textureSample(tex_array, tex_sampler, input.uv, u32(max(input.tex_layer, 0)));
+  if (input.tex_layer >= 0) {
+    if (texel.a < 0.5) {
+      discard;
+    }
+  }
+  return 0u;
+}

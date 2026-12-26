@@ -570,6 +570,59 @@ describe("BuildingsLayer contract", () => {
     layer.dispose();
   });
 
+  it("lazily creates the depth-only debug pipeline on demand and records depth draws with writeMask 0", async () => {
+    const harness = createTestHarness("rgba8unorm");
+    const layer = createBuildingsLayer({ assetVersion: 100 });
+    await layer.init(harness.ctx);
+
+    harness.requests[0]?.onResult({
+      ok: true,
+      payload: { version: 2, tiles: [{ wx: 64, wy: 64, file: "64_64.wmb", triangles: 1, bytes: 128 }] },
+      durationMs: 1,
+    });
+
+    const frame = makeFrame(8.0, 30);
+    layer.update(frame, TEST_BUDGET_VIEW);
+    harness.requests[1]?.onResult({ ok: true, payload: makeSampleMesh(), durationMs: 1 });
+    layer.update(frame, TEST_BUDGET_VIEW);
+
+    const callsBefore = harness.createRenderPipeline.mock.calls.length;
+    const setPipeline = vi.fn();
+    const setVertexBuffer = vi.fn();
+    const setIndexBuffer = vi.fn();
+    const setBindGroup = vi.fn();
+    const drawIndexed = vi.fn();
+    const renderPass = {
+      setPipeline,
+      setVertexBuffer,
+      setIndexBuffer,
+      setBindGroup,
+      drawIndexed,
+      draw: vi.fn(),
+    } as unknown as GPURenderPassEncoder;
+
+    layer.depthSource.encodeDebugDepth(renderPass, "r8uint", "depth32float");
+    expect(harness.createRenderPipeline.mock.calls.length).toBe(callsBefore + 1);
+    const debugPipeline = harness.createRenderPipeline.mock.calls.at(-1)?.[0] as
+      GPURenderPipelineDescriptor | undefined;
+    expect(debugPipeline?.label).toBe("buildings-debug-depth-pipeline");
+    expect(debugPipeline?.fragment?.entryPoint).toBe("fs_depth_only");
+    expect(debugPipeline?.fragment?.targets).toEqual([{ format: "r8uint", writeMask: 0 }]);
+    expect(debugPipeline?.depthStencil).toEqual({
+      format: "depth32float",
+      depthWriteEnabled: true,
+      depthCompare: "greater-equal",
+    });
+    expect(setPipeline).toHaveBeenCalledTimes(1);
+    expect(drawIndexed).toHaveBeenCalledTimes(1);
+
+    // Second call reuses the cached debug depth pipeline.
+    layer.depthSource.encodeDebugDepth(renderPass, "r8uint", "depth32float");
+    expect(harness.createRenderPipeline.mock.calls.length).toBe(callsBefore + 1);
+
+    layer.dispose();
+  });
+
   it("disposes safely even before init", () => {
     const layer = createBuildingsLayer({ assetVersion: 1 });
     expect(() => {

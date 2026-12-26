@@ -3,6 +3,7 @@ import { CpuBudget } from "../../budget/cpu-budget.js";
 import { resolveFrameBudgets } from "../../budget/frame-budgets.js";
 import { UploadByteBudget } from "../../budget/upload-budget.js";
 import { createCamera } from "../../camera/index.js";
+import { tiltFactorFromPitch } from "../../camera/projection.js";
 import { AnimationRegistry } from "../../clock/animation-registry.js";
 import { EngineClock } from "../../clock/engine-clock.js";
 import type { FrameBudgetView } from "../../core/budgets.js";
@@ -23,11 +24,12 @@ import { DEFAULT_VRAM_BUDGET_MB } from "../../resources/vram-lru.js";
 import { MapFrameTable, TILE_YD } from "../../tiles/client-frame.js";
 import { createTilePlanner } from "../../tiles/index.js";
 import { drapeDepthState } from "../../tiles/overlay-variants.js";
+import { TERRAIN_EXAGGERATION } from "../../tiles/terrain-grid.js";
 import type { WwlkCellPayload } from "../../tiles/walk-cell.js";
 import type { WalkIndex } from "../../tiles/walk-index.js";
 import { WALK_DEBUG_CLASS_TEXTURE_ID, WALK_DEBUG_DEPTH_TEXTURE_ID, WALK_DEBUG_STAGING_BUFFER_ID } from "./adapter.js";
 import { createWalkabilityLayer } from "./layer.js";
-import { WALK_CLASS_SLOT_BYTES, WALK_LOOKUP_SIZE } from "./planner.js";
+import { WALK_CLASS_SLOT_BYTES, WALK_LOOKUP_SIZE, surfaceClassAt } from "./planner.js";
 import walkabilityWgsl from "./walkability.wgsl?raw";
 
 /** Minimal WebGPU flag constants installed on `globalThis` for Node contract tests. */
@@ -1054,6 +1056,152 @@ describe("layers/walkability/layer.contract", () => {
     layer.update(makeFrame(frameIdx++), BUDGET_VIEW);
     expect(harness.counters.get("walkability.arenaWaits")).toBe(0);
     expect(harness.logs.filter((l) => l.event === "walkability.arena_full")).toHaveLength(0);
+    layer.dispose();
+  });
+
+  it("seeds debugDepthSource before drape/surfaces in debugClassAt and resolves 3D classAt(x, y, z)", async () => {
+    const harness = createContractHarness(3);
+    const encodeDebugDepth = vi.fn(() => {
+      harness.debugPassEvents.push("encodeDebugDepth");
+    });
+    const layer = createWalkabilityLayer({
+      terrain: harness.terrain,
+      tilesBaseUrl: "/tiles",
+      debugClassTarget: true,
+      debugDepthSource: { encodeDebugDepth },
+    });
+    layer.setMapFrames(
+      new MapFrameTable([
+        {
+          mapId: 0,
+          worldX: 10,
+          worldY: 10,
+          footprint: { minX: 0, maxX: 1, minY: 0, maxY: 1 },
+          displayBaselineZ: 0,
+        },
+      ]),
+    );
+    await layer.init(harness.ctx);
+
+    const camera = createCamera({
+      viewport: { widthPx: 640, heightPx: 480 },
+      initial: { centerX: 10.5 * TILE_YD, centerY: 10.5 * TILE_YD, zoom: 7, pitchDeg: 55 },
+      wake: () => undefined,
+      now: () => 0,
+      durationSec: (ms: number) => ms / 1000,
+    });
+    const frame: FrameInfo = {
+      index: 0,
+      timeSeconds: 0,
+      deltaSeconds: 0.016,
+      viewportWidth: 640,
+      viewportHeight: 480,
+      camera,
+      reducedMotion: false,
+    };
+
+    layer.update(frame, BUDGET_VIEW);
+    harness.requests.shift()?.onResult({
+      ok: true,
+      payload: {
+        mapId: 0,
+        navGeneration: "0123456789abcdef",
+        settingsHash: "fedcba9876543210",
+        cells: [
+          {
+            wx: 10,
+            wy: 10,
+            ax: 0,
+            ay: 0,
+            status: "baked",
+            file: `10_10-${SHA_A.slice(0, 16)}.wwlk`,
+            bytes: 256,
+            sha256: SHA_A,
+          },
+        ],
+      } satisfies WalkIndex,
+      durationMs: 1,
+    });
+    layer.update(frame, BUDGET_VIEW);
+
+    // Terrain raster is swim (2), lower floor at B=10 is blocked (5), upper floor at B=30 is walkable (3).
+    const raster = new Uint8Array(WALK_CLASS_SLOT_BYTES);
+    raster.fill(2);
+    harness.requests.shift()?.onResult({
+      ok: true,
+      payload: {
+        mapId: 0,
+        wx: 10,
+        wy: 10,
+        raster,
+        surface: {
+          positions: new Float32Array([
+            // Lower floor triangle (z=B=10)
+            10, 10, 10, 10, 40, 10, 10, 10, 10, 40, 10, 10,
+            // Upper floor triangle (z=B=30)
+            10, 10, 30, 30, 40, 10, 30, 30, 10, 40, 30, 30,
+          ]),
+          indices: new Uint32Array([0, 1, 2, 3, 4, 5]),
+          classes: new Uint8Array([5, 3]),
+          sourceKinds: new Uint8Array([1, 1]),
+        },
+        links: new Float32Array(0),
+        linkIds: new Uint32Array(0),
+        linkBidirectional: new Uint8Array(0),
+        bMin: 10,
+        bMax: 30,
+        withoutPlacement: 0,
+      } satisfies WwlkCellPayload,
+      durationMs: 1,
+    });
+    harness.drainUploads();
+    harness.drainUploads();
+    layer.update(frame, BUDGET_VIEW);
+
+    // Compute exact displayed Z scale used by the layer at pitch 55 deg.
+    const scale = TERRAIN_EXAGGERATION * tiltFactorFromPitch(55);
+    const x = 10 * TILE_YD + 15;
+    const y = 10 * TILE_YD + 15;
+
+    // 2D fallback when z is omitted reads the terrain raster ("swim").
+    expect(layer.classAt(x, y)).toBe("swim");
+    // 3D queries pick the matching floor triangle instead of the raster underneath.
+    expect(layer.classAt(x, y, 10 * scale)).toBe("blocked");
+    expect(layer.classAt(x, y, 30 * scale)).toBe("walkable");
+    // A height with no matching surface triangle (e.g. vertical wall) returns null, not terrain raster.
+    expect(layer.classAt(x, y, 20 * scale)).toBeNull();
+    // Outside XY bounds returns null even when z matches.
+    expect(layer.classAt(10 * TILE_YD + 100, 10 * TILE_YD + 100, 30 * scale)).toBeNull();
+
+    // Pure surfaceClassAt in flat 2D mode picks the highest-B covering triangle.
+    expect(
+      surfaceClassAt(
+        {
+          positions: new Float32Array([
+            0, 0, 10, 10, 50, 0, 10, 10, 0, 50, 10, 10, 0, 0, 30, 30, 50, 0, 30, 30, 0, 50, 30, 30,
+          ]),
+          indices: new Uint32Array([0, 1, 2, 3, 4, 5]),
+          classes: new Uint8Array([5, 3]),
+          sourceKinds: new Uint8Array([1, 1]),
+        },
+        10,
+        10,
+        0,
+        0,
+        true,
+      ),
+    ).toBe("walkable");
+
+    // debugClassAt invokes opaqueDepth.encodeDebugDepth before drape/surface draws.
+    const code = await layer.debugClassAt(50, 60);
+    expect(code).toBe(3);
+    expect(encodeDebugDepth).toHaveBeenCalledTimes(1);
+    expect(encodeDebugDepth).toHaveBeenCalledWith(expect.anything(), "r8uint", "depth32float");
+    const depthIdx = harness.debugPassEvents.indexOf("encodeDebugDepth");
+    const firstDrawIdx = harness.debugPassEvents.indexOf("drawIndexed");
+    expect(depthIdx).toBeGreaterThan(-1);
+    expect(firstDrawIdx).toBeGreaterThan(depthIdx);
+
     layer.dispose();
   });
 });
