@@ -10,6 +10,13 @@ rust = { version = "1.96.0", components = "rustfmt,clippy,llvm-tools" }
 description = "Install the JavaScript workspace dependencies (pnpm, lockfile committed) and the git hooks"
 run = "pnpm install"
 
+[tasks.setup]
+description = "Bootstrap a checkout or worktree: install frozen JS dependencies and create local runtime directories"
+run = [
+  "pnpm install --frozen-lockfile",
+  "node -e \"['.me/logs','.me/traces','data/routing'].forEach(d=>require('node:fs').mkdirSync(d,{recursive:true}))\"",
+]
+
 [tasks.dev]
 description = "Start the Vite dev server for apps/web on the host, with COOP and COEP headers"
 run = "pnpm -C apps/web run dev"
@@ -91,6 +98,10 @@ run = "node scripts/check-crate-graph.mjs"
 description = "Validate agent artifacts and enforce the root AGENTS.md byte budget (<= 22,000 B LF)"
 run = "node scripts/check-agent-docs.mjs"
 
+[tasks."orca:check"]
+description = "Validate orca.yaml structure and confirm setup delegates to mise.toml tasks"
+run = "node scripts/check-orca-config.mjs"
+
 [tasks."rust:check"]
 description = "Check Rust formatting (rustfmt) and lint with clippy pedantic, warnings as errors"
 run = [
@@ -104,7 +115,7 @@ run = "cargo deny check"
 
 [tasks.check]
 description = "Run every static check: formatting, lint, types, boundaries, Rust lint and graph, dependency audit"
-depends = ["format:check", "lint", "typecheck", "boundaries", "rust:check", "crates:check", "agent-docs:check", "deny"]
+depends = ["format:check", "lint", "typecheck", "boundaries", "rust:check", "crates:check", "agent-docs:check", "orca:check", "deny"]
 
 [tasks."check:fast"]
 description = "Fast static checks for the Stop hook: types and lint only"
@@ -115,6 +126,7 @@ description = "Run every unit test suite: the JavaScript packages and api (vites
 run = [
   "pnpm -r --if-present run test",
   "node --test scripts/agent-docs.test.mjs",
+  "node --test scripts/orca-config.test.mjs",
   "cargo test --workspace",
   "mise run coverage",
 ]
