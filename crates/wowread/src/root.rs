@@ -279,3 +279,38 @@ pub fn locale_rank(locale_flags: u32) -> u8 {
         3
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_parse_validates_headers_and_ranks_locales() {
+        assert_eq!(locale_rank(LOCALE_ALL), 0);
+        assert_eq!(locale_rank(LOCALE_ENUS | LOCALE_ESMX), 0);
+        assert_eq!(locale_rank(LOCALE_ENUS), 1);
+        assert_eq!(locale_rank(LOCALE_ESMX), 2);
+        assert_eq!(locale_rank(0x40), 3);
+
+        assert!(RootFile::parse(b"NOPE".to_vec()).is_err());
+
+        let mut bad_hdr = vec![0u8; HEADER_LEN];
+        bad_hdr[..4].copy_from_slice(MAGIC_ON_DISK);
+        bad_hdr[4..8].copy_from_slice(&4u32.to_le_bytes());
+        assert!(RootFile::parse(bad_hdr).is_err());
+
+        // Version 1 block header truncated and block running past EOF.
+        let mut v1_trunc = vec![0u8; HEADER_LEN + 4];
+        v1_trunc[..4].copy_from_slice(MAGIC_ALT);
+        v1_trunc[4..8].copy_from_slice(&20u32.to_le_bytes());
+        v1_trunc[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert!(RootFile::parse(v1_trunc).is_err());
+
+        let mut v1_short = vec![0u8; HEADER_LEN + 12];
+        v1_short[..4].copy_from_slice(MAGIC_ON_DISK);
+        v1_short[4..8].copy_from_slice(&20u32.to_le_bytes());
+        v1_short[8..12].copy_from_slice(&1u32.to_le_bytes());
+        v1_short[HEADER_LEN..HEADER_LEN + 4].copy_from_slice(&1u32.to_le_bytes());
+        assert!(RootFile::parse(v1_short).is_err());
+    }
+}

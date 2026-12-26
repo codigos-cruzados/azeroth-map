@@ -655,3 +655,197 @@ fn number(value: &CborValue) -> Option<f64> {
 fn is_python_space(character: char) -> bool {
     character.is_whitespace() || ('\u{1C}'..='\u{1F}').contains(&character)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_b64(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = if chunk.len() > 1 {
+                u32::from(chunk[1])
+            } else {
+                0
+            };
+            let b2 = if chunk.len() > 2 {
+                u32::from(chunk[2])
+            } else {
+                0
+            };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(char::from(TABLE[((triple >> 18) & 0x3F) as usize]));
+            out.push(char::from(TABLE[((triple >> 12) & 0x3F) as usize]));
+            out.push(if chunk.len() > 1 {
+                char::from(TABLE[((triple >> 6) & 0x3F) as usize])
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                char::from(TABLE[(triple & 0x3F) as usize])
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn cbor_text(s: &str) -> Vec<u8> {
+        let len = u8::try_from(s.len()).expect("short");
+        let mut out = vec![0x60 | len];
+        out.extend_from_slice(s.as_bytes());
+        out
+    }
+
+    fn cbor_uint(v: u8) -> Vec<u8> {
+        if v <= 23 { vec![v] } else { vec![0x18, v] }
+    }
+
+    #[test]
+    fn classify_npc_respects_priority_trainers_and_ranks() {
+        assert_eq!(
+            classify_npc(1, NpcFlag::FLIGHT_MASTER | NpcFlag::REPAIR, 0, None),
+            ("flight_master", None, "flight_master")
+        );
+        assert_eq!(
+            classify_npc(SPIRIT_HEALER_NPC_ID, NpcFlag::NONE, 0, None),
+            ("service", Some("spirit"), "spirit")
+        );
+        assert_eq!(
+            classify_npc(2, NpcFlag::SPIRIT_GUIDE, 0, None),
+            ("service", Some("spirit"), "spirit")
+        );
+        assert_eq!(
+            classify_npc(3, NpcFlag::REPAIR | NpcFlag::VENDOR, 0, None),
+            ("service", Some("repair"), "repair")
+        );
+        assert_eq!(
+            classify_npc(4, NpcFlag::AUCTIONEER, 0, None),
+            ("service", Some("auctioneer"), "auctioneer")
+        );
+        assert_eq!(
+            classify_npc(5, NpcFlag::BANKER, 0, None),
+            ("service", Some("banker"), "banker")
+        );
+        assert_eq!(
+            classify_npc(6, NpcFlag::INNKEEPER, 0, None),
+            ("service", Some("innkeeper"), "innkeeper")
+        );
+        assert_eq!(
+            classify_npc(7, NpcFlag::STABLEMASTER, 0, None),
+            ("service", Some("stable"), "stable")
+        );
+        assert_eq!(
+            classify_npc(8, NpcFlag::BARBER, 0, None),
+            ("service", Some("barber"), "barber")
+        );
+        assert_eq!(
+            classify_npc(9, NpcFlag::TRANSMOGRIFIER, 0, None),
+            ("service", Some("transmogrifier"), "transmogrifier")
+        );
+        assert_eq!(
+            classify_npc(10, NpcFlag::VENDOR, 0, None),
+            ("service", Some("vendor"), "vendor")
+        );
+        assert_eq!(
+            classify_npc(11, NpcFlag::TRAINER, 0, Some("Mage Trainer")),
+            ("service", Some("class_trainer"), "class_trainer")
+        );
+        assert_eq!(
+            classify_npc(12, NpcFlag::TRAINER, 0, Some("Blacksmithing")),
+            ("service", Some("prof_trainer"), "prof_trainer")
+        );
+        assert_eq!(classify_npc(13, 0, 1, None), ("elite", None, "elite"));
+        assert_eq!(
+            classify_npc(14, 0, 2, None),
+            ("rare_elite", None, "rare_elite")
+        );
+        assert_eq!(classify_npc(15, 0, 3, None), ("boss", None, "boss"));
+        assert_eq!(classify_npc(16, 0, 4, None), ("rare", None, "rare"));
+        assert_eq!(classify_npc(17, 0, 9, None), ("normal", None, "normal"));
+    }
+
+    #[test]
+    fn decode_base64_handles_padding_ignored_chars_and_errors() {
+        assert_eq!(decode_base64("YWJj").expect("abc"), b"abc");
+        assert_eq!(decode_base64("YWJj\nZA==").expect("abcd"), b"abcd");
+        assert_eq!(decode_base64("YQ==extra").expect("a"), b"a");
+        assert_eq!(decode_base64("==!").expect("empty"), b"");
+        assert!(decode_base64("é").is_err());
+        assert!(decode_base64("A").is_err());
+        assert!(decode_base64("AB").is_err());
+    }
+
+    #[test]
+    fn parse_toc_decodes_dense_arrays_sparse_maps_split_chunks_and_spawns() {
+        // Dense 15-item array for NPC 100 (Alliance innkeeper with inline spawn table in field 6).
+        let mut dense = vec![0x8F];
+        dense.extend_from_slice(&cbor_text("Innkeeper Bob"));
+        dense.extend(std::iter::repeat_n(0xF6, 4));
+        dense.extend_from_slice(&cbor_uint(0));
+        // Field 6: {12: [[50, 25.5], [1], "skip"], "bad": []}
+        dense.extend_from_slice(&[0xA2, 12, 0x83, 0x82, 0x18, 50]);
+        dense.push(0xFA);
+        dense.extend_from_slice(&25.5f32.to_be_bytes());
+        dense.extend_from_slice(&[0x81, 1]);
+        dense.extend_from_slice(&cbor_text("skip"));
+        dense.extend_from_slice(&cbor_text("bad"));
+        dense.push(0x80);
+        dense.extend(std::iter::repeat_n(0xF6, 5));
+        dense.extend_from_slice(&cbor_text("A"));
+        dense.extend_from_slice(&cbor_text("Innkeeper"));
+        dense.extend_from_slice(&[0x18, 128]);
+        let dense_b64 = encode_b64(&dense);
+        let mid = dense_b64.len() / 2;
+
+        // Sparse 1-based map for NPC 200 (Horde empty name -> fallback "NPC 200") + separate -7 spawn chunk.
+        let mut sparse = vec![0xA3];
+        sparse.extend_from_slice(&[1, 0x40]);
+        sparse.extend_from_slice(&[13]);
+        sparse.extend_from_slice(&cbor_text("H"));
+        sparse.extend_from_slice(&[15, 0xF5]);
+        let sparse_b64 = encode_b64(&sparse);
+        let spawns_b64 = encode_b64(&[0xA1, 1, 0x81, 0x82, 10, 20]);
+
+        // Non-container CBOR entry is skipped cleanly.
+        let scalar_b64 = encode_b64(&[0x05]);
+
+        let toc = format!(
+            "## Title: Test\r\n\
+             ## X-Npc-100-S: ~2~\r\n\
+             ## X-Npc-100-S-1: ~{}\r\n\
+             ## X-Npc-100-S-0: ~{}\r\n\
+             ## X-Npc-200-S: {}\r\n\
+             ## X-Npc-200-7-0: {}\r\n\
+             ## X-Npc-300-S: {}\r\n\
+             ## X-Npc-bad-S: abc\r\n\
+             ## X-Npc-400-X: abc\r\n\
+             ## X-Npc-400-S-x: abc\r\n\
+             ## X-Npc-400-S!abc\r\n",
+            &dense_b64[mid..],
+            &dense_b64[..mid],
+            sparse_b64,
+            spawns_b64,
+            scalar_b64,
+        );
+
+        let (records, spawns) = parse_toc_with_spawns(&toc).expect("parse toc");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].name, "Innkeeper Bob");
+        assert_eq!(records[0].faction, "alliance");
+        assert_eq!(records[0].service_kind, Some("innkeeper"));
+        assert_eq!(spawns[&100], vec![(12, vec![(50.0, 25.5)])]);
+        assert_eq!(records[1].name, "NPC 200");
+        assert_eq!(records[1].faction, "horde");
+        assert_eq!(records[1].npc_flags, 1);
+        assert_eq!(spawns[&200], vec![(1, vec![(10.0, 20.0)])]);
+        assert_eq!(parse_toc(&toc).expect("parse_toc").len(), 2);
+
+        // Overflowing id and bad CBOR return errors.
+        assert!(parse_toc("## X-Npc-9999999999999999999999999999999999999999-S: AA==\n").is_err());
+        assert!(parse_toc("## X-Npc-1-S: !!!\n").is_err());
+    }
+}

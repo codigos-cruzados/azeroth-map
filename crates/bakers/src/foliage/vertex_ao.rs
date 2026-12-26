@@ -867,3 +867,62 @@ pub fn vertex_ao(
         .map(|vertex| visibility[*vertex] as f32)
         .collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numpy_rng_is_deterministic_and_stays_in_unit_interval() {
+        let mut a = NumpyRng::default_rng(AO_SEED);
+        let mut b = NumpyRng::default_rng(AO_SEED);
+        for _ in 0..8 {
+            let va = a.next_double();
+            let vb = b.next_double();
+            assert_eq!(va.to_bits(), vb.to_bits());
+            assert!((0.0..1.0).contains(&va));
+        }
+    }
+
+    #[test]
+    fn triangle_bvh_finds_nearest_hit_handles_empty_and_deep_splits() {
+        let empty = TriangleBvh::new(&[]);
+        assert_eq!(empty.first_hit([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]), None);
+        assert!(!empty.is_occluded([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]));
+
+        // Six stacked quads force recursive median splitting across LEAF_TRIANGLES=4.
+        let mut tris = Vec::new();
+        for i in 0..6 {
+            let z = (i + 1) as f32 * 2.0;
+            tris.push([[-1.0, -1.0, z], [1.0, -1.0, z], [0.0, 1.0, z]]);
+        }
+        let bvh = TriangleBvh::new(&tris);
+        let hit = bvh
+            .first_hit([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+            .expect("hit");
+        assert_eq!(hit.0, 0);
+        assert!((hit.1 - 2.0).abs() < 1e-4);
+        assert!(bvh.is_occluded([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]));
+        assert!(!bvh.is_occluded([10.0, 10.0, 0.0], [0.0, 0.0, 1.0]));
+    }
+
+    #[test]
+    fn vertex_ao_validates_inputs_and_darkens_occluded_surface() {
+        assert!(vertex_ao(&[], &[], 0).is_err());
+        assert!(vertex_ao(&[], &[], AO_RAYS).expect("empty").is_empty());
+        assert!(vertex_ao(&[[0.0; 3]], &[[0.0, 0.0, 1.0]], AO_RAYS).is_err());
+
+        // Single open triangle has full visibility (1.0).
+        let open_pos = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 2.0, 0.0]];
+        let open_n = [[0.0, 0.0, 1.0]];
+        let open_ao = vertex_ao(&open_pos, &open_n, AO_RAYS).expect("open");
+        assert!(open_ao.iter().all(|v| (*v - 1.0).abs() < 1e-6));
+
+        // Adding a wide roof directly above lowers visibility below 1.0.
+        let mut occ_pos = open_pos.to_vec();
+        occ_pos.extend_from_slice(&[[-5.0, -5.0, 0.5], [10.0, -5.0, 0.5], [1.0, 10.0, 0.5]]);
+        let occ_n = [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
+        let occ_ao = vertex_ao(&occ_pos, &occ_n, AO_RAYS).expect("occluded");
+        assert!(occ_ao[0] < 1.0);
+    }
+}

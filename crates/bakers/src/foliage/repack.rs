@@ -991,3 +991,322 @@ pub fn parse_page_list(text: &str) -> Result<Vec<u32>, EncodeError> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::foliage::wti::TreeInstance;
+
+    fn make_uncompressed_ktx2(
+        layers: u32,
+        width: u32,
+        height: u32,
+        level_bytes: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let dfd = vec![0x2Cu8, 0, 0, 0];
+        let kvd = encode_kvd(&[(b"custom".to_vec(), b"val\0".to_vec())]).expect("kvd");
+        let level_count = u32::try_from(level_bytes.len()).expect("u32");
+        let dfd_off = KTX2_HEADER_BYTES + level_bytes.len() * KTX2_LEVEL_INDEX_ENTRY_BYTES;
+        let kvd_off = dfd_off + dfd.len();
+        let mut data_off = align4(kvd_off + kvd.len());
+
+        let mut header = vec![0u8; dfd_off];
+        header[0..12].copy_from_slice(&KTX2_IDENTIFIER);
+        header[16..20].copy_from_slice(&1u32.to_le_bytes());
+        header[20..24].copy_from_slice(&width.to_le_bytes());
+        header[24..28].copy_from_slice(&height.to_le_bytes());
+        header[32..36].copy_from_slice(&layers.to_le_bytes());
+        header[36..40].copy_from_slice(&1u32.to_le_bytes());
+        header[40..44].copy_from_slice(&level_count.to_le_bytes());
+        header[48..52].copy_from_slice(&u32::try_from(dfd_off).expect("u32").to_le_bytes());
+        header[52..56].copy_from_slice(&u32::try_from(dfd.len()).expect("u32").to_le_bytes());
+        header[56..60].copy_from_slice(&u32::try_from(kvd_off).expect("u32").to_le_bytes());
+        header[60..64].copy_from_slice(&u32::try_from(kvd.len()).expect("u32").to_le_bytes());
+
+        let mut out = Vec::new();
+        let mut payloads = Vec::new();
+        for (idx, level) in level_bytes.iter().enumerate() {
+            let entry = KTX2_HEADER_BYTES + idx * KTX2_LEVEL_INDEX_ENTRY_BYTES;
+            let len = u64::try_from(level.len()).expect("u64");
+            header[entry..entry + 8]
+                .copy_from_slice(&u64::try_from(data_off).expect("u64").to_le_bytes());
+            header[entry + 8..entry + 16].copy_from_slice(&len.to_le_bytes());
+            header[entry + 16..entry + 24].copy_from_slice(&len.to_le_bytes());
+            payloads.extend_from_slice(level);
+            data_off += level.len();
+        }
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&dfd);
+        out.extend_from_slice(&kvd);
+        out.resize(align4(out.len()), 0);
+        out.extend_from_slice(&payloads);
+        out
+    }
+
+    #[test]
+    fn parse_ktx2_array_and_kvd_roundtrip_and_reject_invalid() {
+        let levels = vec![vec![1u8, 2, 3, 4], vec![5u8, 6]];
+        let raw = make_uncompressed_ktx2(2, 2, 1, &levels);
+        let parsed = parse_ktx2_array(&raw).expect("parse ktx2");
+        assert_eq!(parsed.layers, 2);
+        assert_eq!(parsed.levels, levels);
+        let entries = parse_kvd(&parsed.kvd).expect("kvd");
+        assert_eq!(entries[0].0, b"custom");
+
+        let updated = with_writer_metadata(&parsed.kvd).expect("writer");
+        let updated_again = with_writer_metadata(&updated).expect("replace writer");
+        let kv = parse_kvd(&updated_again).expect("kvd2");
+        assert!(
+            kv.iter()
+                .any(|(k, v)| k == KTX_WRITER_KEY && v == KTX_WRITER_VALUE)
+        );
+
+        let encoded = encode_zstd_ktx2(parsed, DEFAULT_ZSTD_LEVEL).expect("encode zstd");
+        assert_eq!(&encoded[0..12], &KTX2_IDENTIFIER);
+        assert!(parse_ktx2_array(&encoded).is_err());
+
+        assert!(parse_ktx2_array(&[0u8; 10]).is_err());
+        assert!(parse_ktx2_array(&[0u8; KTX2_HEADER_BYTES]).is_err());
+        let mut bad_depth = raw.clone();
+        bad_depth[28..32].copy_from_slice(&1u32.to_le_bytes());
+        assert!(parse_ktx2_array(&bad_depth).is_err());
+        let mut bad_faces = raw.clone();
+        bad_faces[36..40].copy_from_slice(&6u32.to_le_bytes());
+        assert!(parse_ktx2_array(&bad_faces).is_err());
+        let mut zero_layers = raw.clone();
+        zero_layers[32..36].copy_from_slice(&0u32.to_le_bytes());
+        assert!(parse_ktx2_array(&zero_layers).is_err());
+        let mut zero_size = raw.clone();
+        zero_size[20..24].copy_from_slice(&0u32.to_le_bytes());
+        assert!(parse_ktx2_array(&zero_size).is_err());
+        let mut zero_levels = raw.clone();
+        zero_levels[40..44].copy_from_slice(&0u32.to_le_bytes());
+        assert!(parse_ktx2_array(&zero_levels).is_err());
+        let mut with_sgd = raw.clone();
+        with_sgd[72..80].copy_from_slice(&8u64.to_le_bytes());
+        assert!(parse_ktx2_array(&with_sgd).is_err());
+        assert!(parse_kvd(&[1, 2]).is_err());
+        assert!(parse_kvd(&[20, 0, 0, 0, b'a']).is_err());
+        assert!(parse_kvd(&[3, 0, 0, 0, b'a', b'b', b'c']).is_err());
+    }
+
+    #[test]
+    fn build_plan_assemble_remap_tile_and_page_helpers_work() {
+        let index = FoliageIndex {
+            layers_per_species: 4,
+            pages: vec![
+                IndexPage {
+                    index: 0,
+                    layers: 4,
+                    albedo: "0_a.ktx2".to_owned(),
+                    surface: "0_s.ktx2".to_owned(),
+                },
+                IndexPage {
+                    index: 1,
+                    layers: 4,
+                    albedo: "1_a.ktx2".to_owned(),
+                    surface: "1_s.ktx2".to_owned(),
+                },
+            ],
+            species: vec![
+                IndexSpecies {
+                    index: 10,
+                    views_per_side: 2,
+                    page: 1,
+                    layer_base: 0,
+                },
+                IndexSpecies {
+                    index: 20,
+                    views_per_side: 2,
+                    page: 0,
+                    layer_base: 0,
+                },
+            ],
+        };
+        let plan = build_plan(&index, Some(8)).expect("plan");
+        assert_eq!(plan.new_pages.len(), 1);
+        assert_eq!(plan.moves[0].index, 20);
+        assert_eq!(plan.moves[1].index, 10);
+
+        let entry = page_entry(0, 8, 123, 456);
+        assert_eq!(entry.albedo, "pages-z/0000_albedo.ktx2");
+        assert_eq!(selected_new_pages(&plan, None), vec![0]);
+        assert_eq!(
+            selected_new_pages(&plan, Some(&BTreeSet::from([1]))),
+            vec![0]
+        );
+        assert_eq!(unknown_pages(&plan, &BTreeSet::from([1, 99])), vec![99]);
+        assert_eq!(parse_page_list("0, 2,5").expect("list"), vec![0, 2, 5]);
+        assert!(parse_page_list(" ").is_err());
+        assert!(parse_page_list("a").is_err());
+
+        let page0 = Arc::new(Ktx2Array {
+            vk_format: 0,
+            type_size: 1,
+            width: 4,
+            height: 4,
+            layers: 4,
+            levels: vec![vec![0x11; 16]],
+            dfd: vec![1, 2],
+            kvd: Vec::new(),
+        });
+        let page1 = Arc::new(Ktx2Array {
+            vk_format: 0,
+            type_size: 1,
+            width: 4,
+            height: 4,
+            layers: 4,
+            levels: vec![vec![0x22; 16]],
+            dfd: vec![1, 2],
+            kvd: Vec::new(),
+        });
+        let assembled = assemble_page_array(&plan.new_pages[0], 4, |p| {
+            Ok(if p == 0 {
+                Arc::clone(&page0)
+            } else {
+                Arc::clone(&page1)
+            })
+        })
+        .expect("assemble");
+        assert_eq!(assembled.layers, 8);
+        assert_eq!(assembled.levels[0].len(), 32);
+
+        let moves: BTreeMap<u32, SpeciesMove> = plan.moves.iter().map(|m| (m.index, *m)).collect();
+        let tile = FoliageTile {
+            tile_wx: 1,
+            tile_wy: 2,
+            center: (0.0, 0.0, 0.0),
+            species: vec![
+                TileSpecies {
+                    species_hash: 1,
+                    global_species: 20,
+                    page: 0,
+                    layer_base: 0,
+                    views_per_side: 2,
+                    tile_size_log2: 7,
+                    flags: 0,
+                },
+                TileSpecies {
+                    species_hash: 2,
+                    global_species: 10,
+                    page: 1,
+                    layer_base: 0,
+                    views_per_side: 2,
+                    tile_size_log2: 7,
+                    flags: 0,
+                },
+            ],
+            instances: vec![
+                TreeInstance {
+                    rtc_x: 0.0,
+                    rtc_y: 0.0,
+                    rtc_z: 0.0,
+                    yaw: 0,
+                    species: 20,
+                    scale: 1.0,
+                    seed: 1,
+                    flags: 1,
+                    lod_bias: 0,
+                    reserved: 0,
+                },
+                TreeInstance {
+                    rtc_x: 1.0,
+                    rtc_y: 1.0,
+                    rtc_z: 0.0,
+                    yaw: 0,
+                    species: 10,
+                    scale: 1.0,
+                    seed: 2,
+                    flags: 1,
+                    lod_bias: 0,
+                    reserved: 0,
+                },
+            ],
+            groups: Vec::new(),
+            reserved: 0,
+        };
+        let encoded_tile = remap_tile(&tile, &moves, 4).expect("remap tile");
+        assert_eq!(&encoded_tile[0..4], b"WTI1");
+        assert_eq!(u16::from_le_bytes([encoded_tile[12], encoded_tile[13]]), 2);
+        assert_eq!(u16::from_le_bytes([encoded_tile[14], encoded_tile[15]]), 1);
+        let species_off =
+            u32::from_le_bytes(encoded_tile[20..24].try_into().expect("sp off")) as usize;
+        let group_off =
+            u32::from_le_bytes(encoded_tile[28..32].try_into().expect("gr off")) as usize;
+        assert_eq!(
+            u16::from_le_bytes([encoded_tile[species_off + 6], encoded_tile[species_off + 7]]),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                encoded_tile[species_off + 8..species_off + 12]
+                    .try_into()
+                    .expect("lb0")
+            ),
+            0
+        );
+        let sp1 = species_off + 16;
+        assert_eq!(
+            u16::from_le_bytes([encoded_tile[sp1 + 6], encoded_tile[sp1 + 7]]),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(encoded_tile[sp1 + 8..sp1 + 12].try_into().expect("lb1")),
+            4
+        );
+        assert_eq!(
+            u16::from_le_bytes([encoded_tile[group_off], encoded_tile[group_off + 1]]),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                encoded_tile[group_off + 2..group_off + 6]
+                    .try_into()
+                    .expect("first")
+            ),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                encoded_tile[group_off + 6..group_off + 10]
+                    .try_into()
+                    .expect("count")
+            ),
+            2
+        );
+
+        // Error branches: bad layers_per_species, bad multiple, missing page, overflow, format mismatch.
+        assert!(
+            build_plan(
+                &FoliageIndex {
+                    layers_per_species: 0,
+                    ..index.clone()
+                },
+                None
+            )
+            .is_err()
+        );
+        assert!(build_plan(&index, Some(5)).is_err());
+        let mut missing_page = index.clone();
+        missing_page.species[0].page = 99;
+        assert!(build_plan(&missing_page, None).is_err());
+        let mut overflow = index.clone();
+        overflow.species[0].layer_base = 2;
+        assert!(build_plan(&overflow, None).is_err());
+        assert!(assemble_page_array(&[], 4, |_| Ok(Arc::clone(&page0))).is_err());
+        let mut mismatched = (*page1).clone();
+        mismatched.width = 8;
+        assert!(
+            assemble_page_array(&plan.new_pages[0], 4, |p| {
+                Ok(if p == 0 {
+                    Arc::clone(&page0)
+                } else {
+                    Arc::new(mismatched.clone())
+                })
+            })
+            .is_err()
+        );
+        assert!(remap_tile(&tile, &moves, 9).is_err());
+        assert!(remap_tile(&tile, &BTreeMap::new(), 4).is_err());
+    }
+}

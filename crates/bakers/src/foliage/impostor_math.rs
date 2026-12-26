@@ -896,3 +896,121 @@ fn centroid_f32(triangle: [[f32; 3]; 3]) -> [f32; 3] {
     }
     centroid
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    #[test]
+    fn view_math_hemi_decode_and_card_basis_match_orthonormal_rules() {
+        assert_eq!(unit([0.0, 0.0, 0.0]), [0.0, 0.0, 0.0]);
+        let u = unit([3.0, 4.0, 0.0]);
+        assert!((norm3(u) - 1.0).abs() < 1e-12);
+
+        let view = look_at([0.0, -5.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        assert!((view[3][3] - 1.0).abs() < 1e-12);
+        // Parallel up triggers right fallback (1, 0, 0).
+        let view_up = look_at([0.0, 0.0, 5.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        assert!((view_up[0][0] - 1.0).abs() < 1e-12);
+
+        let proj = ortho(10.0, 1.0, 21.0);
+        assert!((proj[0][0] - 0.1).abs() < 1e-12);
+        assert!((proj[2][2] - (-0.1)).abs() < 1e-12);
+
+        let top = hemi_decode([0.5, 0.5]);
+        assert!((top[2] - 1.0).abs() < 1e-12);
+        let (r, up) = card_basis([0.0, 0.0, 1.0]);
+        assert!((dot3(r, up)).abs() < 1e-9);
+        let (r2, up2) = card_basis([0.0, 1.0, 0.0]);
+        assert!((dot3(r2, up2)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dilate_and_alpha_weighted_mips_fill_edges_and_reject_mismatches() {
+        let mut pixels = vec![0u8; 3 * 3 * 4];
+        // Centre pixel opaque red.
+        pixels[4 * 4..4 * 4 + 4].copy_from_slice(&[200, 100, 50, 255]);
+        let mut mask = vec![false; 9];
+        mask[4] = true;
+        dilate(&mut pixels, 3, 3, 4, 3, &mask, 1).expect("dilate");
+        assert_eq!(pixels[0], 200);
+        assert_eq!(pixels[1], 100);
+        assert_eq!(pixels[2], 50);
+        assert!(dilate(&mut pixels, 3, 3, 4, 5, &mask, 1).is_err());
+
+        let albedo = RgbaImage::from_fn(4, 4, |x, _| {
+            if x < 2 {
+                Rgba([255, 0, 0, 255])
+            } else {
+                Rgba([0, 0, 0, 0])
+            }
+        });
+        let surface = RgbaImage::from_pixel(4, 4, Rgba([128, 128, 128, 255]));
+        let (albedo_mips, surface_mips) = alpha_weighted_mips(&albedo, &surface).expect("mips");
+        assert_eq!(albedo_mips.len(), 3);
+        assert_eq!(surface_mips.len(), 3);
+        assert_eq!(albedo_mips[1].dimensions(), (2, 2));
+        // Transparent block stays 0 alpha; opaque block stays red.
+        assert_eq!(albedo_mips[1].get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(albedo_mips[1].get_pixel(1, 0).0[3], 0);
+        let wrong_size = RgbaImage::new(2, 2);
+        assert!(alpha_weighted_mips(&albedo, &wrong_size).is_err());
+    }
+
+    #[test]
+    fn combine_textures_and_species_mesh_from_parts_center_and_validate() {
+        let mut textures = BTreeMap::new();
+        textures.insert(1, RgbaImage::from_pixel(4, 4, Rgba([10, 20, 30, 255])));
+        textures.insert(2, RgbaImage::from_pixel(2, 2, Rgba([40, 50, 60, 255])));
+        let tri_uvs = [[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]; 2];
+        let combined = combine_textures(&tri_uvs, &[1, 2], &textures).expect("combine");
+        assert_eq!(combined.grid, 2);
+        assert_eq!(combined.atlas.dimensions(), (8, 8));
+        assert_eq!(combined.tri_cells, vec![0, 1]);
+        assert!(combine_textures(&tri_uvs, &[1], &textures).is_err());
+        assert!(combine_textures(&tri_uvs, &[99, 98], &textures).is_err());
+
+        let verts = [[1.0, 2.0, 5.0], [3.0, 2.0, 5.0], [2.0, 4.0, 7.0]];
+        let uvs = [[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]];
+        let tris = [[0, 1, 2], [0, 1, 2]];
+        let parts = SpeciesMeshParts {
+            vertices: &verts,
+            uvs: &uvs,
+            triangles: &tris,
+            effective_fdids: &[1, 999],
+            textures: &textures,
+        };
+        let mesh = species_mesh_from_parts(&parts).expect("species mesh");
+        assert_eq!(mesh.triangles, 1);
+        assert_eq!(mesh.positions.len(), 3);
+        let min_z = mesh
+            .positions
+            .iter()
+            .map(|p| p[2])
+            .fold(f32::INFINITY, f32::min);
+        assert!(min_z.abs() < 1e-6);
+        assert!(
+            species_mesh_from_parts(&SpeciesMeshParts {
+                effective_fdids: &[1],
+                ..parts
+            })
+            .is_err()
+        );
+        assert!(
+            species_mesh_from_parts(&SpeciesMeshParts {
+                effective_fdids: &[999, 998],
+                ..parts
+            })
+            .is_err()
+        );
+        assert!(
+            species_mesh_from_parts(&SpeciesMeshParts {
+                triangles: &[[0, 1, 99]],
+                effective_fdids: &[1],
+                ..parts
+            })
+            .is_err()
+        );
+    }
+}

@@ -113,3 +113,77 @@ impl<O: ArchiveOpener> ArchiveReader<O> {
         )))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    struct MemOpener(Vec<u8>);
+
+    impl ArchiveOpener for MemOpener {
+        type Reader = Cursor<Vec<u8>>;
+
+        fn open(&mut self, archive: u32) -> Result<Self::Reader> {
+            if archive == 0 {
+                Ok(Cursor::new(self.0.clone()))
+            } else {
+                Err(format_error("missing archive"))
+            }
+        }
+    }
+
+    #[test]
+    fn archive_reader_handles_raw_prefixed_truncated_and_invalid_streams() {
+        let mut data = vec![0u8; ENTRY_HEADER_LEN];
+        data.extend_from_slice(b"BLTEraw!");
+        let mut reader = ArchiveReader::new(MemOpener(data));
+
+        let direct = reader
+            .read(ArchiveLocation {
+                archive: 0,
+                offset: u64::try_from(ENTRY_HEADER_LEN).expect("u64"),
+                size: 8,
+            })
+            .expect("direct");
+        assert_eq!(direct, b"BLTEraw!");
+
+        let prefixed = reader
+            .read(ArchiveLocation {
+                archive: 0,
+                offset: 0,
+                size: u32::try_from(ENTRY_HEADER_LEN + 8).expect("u32"),
+            })
+            .expect("prefixed");
+        assert_eq!(prefixed, b"BLTEraw!");
+
+        assert!(
+            reader
+                .read(ArchiveLocation {
+                    archive: 0,
+                    offset: 0,
+                    size: 100,
+                })
+                .is_err()
+        );
+        assert!(
+            reader
+                .read(ArchiveLocation {
+                    archive: 0,
+                    offset: 2,
+                    size: 8,
+                })
+                .is_err()
+        );
+        assert!(
+            reader
+                .read(ArchiveLocation {
+                    archive: 1,
+                    offset: 0,
+                    size: 4,
+                })
+                .is_err()
+        );
+    }
+}

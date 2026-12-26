@@ -804,3 +804,175 @@ pub fn parse_root_holes(data: &[u8]) -> Result<Vec<bool>> {
     }
     Ok(holes)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunk(id: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&[id[3], id[2], id[1], id[0]]);
+        out.extend_from_slice(&u32::try_from(payload.len()).expect("u32").to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn root_mcnk(flags: u32, holes_low: u16, holes_high: u64, pos_z: f32, subs: &[u8]) -> Vec<u8> {
+        let mut header = vec![0u8; MCNK_HEADER_LEN];
+        header[MCNK_FLAGS_OFFSET..MCNK_FLAGS_OFFSET + 4].copy_from_slice(&flags.to_le_bytes());
+        header[MCNK_HOLES_HIGH_RES_OFFSET..MCNK_HOLES_HIGH_RES_OFFSET + 8]
+            .copy_from_slice(&holes_high.to_le_bytes());
+        header[MCNK_HOLES_LOW_RES_OFFSET..MCNK_HOLES_LOW_RES_OFFSET + 2]
+            .copy_from_slice(&holes_low.to_le_bytes());
+        header[MCNK_POS_Z_OFFSET..MCNK_POS_Z_OFFSET + 4].copy_from_slice(&pos_z.to_le_bytes());
+        header.extend_from_slice(subs);
+        chunk(*b"MCNK", &header)
+    }
+
+    fn mcly_entry(tex_idx: u32, flags: u32, mcal_off: u32) -> [u8; MCLY_ENTRY_LEN] {
+        let mut out = [0u8; MCLY_ENTRY_LEN];
+        out[0..4].copy_from_slice(&tex_idx.to_le_bytes());
+        out[4..8].copy_from_slice(&flags.to_le_bytes());
+        out[8..12].copy_from_slice(&mcal_off.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn extract_mdid_reads_first_table_and_rejects_bad_lengths() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&100u32.to_le_bytes());
+        payload.extend_from_slice(&200u32.to_le_bytes());
+        let mut file = chunk(*b"MDID", &payload);
+        file.extend_from_slice(&chunk(*b"MDID", &999u32.to_le_bytes()));
+        assert_eq!(extract_mdid(&file).expect("mdid"), vec![100, 200]);
+        assert!(
+            extract_mdid(&chunk(*b"MVER", &[1, 0, 0, 0]))
+                .expect("empty")
+                .is_empty()
+        );
+        assert!(extract_mdid(&chunk(*b"MDID", &[1, 2, 3])).is_err());
+        assert!(extract_mdid(&[1, 2, 3]).is_err());
+        assert!(extract_mdid(&chunk(*b"MDID", &[1])[..9]).is_err());
+    }
+
+    #[test]
+    fn decode_mcal_layer_covers_rle_8bit_4bit_short_and_bounds() {
+        assert!(decode_mcal_layer(&[0; 4], 5, 0, None).is_err());
+
+        // RLE: 2 filled with 0xAA, 2 literal [0x11, 0x22], stop marker 0x00.
+        let rle = [0x82, 0xAA, 0x02, 0x11, 0x22, 0x00];
+        let decoded = decode_mcal_layer(&rle, 0, MCLY_COMPRESSED_ALPHA, None).expect("rle");
+        assert_eq!(decoded.len(), ALPHA_BYTES);
+        assert_eq!(&decoded[..6], &[0xAA, 0xAA, 0x11, 0x22, 0, 0]);
+
+        // Uncompressed RLE with truncated fill value stops cleanly and pads zeros.
+        let rle_trunc = [0x83];
+        assert_eq!(
+            decode_mcal_layer(&rle_trunc, 0, MCLY_COMPRESSED_ALPHA, None).expect("trunc"),
+            vec![0u8; ALPHA_BYTES]
+        );
+
+        // 8-bit uncompressed (4096 bytes).
+        let raw8 = vec![0x55u8; ALPHA_BYTES + 10];
+        let dec8 = decode_mcal_layer(&raw8, 0, MCLY_USE_ALPHA, Some(ALPHA_BYTES)).expect("raw8");
+        assert!(dec8.iter().all(|b| *b == 0x55));
+
+        // 4-bit packed (2048 bytes): low nibble 0x2 -> 34, high nibble 0xF -> 255.
+        let raw4 = vec![0xF2u8; ALPHA_BYTES / 2];
+        let dec4 = decode_mcal_layer(&raw4, 0, MCLY_USE_ALPHA, None).expect("raw4");
+        assert_eq!(&dec4[..4], &[34, 255, 34, 255]);
+
+        // Short uncompressed map pads with zeros.
+        let short = decode_mcal_layer(&[9, 8, 7], 0, MCLY_USE_ALPHA, None).expect("short");
+        assert_eq!(&short[..5], &[9, 8, 7, 0, 0]);
+    }
+
+    #[test]
+    fn parse_tex0_adt_handles_layers_and_rejects_wrong_chunk_count() {
+        let mut mcly = Vec::new();
+        mcly.extend_from_slice(&mcly_entry(10, 0, 0));
+        mcly.extend_from_slice(&mcly_entry(11, 0, 0));
+        mcly.extend_from_slice(&mcly_entry(12, MCLY_USE_ALPHA | MCLY_COMPRESSED_ALPHA, 0));
+        mcly.extend_from_slice(&mcly_entry(13, MCLY_USE_ALPHA, 4));
+        let mut mcal = vec![0x82, 0xCC, 0x00, 0x00];
+        mcal.extend_from_slice(&vec![0x77u8; ALPHA_BYTES]);
+        let mut first_mcnk = chunk(*b"MCLY", &mcly);
+        first_mcnk.extend_from_slice(&chunk(*b"MCAL", &mcal));
+
+        let mut file = chunk(*b"MDID", &[1, 0, 0, 0, 2, 0, 0, 0]);
+        file.extend_from_slice(&chunk(*b"MCNK", &first_mcnk));
+        let no_mcal = chunk(
+            *b"MCLY",
+            &[mcly_entry(1, 0, 0), mcly_entry(2, MCLY_USE_ALPHA, 0)].concat(),
+        );
+        file.extend_from_slice(&chunk(*b"MCNK", &no_mcal));
+        for _ in 2..CHUNK_COUNT {
+            file.extend_from_slice(&chunk(*b"MCNK", &[]));
+        }
+        let parsed = parse_tex0_adt(&file).expect("tex0");
+        assert_eq!(parsed.mdid, vec![1, 2]);
+        assert_eq!(parsed.chunks.len(), CHUNK_COUNT);
+        assert_eq!(parsed.chunks[0].len(), 3);
+        assert!(parsed.chunks[0][0].alpha.is_none());
+        assert_eq!(parsed.chunks[0][1].alpha.as_ref().expect("a1")[0], 0xCC);
+        assert_eq!(parsed.chunks[0][2].alpha.as_ref().expect("a2")[0], 0x77);
+        assert_eq!(parsed.chunks[1].len(), 1);
+
+        assert!(parse_tex0_adt(&chunk(*b"MCNK", &[])).is_err());
+    }
+
+    #[test]
+    fn parse_root_shading_heights_and_holes_match_contracts() {
+        // Chunk 0 carries MCNR (zero + upward normals), MCCV, MCVT, and high-res hole bit 0.
+        let mut mcnr = vec![0u8; MCNR_LEN];
+        mcnr[3] = 0;
+        mcnr[4] = 0;
+        mcnr[5] = 127;
+        let mut mccv = Vec::with_capacity(MCCV_LEN);
+        for _ in 0..VERTEX_COUNT {
+            mccv.extend_from_slice(&[127, 63, 254, 255]);
+        }
+        let mut mcvt = Vec::with_capacity(MCVT_LEN);
+        for i in 0..VERTEX_COUNT {
+            mcvt.extend_from_slice(&(f32::from(u8::try_from(i).expect("u8")) * 0.1).to_le_bytes());
+        }
+        let mut subs0 = chunk(*b"MCNR", &mcnr);
+        subs0.extend_from_slice(&chunk(*b"MCCV", &mccv));
+        subs0.extend_from_slice(&chunk(*b"MCVT", &mcvt));
+
+        let mut file = chunk(*b"MVER", &18u32.to_le_bytes());
+        file.extend_from_slice(&root_mcnk(MCNK_FLAG_HIGH_RES_HOLES, 0, 1, 10.0, &subs0));
+        file.extend_from_slice(&root_mcnk(0, 1, 0, -5.0, &[]));
+        for _ in 2..CHUNK_COUNT {
+            file.extend_from_slice(&root_mcnk(0, 0, 0, 0.0, &[]));
+        }
+
+        let shading = parse_root_shading(&file).expect("shading");
+        assert_eq!(shading.len(), CHUNK_COUNT);
+        assert!(shading[0].directional[0] > 0.58);
+        assert!((shading[0].vertex_color[0][0] - 2.0).abs() < 1e-4);
+        assert!((shading[1].vertex_color[0][0] - 1.0).abs() < 1e-6);
+
+        let heights = parse_root_heights(&file).expect("heights");
+        assert_eq!(heights.len(), HD_ADT_SIZE * HD_ADT_SIZE);
+        assert!(heights[0] >= 10.0);
+        assert!((heights[CHUNK_PX] - (-5.0)).abs() < 1e-5);
+
+        let holes = parse_root_holes(&file).expect("holes");
+        assert!(holes[0]);
+        assert!(!holes[8]);
+        assert!(holes[CHUNK_PX]);
+        assert!(!holes[CHUNK_PX + 16]);
+
+        assert!(parse_root_shading(&root_mcnk(0, 0, 0, 0.0, &[])).is_err());
+        assert!(parse_root_heights(&root_mcnk(0, 0, 0, 0.0, &[])).is_err());
+        assert!(parse_root_holes(&root_mcnk(0, 0, 0, 0.0, &[])).is_err());
+        assert!(parse_root_shading(&chunk(*b"MCNK", &[0u8; 4])).is_err());
+
+        // Extra MCNK past CHUNK_COUNT fails count check across all three parsers.
+        let mut too_many = file;
+        too_many.extend_from_slice(&root_mcnk(0, 0, 0, 0.0, &[]));
+        assert!(parse_root_heights(&too_many).is_err());
+        assert!(parse_root_holes(&too_many).is_err());
+    }
+}

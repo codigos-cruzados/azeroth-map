@@ -1016,7 +1016,7 @@ mod tests {
     use super::Watcher;
     use crate::loader::FsLoader;
     use crate::settings::{LogFormat, LogLevel};
-    use crate::telemetry::test_subscriber;
+    use crate::telemetry::with_test_subscriber;
     use crate::testkit::{TempDir, TestClock, coarse_settings, write_empty_nav_generation};
 
     const SNAPSHOT_FIXTURE: &str =
@@ -1106,49 +1106,49 @@ mod tests {
         let (idx1, _) = write_empty_nav_generation(nav.path(), 0, 0, product, &[(32, 32)]);
         let (router, mut watcher) = new_router_and_watcher(nav.path(), route.path());
 
-        let (sub, buf) = test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router");
-        tracing::subscriber::with_default(sub, || {
-            watcher.poll_once();
+        let ((), buf) =
+            with_test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router", || {
+                watcher.poll_once();
 
-            let (_, h1) = router.health();
-            assert_ne!(
-                h1.status,
-                HealthStatus::Starting,
-                "scan_complete must have run"
-            );
-            assert_eq!(h1.maps.len(), 1);
-            assert_eq!(h1.maps[0].map_id, 0);
-            assert_eq!(h1.maps[0].status, MapStatus::Ok);
-            assert_eq!(
-                h1.maps[0].generation.as_deref(),
-                Some(idx1.generation.to_hex().as_str())
-            );
+                let (_, h1) = router.health();
+                assert_ne!(
+                    h1.status,
+                    HealthStatus::Starting,
+                    "scan_complete must have run"
+                );
+                assert_eq!(h1.maps.len(), 1);
+                assert_eq!(h1.maps[0].map_id, 0);
+                assert_eq!(h1.maps[0].status, MapStatus::Ok);
+                assert_eq!(
+                    h1.maps[0].generation.as_deref(),
+                    Some(idx1.generation.to_hex().as_str())
+                );
 
-            // Write a second generation (different ADT set -> different generation hash and file size).
-            let (idx2, _) =
-                write_empty_nav_generation(nav.path(), 0, 0, product, &[(32, 32), (33, 32)]);
-            assert_ne!(idx1.generation, idx2.generation);
-            watcher.poll_once();
+                // Write a second generation (different ADT set -> different generation hash and file size).
+                let (idx2, _) =
+                    write_empty_nav_generation(nav.path(), 0, 0, product, &[(32, 32), (33, 32)]);
+                assert_ne!(idx1.generation, idx2.generation);
+                watcher.poll_once();
 
-            let (_, h2) = router.health();
-            assert_eq!(h2.maps[0].status, MapStatus::Ok);
-            assert_eq!(
-                h2.maps[0].generation.as_deref(),
-                Some(idx2.generation.to_hex().as_str())
-            );
+                let (_, h2) = router.health();
+                assert_eq!(h2.maps[0].status, MapStatus::Ok);
+                assert_eq!(
+                    h2.maps[0].generation.as_deref(),
+                    Some(idx2.generation.to_hex().as_str())
+                );
 
-            // Overwrite index.json with invalid JSON -> world stays Ok on idx2.
-            std::fs::write(nav.path().join("0").join("index.json"), b"{not valid json")
-                .expect("write bad index");
-            watcher.poll_once();
+                // Overwrite index.json with invalid JSON -> world stays Ok on idx2.
+                std::fs::write(nav.path().join("0").join("index.json"), b"{not valid json")
+                    .expect("write bad index");
+                watcher.poll_once();
 
-            let (_, h3) = router.health();
-            assert_eq!(h3.maps[0].status, MapStatus::Ok);
-            assert_eq!(
-                h3.maps[0].generation.as_deref(),
-                Some(idx2.generation.to_hex().as_str())
-            );
-        });
+                let (_, h3) = router.health();
+                assert_eq!(h3.maps[0].status, MapStatus::Ok);
+                assert_eq!(
+                    h3.maps[0].generation.as_deref(),
+                    Some(idx2.generation.to_hex().as_str())
+                );
+            });
 
         let events = captured_json(&buf);
         assert!(events.iter().any(|e| e["event"] == "router.ready"));
@@ -1171,10 +1171,10 @@ mod tests {
         std::fs::remove_file(nav.path().join("30").join(&islands30)).expect("remove islands");
 
         let (router, mut watcher) = new_router_and_watcher(nav.path(), route.path());
-        let (sub, buf) = test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router");
-        tracing::subscriber::with_default(sub, || {
-            watcher.poll_once();
-        });
+        let ((), buf) =
+            with_test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router", || {
+                watcher.poll_once();
+            });
 
         let (_, health) = router.health();
         let status_of = |id: u32| {
@@ -1212,56 +1212,56 @@ mod tests {
         let route = TempDir::new("watch-route-data");
         let (router, mut watcher) = new_router_and_watcher(nav.path(), route.path());
 
-        let (sub, buf) = test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router");
-        tracing::subscriber::with_default(sub, || {
-            // Step 1: no index -> missing.
-            watcher.poll_once();
-            let (_, h0) = router.health();
-            assert_eq!(h0.route_data.status, RouteDataStatus::Missing);
+        let ((), buf) =
+            with_test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router", || {
+                // Step 1: no index -> missing.
+                watcher.poll_once();
+                let (_, h0) = router.health();
+                assert_eq!(h0.route_data.status, RouteDataStatus::Missing);
 
-            // Step 2: valid route generation installs.
-            let idx1 = write_route_generation(route.path(), 99001);
-            watcher.poll_once();
-            let (_, h1) = router.health();
-            assert_eq!(h1.route_data.status, RouteDataStatus::Ok);
-            assert_eq!(
-                h1.route_data.generation.as_deref(),
-                Some(idx1.generation.as_str())
-            );
+                // Step 2: valid route generation installs.
+                let idx1 = write_route_generation(route.path(), 99001);
+                watcher.poll_once();
+                let (_, h1) = router.health();
+                assert_eq!(h1.route_data.status, RouteDataStatus::Ok);
+                assert_eq!(
+                    h1.route_data.generation.as_deref(),
+                    Some(idx1.generation.as_str())
+                );
 
-            // Step 3: new generation with corrupted grid bytes -> sha256 mismatch keeps idx1 and logs once.
-            let idx2 = write_route_generation(route.path(), 99002);
-            assert_ne!(idx1.generation, idx2.generation);
-            let grid_path = route.path().join(&idx2.areas[0].file);
-            let mut bad_bytes = std::fs::read(&grid_path).expect("read grid");
-            let last = bad_bytes.len() - 1;
-            bad_bytes[last] ^= 0xFF;
-            std::fs::write(&grid_path, &bad_bytes).expect("corrupt grid");
-            watcher.poll_once();
-            watcher.poll_once();
+                // Step 3: new generation with corrupted grid bytes -> sha256 mismatch keeps idx1 and logs once.
+                let idx2 = write_route_generation(route.path(), 99002);
+                assert_ne!(idx1.generation, idx2.generation);
+                let grid_path = route.path().join(&idx2.areas[0].file);
+                let mut bad_bytes = std::fs::read(&grid_path).expect("read grid");
+                let last = bad_bytes.len() - 1;
+                bad_bytes[last] ^= 0xFF;
+                std::fs::write(&grid_path, &bad_bytes).expect("corrupt grid");
+                watcher.poll_once();
+                watcher.poll_once();
 
-            let (_, h2) = router.health();
-            assert_eq!(h2.route_data.status, RouteDataStatus::Ok);
-            assert_eq!(
-                h2.route_data.generation.as_deref(),
-                Some(idx1.generation.as_str())
-            );
+                let (_, h2) = router.health();
+                assert_eq!(h2.route_data.status, RouteDataStatus::Ok);
+                assert_eq!(
+                    h2.route_data.generation.as_deref(),
+                    Some(idx1.generation.as_str())
+                );
 
-            // Step 4: index with wrong generation digest -> refused, keeps idx1.
-            let mut bad_gen_idx = idx2.clone();
-            bad_gen_idx.generation = "0000000000000000".to_owned();
-            let mut raw = bad_gen_idx.to_canonical_bytes();
-            raw.push(b' ');
-            std::fs::write(route.path().join("index.json"), &raw).expect("write bad gen index");
-            watcher.poll_once();
+                // Step 4: index with wrong generation digest -> refused, keeps idx1.
+                let mut bad_gen_idx = idx2.clone();
+                bad_gen_idx.generation = "0000000000000000".to_owned();
+                let mut raw = bad_gen_idx.to_canonical_bytes();
+                raw.push(b' ');
+                std::fs::write(route.path().join("index.json"), &raw).expect("write bad gen index");
+                watcher.poll_once();
 
-            let (_, h3) = router.health();
-            assert_eq!(h3.route_data.status, RouteDataStatus::Ok);
-            assert_eq!(
-                h3.route_data.generation.as_deref(),
-                Some(idx1.generation.as_str())
-            );
-        });
+                let (_, h3) = router.health();
+                assert_eq!(h3.route_data.status, RouteDataStatus::Ok);
+                assert_eq!(
+                    h3.route_data.generation.as_deref(),
+                    Some(idx1.generation.as_str())
+                );
+            });
 
         let events = captured_json(&buf);
         let load_failed_count = events
@@ -1297,20 +1297,20 @@ mod tests {
         let (_router, mut watcher) = new_router_and_watcher(nav.path(), route.path());
         let handle = watcher.handle();
 
-        let (sub, buf) = test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router");
-        tracing::subscriber::with_default(sub, || {
-            watcher.poll_once();
+        let ((), buf) =
+            with_test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router", || {
+                watcher.poll_once();
 
-            // Direct request_rebuild re-stages once.
-            watcher.request_rebuild();
-            watcher.poll_once();
-            // Next poll without request does not emit nav.rebuild.
-            watcher.poll_once();
+                // Direct request_rebuild re-stages once.
+                watcher.request_rebuild();
+                watcher.poll_once();
+                // Next poll without request does not emit nav.rebuild.
+                watcher.poll_once();
 
-            // Request through WatcherHandle taken before moving watcher is seen by next poll_once.
-            handle.request_rebuild();
-            watcher.poll_once();
-        });
+                // Request through WatcherHandle taken before moving watcher is seen by next poll_once.
+                handle.request_rebuild();
+                watcher.poll_once();
+            });
 
         let events = captured_json(&buf);
         let rebuilds: Vec<&Value> = events
@@ -1396,57 +1396,57 @@ mod tests {
         .expect("write index with whpa");
 
         let (router, mut watcher) = new_router_and_watcher(nav.path(), route.path());
-        let (sub, buf) = test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router");
-        tracing::subscriber::with_default(sub, || {
-            watcher.poll_once();
-            let (_, h1) = router.health();
-            assert_eq!(h1.maps[0].status, MapStatus::Ok);
-            assert_eq!(
-                h1.maps[0].generation.as_deref(),
-                Some(idx1.generation.to_hex().as_str())
-            );
+        let ((), buf) =
+            with_test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router", || {
+                watcher.poll_once();
+                let (_, h1) = router.health();
+                assert_eq!(h1.maps[0].status, MapStatus::Ok);
+                assert_eq!(
+                    h1.maps[0].generation.as_deref(),
+                    Some(idx1.generation.to_hex().as_str())
+                );
 
-            // Second generation with a corrupted WHPA file (wrong bytes) keeps idx1 active and logs [/whpa].
-            let (mut idx2, _) =
-                write_empty_nav_generation(nav.path(), 0, 0, product, &[(32, 32), (33, 32)]);
-            let bad_graph = WhpaGraph::from_parts(
-                0,
-                product.settings_hash(),
-                vec![WhpaAdt {
-                    adt: AdtKey { ax: 32, ay: 32 },
-                    sha256: [1u8; 32],
-                }],
-                Vec::new(),
-                Vec::new(),
-            )
-            .expect("mismatched whpa");
-            let bad_bytes = bad_graph.encode();
-            let bad_sha = sha256(&bad_bytes);
-            let bad_file = format!("hpa-{}.whpa", hex16(&bad_sha));
-            std::fs::write(nav.path().join("0").join(&bad_file), &bad_bytes)
-                .expect("write bad whpa");
-            idx2.whpa = Some(WhpaRef {
-                file: bad_file,
-                bytes: u64::try_from(bad_bytes.len()).expect("len"),
-                sha256: bad_sha,
-                portals: 0,
-                edges: 0,
+                // Second generation with a corrupted WHPA file (wrong bytes) keeps idx1 active and logs [/whpa].
+                let (mut idx2, _) =
+                    write_empty_nav_generation(nav.path(), 0, 0, product, &[(32, 32), (33, 32)]);
+                let bad_graph = WhpaGraph::from_parts(
+                    0,
+                    product.settings_hash(),
+                    vec![WhpaAdt {
+                        adt: AdtKey { ax: 32, ay: 32 },
+                        sha256: [1u8; 32],
+                    }],
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .expect("mismatched whpa");
+                let bad_bytes = bad_graph.encode();
+                let bad_sha = sha256(&bad_bytes);
+                let bad_file = format!("hpa-{}.whpa", hex16(&bad_sha));
+                std::fs::write(nav.path().join("0").join(&bad_file), &bad_bytes)
+                    .expect("write bad whpa");
+                idx2.whpa = Some(WhpaRef {
+                    file: bad_file,
+                    bytes: u64::try_from(bad_bytes.len()).expect("len"),
+                    sha256: bad_sha,
+                    portals: 0,
+                    edges: 0,
+                });
+                idx2.generation = idx2.compute_generation();
+                std::fs::write(
+                    nav.path().join("0").join("index.json"),
+                    idx2.to_json_bytes(),
+                )
+                .expect("write index2");
+                watcher.poll_once();
+
+                let (_, h2) = router.health();
+                assert_eq!(h2.maps[0].status, MapStatus::Ok);
+                assert_eq!(
+                    h2.maps[0].generation.as_deref(),
+                    Some(idx1.generation.to_hex().as_str())
+                );
             });
-            idx2.generation = idx2.compute_generation();
-            std::fs::write(
-                nav.path().join("0").join("index.json"),
-                idx2.to_json_bytes(),
-            )
-            .expect("write index2");
-            watcher.poll_once();
-
-            let (_, h2) = router.health();
-            assert_eq!(h2.maps[0].status, MapStatus::Ok);
-            assert_eq!(
-                h2.maps[0].generation.as_deref(),
-                Some(idx1.generation.to_hex().as_str())
-            );
-        });
 
         let events = captured_json(&buf);
         assert!(

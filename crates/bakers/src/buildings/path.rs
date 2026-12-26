@@ -71,3 +71,17 @@ pub fn is_foliage_path(path: &str) -> bool {
         .iter()
         .any(|keyword| lowered.contains(keyword))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foliage_path_filter_handles_positive_negative_and_empty() {
+        assert!(is_foliage_path("World\\Azeroth\\Elwynn\\PineTree01.m2"));
+        assert!(!is_foliage_path("World/Props/TreeLamp.m2"));
+        assert!(!is_foliage_path("World/Props/Grass.m2"));
+        assert!(!is_foliage_path(""));
+        assert!(!is_foliage_path("World/Props/Boulder.m2"));
+    }
+}

@@ -711,3 +711,197 @@ pub fn build_instance_tiles(
     }
     Ok(tiles)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FakeEntry {
+        fdid: Option<i64>,
+        name: Option<&'static str>,
+        path: &'static str,
+        asset: Option<M2Asset>,
+        readable: Vec<u32>,
+    }
+
+    struct FakeSource;
+
+    impl SpeciesSource for FakeSource {
+        type Entry = FakeEntry;
+
+        fn resolve_fdid(&self, entry: &Self::Entry) -> Option<u32> {
+            resolve_fdid(entry.fdid, entry.name, |name| {
+                (name == "oak.m2").then_some(42)
+            })
+        }
+
+        fn path_of(&self, entry: &Self::Entry, _fdid: u32) -> String {
+            entry.path.to_owned()
+        }
+
+        fn load_asset(&mut self, entry: &Self::Entry) -> Option<M2Asset> {
+            entry.asset.clone()
+        }
+
+        fn alpha_textures(&mut self, entry: &Self::Entry, _asset: &M2Asset) -> Vec<u32> {
+            entry.readable.clone()
+        }
+    }
+
+    #[test]
+    fn foliage_path_classifier_and_resolve_fdid_enforce_rules() {
+        assert!(is_foliage_path("world\\kalimdor\\trees\\oak.m2"));
+        assert!(!is_foliage_path("world/trees/treelamp.m2"));
+        assert!(!is_foliage_path(""));
+        assert!(!is_foliage_path("world/props/rock.m2"));
+        assert_eq!(resolve_fdid(Some(7), None, |_| None), Some(7));
+        assert_eq!(resolve_fdid(Some(0), None, |_| None), None);
+        assert_eq!(
+            resolve_fdid(None, Some("oak.m2"), |n| (n == "oak.m2").then_some(42)),
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn collect_assign_and_build_instance_tiles_cover_cache_limits_and_groups() {
+        let entries = vec![
+            FakeEntry {
+                fdid: None,
+                name: Some("oak.m2"),
+                path: "trees/oak.m2",
+                asset: Some(M2Asset {
+                    alpha_texture_fdids: vec![1],
+                    raw_extent: 10.0,
+                    raw_triangles: 100,
+                }),
+                readable: vec![1],
+            },
+            FakeEntry {
+                fdid: Some(10),
+                name: None,
+                path: "props/banner.m2",
+                asset: None,
+                readable: vec![],
+            },
+            FakeEntry {
+                fdid: Some(11),
+                name: None,
+                path: "trees/tiny.m2",
+                asset: Some(M2Asset {
+                    alpha_texture_fdids: vec![2],
+                    raw_extent: 1.0,
+                    raw_triangles: 100,
+                }),
+                readable: vec![2],
+            },
+            FakeEntry {
+                fdid: Some(12),
+                name: None,
+                path: "trees/no_alpha.m2",
+                asset: Some(M2Asset {
+                    alpha_texture_fdids: vec![],
+                    raw_extent: 10.0,
+                    raw_triangles: 100,
+                }),
+                readable: vec![],
+            },
+            FakeEntry {
+                fdid: Some(13),
+                name: None,
+                path: "trees/unreadable.m2",
+                asset: Some(M2Asset {
+                    alpha_texture_fdids: vec![3],
+                    raw_extent: 10.0,
+                    raw_triangles: 100,
+                }),
+                readable: vec![],
+            },
+            FakeEntry {
+                fdid: Some(14),
+                name: None,
+                path: "trees/pine.m2",
+                asset: Some(M2Asset {
+                    alpha_texture_fdids: vec![4],
+                    raw_extent: 12.0,
+                    raw_triangles: 200,
+                }),
+                readable: vec![4],
+            },
+            FakeEntry {
+                fdid: Some(15),
+                name: None,
+                path: "trees/missing_asset.m2",
+                asset: None,
+                readable: vec![],
+            },
+        ];
+
+        let mut source = FakeSource;
+        let mut cache_out = SpeciesCache::new();
+        let found = collect_species(&mut source, &entries, None, Some(&mut cache_out), None);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].fdid, 14);
+        assert_eq!(found[1].fdid, 42);
+        assert!(cache_out.get(&10).is_some_and(Option::is_none));
+
+        // Reuse cache and enforce limit=1.
+        let cached = collect_species(&mut source, &entries, Some(&cache_out), None, Some(1));
+        assert_eq!(cached.len(), 1);
+
+        // Assign with max_layers=64 puts each 8x8 species on its own page; max_layers=10 errors.
+        let assigned = assign_species_pages(&found, 64).expect("assign");
+        assert_eq!(assigned[0].page, 0);
+        assert_eq!(assigned[1].page, 1);
+        assert!(assign_species_pages(&found, 10).is_err());
+
+        let by_fdid: BTreeMap<u32, FoliageSpecies> =
+            assigned.into_iter().map(|s| (s.fdid, s)).collect();
+        let placements = vec![
+            PlacedInstance {
+                fdid: Some(42),
+                world_x: 10,
+                world_y: 20,
+                min_terrain_z: Some(5.0),
+                adt_x: 0.25,
+                adt_y: 0.75,
+                z_yards: 3.0,
+                rotation_y_deg: 90.0,
+                scale: 1.0,
+                unique_id: 7,
+            },
+            PlacedInstance {
+                fdid: Some(14),
+                world_x: 10,
+                world_y: 20,
+                min_terrain_z: Some(5.0),
+                adt_x: 0.5,
+                adt_y: 0.5,
+                z_yards: 8.0,
+                rotation_y_deg: 0.0,
+                scale: 1.5,
+                unique_id: 9,
+            },
+            PlacedInstance {
+                fdid: None,
+                world_x: 0,
+                world_y: 0,
+                min_terrain_z: None,
+                adt_x: 0.0,
+                adt_y: 0.0,
+                z_yards: 0.0,
+                rotation_y_deg: 0.0,
+                scale: 1.0,
+                unique_id: 0,
+            },
+        ];
+        let tiles = build_instance_tiles(&placements, &by_fdid).expect("tiles");
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].1.groups.len(), 2);
+        assert_eq!(tiles[0].1.instances[0].rtc_z, 3.0);
+        assert_eq!(tiles[0].1.instances[1].rtc_z, 0.0);
+
+        let mut bad = placements[0].clone();
+        bad.adt_x = f32::NAN;
+        assert!(build_instance_tiles(&[bad], &by_fdid).is_err());
+    }
+}

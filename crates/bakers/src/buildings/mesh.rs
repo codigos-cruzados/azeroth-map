@@ -850,4 +850,98 @@ mod tests {
         assert!((compensated[1] - 20.0).abs() < 1e-5);
         assert!((compensated[2] - 30.0).abs() < 1e-5);
     }
+
+    #[test]
+    fn simplify_normals_place_palette_and_extent_match_contracts() {
+        assert!(np_maximum(1.0, f32::NAN).is_nan());
+        assert_eq!(np_maximum(2.0, 1.0), 2.0);
+        assert_eq!(np_maximum(1.0, 3.0), 3.0);
+        assert_eq!(export_target_max(256, 128), 256);
+        assert_eq!(export_target_max(1024, 512), BUILDING_TEX_MAX_SIZE);
+
+        let verts = [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.05, 0.05, 0.0],
+        ];
+        let uvs = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 0.0]];
+        let tris = [[0, 1, 2], [0, 3, 1]];
+        let simplified = simplify_mesh_clustering(&verts, &uvs, &tris, &[0, 1], 1.0).expect("simp");
+        assert_eq!(simplified.positions.len(), 1);
+        assert!(simplify_mesh_clustering(&verts, &uvs, &tris, &[0, 1], 0.0).is_err());
+        assert!(simplify_mesh_clustering(&verts, &[[0.0; 2]], &tris, &[0, 1], 1.0).is_err());
+        assert!(simplify_mesh_clustering(&verts, &uvs, &tris, &[0], 1.0).is_err());
+
+        let normals = compute_flat_face_normals(&verts, &[[0, 1, 2], [0, 0, 0]]).expect("normals");
+        assert_eq!(normals.len(), 2);
+        assert!((normals[1][2] - 1.0).abs() < 1e-6);
+
+        let group = group_triangles(&verts, &uvs, &[[0, 1, 2]], &[0], false).expect("group");
+        assert_eq!(group.positions.len(), 1);
+        assert!(
+            group_triangles(&[], &[], &[], &[], false)
+                .expect("empty")
+                .positions
+                .is_empty()
+        );
+
+        let (colors, fdids) = palette_for_materials(&[0, 5], &[([10, 20, 30], 99)]);
+        assert_eq!(colors[0], [10, 20, 30]);
+        assert_eq!(fdids, vec![99, 0]);
+        assert_eq!(
+            palette_for_materials(&[0], &[]).0[0],
+            super::super::FALLBACK_MATERIAL_RGB
+        );
+
+        assert!((referenced_extent(&verts, &[[0, 1, 2]]).expect("ext") - 10.0).abs() < 1e-5);
+        assert_eq!(referenced_extent(&verts, &[]).expect("ext0"), 0.0);
+
+        let m2 = M2Header {
+            vertices: verts[..3].to_vec(),
+            uvs: uvs[..3].to_vec(),
+            tex_lookup: Vec::new(),
+            skin_fdids: Vec::new(),
+            texture_fdids: Vec::new(),
+            has_ldv1: false,
+            bounding_box: ([0.0; 3], [10.0, 10.0, 0.0]),
+            materials_blending_modes: Vec::new(),
+        };
+        let skin = M2SkinMesh {
+            triangles: vec![[0, 1, 2]],
+            triangle_texture_fdids: vec![7],
+            bone_count_max: 0,
+            alpha_texture_fdids: std::collections::HashSet::new(),
+        };
+        let (mp, _, mf) = m2_triangle_geometry(&m2, &skin).expect("m2 geom");
+        assert_eq!(mp.len(), 1);
+        assert_eq!(mf, vec![7]);
+
+        let local = LocalTriangles {
+            positions: &[[[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]],
+            uvs: &[[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]],
+            colors: &[[255, 255, 255]],
+            fdids: &[7],
+        };
+        let frame = Frame {
+            world_x_off: 10.0,
+            world_y_off: 20.0,
+            world_extent: 128.0,
+            z_offset: 0.0,
+        };
+        let placed = place_triangles(Anchor::Wmo(&wmo_with_extent(10.0)), &local, &frame, false)
+            .expect("place");
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].fdids, vec![7]);
+        let bad_local = LocalTriangles { uvs: &[], ..local };
+        assert!(
+            place_triangles(
+                Anchor::Wmo(&wmo_with_extent(10.0)),
+                &bad_local,
+                &frame,
+                false
+            )
+            .is_err()
+        );
+    }
 }

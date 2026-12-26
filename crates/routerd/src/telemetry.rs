@@ -437,9 +437,32 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     )
 }
 
+/// Ensures a process-wide tracing registry is installed once so callsites never latch `Interest::never()` from
+/// `NoSubscriber` when unlocked tests run concurrently alongside `with_default` tests.
+#[cfg(test)]
+static TEST_GLOBAL_SUBSCRIBER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Runs `f` with a scoped test subscriber capturing log lines into a shared buffer without racing on `tracing`'s
+/// global callsite interest cache.
+#[cfg(test)]
+pub(crate) fn with_test_subscriber<R>(
+    level: LogLevel,
+    format: LogFormat,
+    service: &str,
+    f: impl FnOnce() -> R,
+) -> (R, Arc<Mutex<Vec<u8>>>) {
+    TEST_GLOBAL_SUBSCRIBER.get_or_init(|| {
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+        tracing::callsite::rebuild_interest_cache();
+    });
+    let (sub, buf) = test_subscriber(level, format, service);
+    let result = tracing::subscriber::with_default(sub, f);
+    (result, buf)
+}
+
 /// Builds a test subscriber that captures log lines into a shared buffer without touching the global subscriber.
 #[cfg(test)]
-pub(crate) fn test_subscriber(
+fn test_subscriber(
     level: LogLevel,
     format: LogFormat,
     service: &str,
@@ -468,7 +491,7 @@ mod tests {
 
     use serde_json::Value;
 
-    use super::{request_span, test_subscriber};
+    use super::{request_span, with_test_subscriber};
     use crate::settings::{LogFormat, LogLevel};
 
     fn captured_lines(buf: &std::sync::Mutex<Vec<u8>>) -> Vec<String> {
@@ -482,16 +505,16 @@ mod tests {
 
     #[test]
     fn json_line_has_required_keys_in_exact_order() {
-        let (sub, buf) = test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router");
-        tracing::subscriber::with_default(sub, || {
-            let span = tracing::info_span!("test.op");
-            let _entered = span.enter();
-            tracing::info!(
-                event = "router.start",
-                port = 3103_u16,
-                http_workers = 4_u32
-            );
-        });
+        let ((), buf) =
+            with_test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router", || {
+                let span = tracing::info_span!("test.op");
+                let _entered = span.enter();
+                tracing::info!(
+                    event = "router.start",
+                    port = 3103_u16,
+                    http_workers = 4_u32
+                );
+            });
 
         let lines = captured_lines(&buf);
         assert_eq!(lines.len(), 1);
@@ -529,13 +552,13 @@ mod tests {
 
     #[test]
     fn warn_level_drops_info_and_keeps_warn_and_error() {
-        let (sub, buf) = test_subscriber(LogLevel::Warn, LogFormat::Json, "wowmap-router");
-        tracing::subscriber::with_default(sub, || {
-            tracing::debug!(event = "dbg.line");
-            tracing::info!(event = "info.line");
-            tracing::warn!(event = "warn.line");
-            tracing::error!(event = "err.line");
-        });
+        let ((), buf) =
+            with_test_subscriber(LogLevel::Warn, LogFormat::Json, "wowmap-router", || {
+                tracing::debug!(event = "dbg.line");
+                tracing::info!(event = "info.line");
+                tracing::warn!(event = "warn.line");
+                tracing::error!(event = "err.line");
+            });
 
         let lines = captured_lines(&buf);
         assert_eq!(lines.len(), 2);
@@ -549,10 +572,10 @@ mod tests {
 
     #[test]
     fn plain_format_emits_ts_level_event_and_key_values() {
-        let (sub, buf) = test_subscriber(LogLevel::Info, LogFormat::Plain, "wowmap-router");
-        tracing::subscriber::with_default(sub, || {
-            tracing::info!(event = "router.start", port = 3103_u16);
-        });
+        let ((), buf) =
+            with_test_subscriber(LogLevel::Info, LogFormat::Plain, "wowmap-router", || {
+                tracing::info!(event = "router.start", port = 3103_u16);
+            });
 
         let lines = captured_lines(&buf);
         assert_eq!(lines.len(), 1);
@@ -566,7 +589,6 @@ mod tests {
 
     #[test]
     fn request_span_continues_valid_traceparent_and_starts_new_when_missing_or_malformed() {
-        let (sub, buf) = test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router");
         let incoming_trace = "4bf92f3577b34da6a3ce929d0e0e4736";
         let valid_headers = vec![(
             "Traceparent".to_owned(),
@@ -575,25 +597,26 @@ mod tests {
         let malformed_headers = vec![("traceparent".to_owned(), "not-a-valid-header".to_owned())];
         let empty_headers: Vec<(String, String)> = Vec::new();
 
-        tracing::subscriber::with_default(sub, || {
-            let (span_valid, had_valid) = request_span(&valid_headers);
-            assert!(had_valid);
-            let g1 = span_valid.enter();
-            tracing::info!(event = "req.valid");
-            drop(g1);
+        let ((), buf) =
+            with_test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router", || {
+                let (span_valid, had_valid) = request_span(&valid_headers);
+                assert!(had_valid);
+                let g1 = span_valid.enter();
+                tracing::info!(event = "req.valid");
+                drop(g1);
 
-            let (span_malformed, had_malformed) = request_span(&malformed_headers);
-            assert!(!had_malformed);
-            let g2 = span_malformed.enter();
-            tracing::info!(event = "req.malformed");
-            drop(g2);
+                let (span_malformed, had_malformed) = request_span(&malformed_headers);
+                assert!(!had_malformed);
+                let g2 = span_malformed.enter();
+                tracing::info!(event = "req.malformed");
+                drop(g2);
 
-            let (span_empty, had_empty) = request_span(&empty_headers);
-            assert!(!had_empty);
-            let g3 = span_empty.enter();
-            tracing::info!(event = "req.empty");
-            drop(g3);
-        });
+                let (span_empty, had_empty) = request_span(&empty_headers);
+                assert!(!had_empty);
+                let g3 = span_empty.enter();
+                tracing::info!(event = "req.empty");
+                drop(g3);
+            });
 
         let lines = captured_lines(&buf);
         assert_eq!(lines.len(), 3);
