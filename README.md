@@ -23,8 +23,8 @@ mise run import       # one-shot: builds the terrain tiles of the known maps
 mise run dev          # Vite dev server on the host (http://127.0.0.1:5173)
 ```
 
-The API answers on http://127.0.0.1:3102 (`/api/health`). The production-like web app is on https://127.0.0.1:3100
-after the one-time certificate step in `docs/urls.md`. Other local URLs are listed there too.
+The API answers on http://127.0.0.1:3102 (`/api/health`). The production-like web app is on http://127.0.0.1:3100
+(plain HTTP on loopback; see `docs/urls.md` for all local URLs).
 
 ## Other tasks
 | Task | What it does |
@@ -40,7 +40,7 @@ after the one-time certificate step in `docs/urls.md`. Other local URLs are list
 | `mise run logs:viewer` | Serves the import log viewer at http://127.0.0.1:5175 |
 | `mise run logs:search` | Searches the import logs from the command line |
 
-Ports on 127.0.0.1: web app `3100` (HTTPS, HTTP/2 and HTTP/3), Vite dev server `5173`, API `3102`, Postgres `5433`,
+Ports on 127.0.0.1: web app `3100` (plain HTTP), Vite dev server `5173`, API `3102`, Postgres `5433`,
 OpenTelemetry Collector `4317` (gRPC) and `4318` (HTTP), log viewer `5175`. Configuration lives in `.env` (optional, see
 `.env.example`).
 

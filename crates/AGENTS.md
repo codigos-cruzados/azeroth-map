@@ -17,7 +17,7 @@ Docs: `docs/webgpu-architecture.md` (sections 2 and 14), `docs/tech-stack.md`.
 - `wowread`, `bakers`, `navmesh`, `routedata` and `router` perform no I/O: no `std::fs`, `std::net`, `std::env`, `std::process`, `std::thread`, no logging crate.
 - Every crate has `#![deny(missing_docs)]`; every public item has a doc comment.
 - Golden tests use synthetic fixtures only. Tests never read the WoW install; game data is never committed.
-- The WoW install is read-only. Never write to `G:\BattleNet\World of Warcraft\_forever_`.
+- The WoW install is read-only. Never write to `$WOW_INSTALL/_forever_` (configured in gitignored `.env`; see `.env.example`).
 - Outputs are written to a `.part` file and renamed on success.
 - Collision output is frame F, never baseline-subtracted, compensated or clamped; `bakers::collision` gathers only through `GatherSettings`.
 - Parallel stages use rayon.

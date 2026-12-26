@@ -88,6 +88,6 @@ One user: the owner, on their own machine, to:
 - Every UI string is an i18n key with `es` and `en` in the same change. Spanish is neutral, without voseo.
 - Every code identifier, file name, log message, comment, commit and task name is in English.
 - Commits follow Conventional Commits.
-- Worktrees live at `X:\Github\Personal\worktrees\wow-map\{name}`, never inside the repository.
+- Branch in place or use an Orca-managed child worktree by default; manual worktrees live under `.me/<task>/worktrees/<slug>` (never `.worktrees/`) or outside the repository.
 - Hosted CI (`mise run check`, `mise run test`, boundaries, `build`, `bundle-size`) runs on GitHub Actions; `mise run bench` runs locally on the owner's GPU machine before merging engine changes.
 - End-to-end OpenTelemetry (`traceparent`) logs/traces go to `.me/traces/` via `otel-collector` (`mise run traces`, `mise run logs:search`).
