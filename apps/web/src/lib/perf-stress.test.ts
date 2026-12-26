@@ -104,6 +104,7 @@ vi.mock("@wowmap/engine", () => {
     createBuildingsLayer: vi.fn(() => ({
       ...noopLayer("buildings"),
       indexLoaded: false,
+      depthSource: { encodeDebugDepth: vi.fn() },
     })),
     createWalkabilityLayer: vi.fn(() => ({
       ...noopLayer("walkability"),

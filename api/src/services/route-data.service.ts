@@ -1,5 +1,5 @@
 import type { Logger } from "pino";
-import type { RouteDataRepository } from "../db/route-data.repository.js";
+import type { CatalogLang, RouteDataRepository } from "../db/route-data.repository.js";
 import type {
   CatalogInnkeeperDto,
   CatalogTaxiNodeDto,
@@ -8,7 +8,7 @@ import type {
   RouteImportInfo,
 } from "./route-data.types.js";
 
-export type { CatalogInnkeeperDto, CatalogTaxiNodeDto, Faction, RouteCatalogDto, RouteImportInfo };
+export type { CatalogInnkeeperDto, CatalogLang, CatalogTaxiNodeDto, Faction, RouteCatalogDto, RouteImportInfo };
 
 /** Raised when Postgres has no `route_imports` row (error E16). */
 export class RouteDataUnavailableError extends Error {
@@ -33,11 +33,12 @@ export interface RouteDataService {
    * The route catalog of one faction.
    *
    * @param faction - Requested faction.
+   * @param lang - Optional display language (`"en"` or `"es"`).
    * @returns The catalog.
    * @throws RouteDataUnavailableError when there is no import.
    * @throws Error when the repository fails.
    */
-  catalog(faction: Faction): Promise<RouteCatalogDto>;
+  catalog(faction: Faction, lang?: CatalogLang): Promise<RouteCatalogDto>;
 }
 
 /** Dependencies of {@link createRouteDataService}. */
@@ -60,7 +61,7 @@ export function createRouteDataService(deps: RouteDataServiceDeps): RouteDataSer
       return routeData.latestImport();
     },
 
-    async catalog(faction) {
+    async catalog(faction, lang) {
       const started = Date.now();
       const latest = await routeData.latestImport();
       if (latest === null) {
@@ -68,12 +69,13 @@ export function createRouteDataService(deps: RouteDataServiceDeps): RouteDataSer
       }
       const factionBit = faction === "alliance" ? 1 : 2;
       const [taxiNodes, innkeepers] = await Promise.all([
-        routeData.catalogTaxiNodes(factionBit),
+        lang === undefined ? routeData.catalogTaxiNodes(factionBit) : routeData.catalogTaxiNodes(factionBit, lang),
         routeData.catalogInnkeepers(faction),
       ]);
       logger.info(
         {
           faction,
+          ...(lang === undefined ? {} : { lang }),
           generation: latest.generation,
           taxi_nodes: taxiNodes.length,
           innkeepers: innkeepers.length,

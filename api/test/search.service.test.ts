@@ -73,6 +73,10 @@ describe("search.repo", () => {
     expect(SEARCH_SQL_ES).toContain("public.immutable_unaccent");
     expect(SEARCH_SQL_ES).toContain("similarity(");
     expect(SEARCH_SQL_ES).toContain("ts_rank_cd(");
+    expect(SEARCH_SQL_ES).toContain("FROM taxi_nodes tn");
+    expect(SEARCH_SQL_ES).toContain("FROM transport_stops ts");
+    expect(SEARCH_SQL_ES).toContain("tr.name_es");
+    expect(SEARCH_SQL_ES).toContain("ts.name_es");
   });
 
   it("uses English tsvector, unaccent, and pg_trgm SQL for lang=en", async () => {
@@ -85,6 +89,8 @@ describe("search.repo", () => {
     expect(SEARCH_SQL_EN).toContain("websearch_to_tsquery('english'");
     expect(SEARCH_SQL_EN).toContain("plainto_tsquery('english'");
     expect(SEARCH_SQL_EN).toContain("search_tsv_en");
+    expect(SEARCH_SQL_EN).not.toContain("taxi_nodes");
+    expect(SEARCH_SQL_EN).not.toContain("transport_stops");
   });
 });
 

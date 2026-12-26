@@ -30,6 +30,11 @@
 
   const styles = $derived(ui.enginePhase === "ready" ? bridge.routeStyles() : bridge.routeStyles());
 
+  $effect(() => {
+    const locale = i18n.locale;
+    profiles?.setLocale(locale);
+  });
+
   onMount(() => {
     const client = createApiClient({ baseUrl: "" });
     const created = createRouteStore({
@@ -47,6 +52,7 @@
     const createdProfiles = createProfileController({
       client,
       store: created,
+      getLocale: () => i18n.locale,
       notify(message) {
         toast(tr(message.key, message.params));
       },

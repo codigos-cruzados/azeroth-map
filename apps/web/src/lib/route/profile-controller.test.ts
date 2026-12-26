@@ -486,4 +486,35 @@ describe("createProfileController", () => {
     expect(createCalls).toBe(0);
     expect(deleteCalls).toBe(0);
   });
+
+  it("passes active locale to getRouteCatalog and re-fetches when setLocale switches languages", async () => {
+    let locale: "en" | "es" = "en";
+    const calls: { faction: Faction; lang: "en" | "es" | undefined }[] = [];
+    const { deps } = makeDeps({
+      client: {
+        listProfiles: () => Promise.resolve([makeProfile(1, { faction: "horde", isDefault: true })]),
+        getRouteCatalog: (faction: Faction, opts?: RequestOptions & { readonly lang?: "en" | "es" }) => {
+          calls.push({ faction, lang: opts?.lang });
+          return Promise.resolve(makeCatalog(faction));
+        },
+      },
+    });
+
+    const controller = createProfileController({ ...deps, getLocale: () => locale });
+    await controller.load();
+    expect(calls).toEqual([{ faction: "horde", lang: "en" }]);
+
+    // Calling setLocale with the current locale is a no-op.
+    controller.setLocale("en");
+    expect(calls).toHaveLength(1);
+
+    // Switching locale invalidates attemptedFactions and re-fetches with the new language.
+    locale = "es";
+    controller.setLocale("es");
+    await Promise.resolve();
+    expect(calls).toEqual([
+      { faction: "horde", lang: "en" },
+      { faction: "horde", lang: "es" },
+    ]);
+  });
 });

@@ -27,6 +27,8 @@ import {
   WALK_CLASSES,
   WALK_LEGEND,
   WALK_PATTERN_IDS,
+  overlayClassOf,
+  type WalkOverlayClass,
   type WalkStyle,
 } from "../../tiles/walk-classes.js";
 import { CELL_SIZE_YARDS, WORLD_CELLS_PER_AXIS } from "../../tiles/world-grid.js";
@@ -892,6 +894,118 @@ export function resolveCellLinks(payload: WwlkCellPayload): readonly ResolvedWal
     });
   }
   return links;
+}
+
+/** Default vertical tolerance in displayed yards when matching a 3D pick height to a WWLK surface triangle. */
+export const SURFACE_Z_TOLERANCE_YD = 1.0;
+
+/** Barycentric edge tolerance when testing whether a 2D point lies inside a WWLK surface triangle. */
+const SURFACE_TRI_EPS = 1e-4;
+
+/** Minimum absolute triangle signed area (2x) required to avoid degenerate divisions. */
+const SURFACE_TRI_MIN_DENOM = 1e-6;
+
+/**
+ * Resolves the overlay class of a cell's 3D `WWLK` surface triangle covering cell-local `(localX, localY)` at
+ * displayed height `targetDisplayedZ`.
+ *
+ * In 2.5D mode, picks the covering non-zero-class triangle whose interpolated `B * scale` is closest to
+ * `targetDisplayedZ` within `zToleranceYd`. In flat 2D mode (`is2d` or `scale <= 0`), picks the covering triangle with
+ * the highest baked `B` (matching `surface2dPipeline`'s ascending-`B` draw order).
+ *
+ * @param surface - Decoded `WWLK` surface triangle arrays of the cell.
+ * @param localX - Cell-local X coordinate in yards (`0..TILE_YD`).
+ * @param localY - Cell-local Y coordinate in yards (`0..TILE_YD`).
+ * @param targetDisplayedZ - Picked surface height in displayed yards.
+ * @param scale - Vertical scale factor (`TERRAIN_EXAGGERATION * tiltFactorFromPitch(pitchDeg)`).
+ * @param is2d - `true` when the camera is in flat 2D mode.
+ * @param zToleranceYd - Maximum vertical distance in displayed yards allowed in 2.5D mode.
+ * @returns Overlay class name, or `null` when no surface triangle matches.
+ */
+export function surfaceClassAt(
+  surface: WwlkCellPayload["surface"],
+  localX: number,
+  localY: number,
+  targetDisplayedZ: number,
+  scale: number,
+  is2d: boolean,
+  zToleranceYd: number = SURFACE_Z_TOLERANCE_YD,
+): WalkOverlayClass | null {
+  const triCount = surface.classes.length;
+  if (triCount === 0 || surface.indices.length < triCount * 3) {
+    return null;
+  }
+  const positions = surface.positions;
+  const indices = surface.indices;
+  const classes = surface.classes;
+  const flatMode = is2d || scale <= 0;
+
+  let bestClass: number | null = null;
+  let bestMetric = flatMode ? Number.NEGATIVE_INFINITY : zToleranceYd;
+
+  for (let t = 0; t < triCount; t += 1) {
+    const cls = classes[t] ?? 0;
+    if (cls === 0) {
+      continue;
+    }
+    const i0 = (indices[t * 3] ?? 0) * 4;
+    const i1 = (indices[t * 3 + 1] ?? 0) * 4;
+    const i2 = (indices[t * 3 + 2] ?? 0) * 4;
+
+    const x0 = positions[i0] ?? 0;
+    const y0 = positions[i0 + 1] ?? 0;
+    const x1 = positions[i1] ?? 0;
+    const y1 = positions[i1 + 1] ?? 0;
+    const x2 = positions[i2] ?? 0;
+    const y2 = positions[i2 + 1] ?? 0;
+
+    // Fast AABB rejection before computing barycentric weights.
+    const minX = Math.min(x0, x1, x2) - SURFACE_TRI_EPS;
+    const maxX = Math.max(x0, x1, x2) + SURFACE_TRI_EPS;
+    const minY = Math.min(y0, y1, y2) - SURFACE_TRI_EPS;
+    const maxY = Math.max(y0, y1, y2) + SURFACE_TRI_EPS;
+    if (localX < minX || localX > maxX || localY < minY || localY > maxY) {
+      continue;
+    }
+
+    const v0x = x1 - x0;
+    const v0y = y1 - y0;
+    const v1x = x2 - x0;
+    const v1y = y2 - y0;
+    const denom = v0x * v1y - v1x * v0y;
+    if (Math.abs(denom) < SURFACE_TRI_MIN_DENOM) {
+      continue;
+    }
+    const vpx = localX - x0;
+    const vpy = localY - y0;
+    const invDenom = 1 / denom;
+    const u = (vpx * v1y - v1x * vpy) * invDenom;
+    const v = (v0x * vpy - vpx * v0y) * invDenom;
+    const w = 1 - u - v;
+    if (u < -SURFACE_TRI_EPS || v < -SURFACE_TRI_EPS || w < -SURFACE_TRI_EPS) {
+      continue;
+    }
+
+    const b0 = positions[i0 + 2] ?? 0;
+    const b1 = positions[i1 + 2] ?? 0;
+    const b2 = positions[i2 + 2] ?? 0;
+    const interpB = w * b0 + u * b1 + v * b2;
+
+    if (flatMode) {
+      if (interpB > bestMetric) {
+        bestMetric = interpB;
+        bestClass = cls;
+      }
+    } else {
+      const delta = Math.abs(interpB * scale - targetDisplayedZ);
+      if (delta <= bestMetric) {
+        bestMetric = delta;
+        bestClass = cls;
+      }
+    }
+  }
+
+  return bestClass === null ? null : overlayClassOf(bestClass);
 }
 
 /**

@@ -7,6 +7,7 @@
 
 import { tiltFactorFromPitch } from "../../camera/projection.js";
 import type { FrameInfo, Layer, LayerActivity, LayerContext, LayerPassContext } from "../../core/layer.js";
+import type { OpaqueDepthSource } from "../../core/opaque-depth.js";
 import {
   PRIORITY_BAND_BUILDINGS_MESH,
   PRIORITY_BAND_BUILDINGS_TEX,
@@ -77,6 +78,8 @@ export interface BuildingsLayerOptions {
 export interface BuildingsLayer extends Layer {
   /** Whether `/tiles/3d/index.json` has been loaded and validated. */
   readonly indexLoaded: boolean;
+  /** Read-only depth-only draw hook for debug overlay occlusion readbacks. */
+  readonly depthSource: OpaqueDepthSource;
 }
 
 /** In-flight WMB2 mesh decode. */
@@ -322,6 +325,20 @@ class BuildingsLayerImpl implements BuildingsLayer {
       options.sunElevationDeg ?? BUILDINGS_SUN_ELEVATION_DEG,
     );
   }
+
+  /** Read-only depth-only draw hook exposing this frame's committed opaque buildings to debug overlays. */
+  readonly depthSource: OpaqueDepthSource = {
+    encodeDebugDepth: (
+      renderPass: GPURenderPassEncoder,
+      colorFormat: GPUTextureFormat,
+      depthFormat: GPUTextureFormat,
+    ): void => {
+      if (this.gpu === undefined || this.committedDraws.length === 0) {
+        return;
+      }
+      this.gpu.encodeDebugDepth(renderPass, this.committedDraws, colorFormat, depthFormat);
+    },
+  };
 
   /**
    * Whether `/tiles/3d/index.json` has been loaded and validated.

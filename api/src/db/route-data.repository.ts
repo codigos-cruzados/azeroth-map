@@ -6,6 +6,9 @@ import type {
   RouteImportInfo,
 } from "../services/route-data.types.js";
 
+/** Supported display language for localized catalog names. */
+export type CatalogLang = "en" | "es";
+
 /** SQL of the route-data tables the API reads. */
 export interface RouteDataRepository {
   /**
@@ -37,11 +40,15 @@ export interface RouteDataRepository {
   /**
    * Read the flight nodes usable by a faction, ordered by id.
    *
+   * When `lang` is `"en"`, enriches names from matching `map_points` rows (`layer = 'flights'`) via exact
+   * `taxi_node_id` or world-yard spatial match, falling back to `taxi_nodes.name`.
+   *
    * @param factionBit - `1` for Alliance, `2` for Horde.
+   * @param lang - Optional display language (`"en"` or `"es"`).
    * @returns The nodes whose `faction_mask` holds the bit.
    * @throws Error when the query fails.
    */
-  catalogTaxiNodes(factionBit: 1 | 2): Promise<CatalogTaxiNodeDto[]>;
+  catalogTaxiNodes(factionBit: 1 | 2, lang?: CatalogLang): Promise<CatalogTaxiNodeDto[]>;
 
   /**
    * Read the innkeepers of a faction plus the neutral ones, ordered by NPC id.
@@ -167,14 +174,48 @@ export function createRouteDataRepository(pool: pg.Pool): RouteDataRepository {
       return row === undefined ? null : toInnkeeper(row);
     },
 
-    async catalogTaxiNodes(factionBit) {
-      const result = await pool.query<TaxiNodeRow>(
-        `SELECT id, name, map_id, x_yd, y_yd, z_yd, faction_mask, on_grid
-           FROM taxi_nodes
-          WHERE (faction_mask & $1) <> 0
-          ORDER BY id`,
-        [factionBit],
-      );
+    async catalogTaxiNodes(factionBit, lang) {
+      const sql =
+        lang === "en"
+          ? `SELECT tn.id,
+                    COALESCE(NULLIF(mp_en.label, ''), tn.name) AS name,
+                    tn.map_id, tn.x_yd, tn.y_yd, tn.z_yd, tn.faction_mask, tn.on_grid
+               FROM taxi_nodes tn
+               LEFT JOIN maps m ON m.id = tn.map_id
+               LEFT JOIN LATERAL (
+                 SELECT mp.label
+                   FROM map_points mp
+                  WHERE mp.layer = 'flights'
+                    AND mp.map_id = tn.map_id
+                    AND (
+                      mp.meta->>'taxi_node_id' = tn.id::text
+                      OR (
+                        m.world_x IS NOT NULL
+                        AND m.world_y IS NOT NULL
+                        AND (
+                          power(((ST_X(mp.geom) + 180.0) / 360.0) * 68266.66666666667 - ((32.0 + m.world_x) * 533.3333333333334 - tn.y_yd), 2)
+                          + power(((1.0 - ln(tan(radians(GREATEST(-85.0511287798066, LEAST(85.0511287798066, ST_Y(mp.geom))))) + 1.0 / cos(radians(GREATEST(-85.0511287798066, LEAST(85.0511287798066, ST_Y(mp.geom)))))) / pi()) / 2.0) * 68266.66666666667 - ((32.0 + m.world_y) * 533.3333333333334 - tn.x_yd), 2)
+                        ) <= 62500.0
+                      )
+                    )
+                  ORDER BY
+                    CASE WHEN mp.meta->>'taxi_node_id' = tn.id::text THEN 0 ELSE 1 END,
+                    CASE
+                      WHEN m.world_x IS NOT NULL AND m.world_y IS NOT NULL THEN
+                        power(((ST_X(mp.geom) + 180.0) / 360.0) * 68266.66666666667 - ((32.0 + m.world_x) * 533.3333333333334 - tn.y_yd), 2)
+                        + power(((1.0 - ln(tan(radians(GREATEST(-85.0511287798066, LEAST(85.0511287798066, ST_Y(mp.geom))))) + 1.0 / cos(radians(GREATEST(-85.0511287798066, LEAST(85.0511287798066, ST_Y(mp.geom)))))) / pi()) / 2.0) * 68266.66666666667 - ((32.0 + m.world_y) * 533.3333333333334 - tn.x_yd), 2)
+                      ELSE 1e18
+                    END,
+                    mp.id
+                  LIMIT 1
+               ) mp_en ON true
+              WHERE (tn.faction_mask & $1) <> 0
+              ORDER BY tn.id`
+          : `SELECT id, name, map_id, x_yd, y_yd, z_yd, faction_mask, on_grid
+               FROM taxi_nodes
+              WHERE (faction_mask & $1) <> 0
+              ORDER BY id`;
+      const result = await pool.query<TaxiNodeRow>(sql, [factionBit]);
       return result.rows.map((row) => ({
         id: row.id,
         name: row.name,

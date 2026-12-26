@@ -44,6 +44,64 @@ export interface SearchRepository {
  * @returns Parameterised SQL query expecting `[$1 = query, $2 = limit]`.
  */
 function buildSearchSql(regconfig: "spanish" | "english", tsvColumn: "search_tsv_es" | "search_tsv_en"): string {
+  const isSpanish = regconfig === "spanish";
+  const labelExpr = isSpanish
+    ? `CASE
+        WHEN mp.layer = 'flights' THEN COALESCE(NULLIF(flights_es.name, ''), mp.label)
+        WHEN mp.layer = 'transport' THEN COALESCE(NULLIF(transport_es.route_name_es, ''), NULLIF(transport_es.stop_name_es, ''), mp.label)
+        ELSE mp.label
+      END AS label`
+    : "mp.label";
+  const localizedJoins = isSpanish
+    ? `
+    LEFT JOIN maps m ON m.id = mp.map_id AND mp.layer IN ('flights', 'transport')
+    LEFT JOIN LATERAL (
+      SELECT tn.name
+        FROM taxi_nodes tn
+       WHERE mp.layer = 'flights'
+         AND tn.map_id = mp.map_id
+         AND (
+           mp.meta->>'taxi_node_id' = tn.id::text
+           OR (
+             m.world_x IS NOT NULL
+             AND m.world_y IS NOT NULL
+             AND (
+               power(((ST_X(mp.geom) + 180.0) / 360.0) * 68266.66666666667 - ((32.0 + m.world_x) * 533.3333333333334 - tn.y_yd), 2)
+               + power(((1.0 - ln(tan(radians(GREATEST(-85.0511287798066, LEAST(85.0511287798066, ST_Y(mp.geom))))) + 1.0 / cos(radians(GREATEST(-85.0511287798066, LEAST(85.0511287798066, ST_Y(mp.geom)))))) / pi()) / 2.0) * 68266.66666666667 - ((32.0 + m.world_y) * 533.3333333333334 - tn.x_yd), 2)
+             ) <= 62500.0
+           )
+         )
+       ORDER BY
+         CASE WHEN mp.meta->>'taxi_node_id' = tn.id::text THEN 0 ELSE 1 END,
+         CASE
+           WHEN m.world_x IS NOT NULL AND m.world_y IS NOT NULL THEN
+             power(((ST_X(mp.geom) + 180.0) / 360.0) * 68266.66666666667 - ((32.0 + m.world_x) * 533.3333333333334 - tn.y_yd), 2)
+             + power(((1.0 - ln(tan(radians(GREATEST(-85.0511287798066, LEAST(85.0511287798066, ST_Y(mp.geom))))) + 1.0 / cos(radians(GREATEST(-85.0511287798066, LEAST(85.0511287798066, ST_Y(mp.geom)))))) / pi()) / 2.0) * 68266.66666666667 - ((32.0 + m.world_y) * 533.3333333333334 - tn.x_yd), 2)
+           ELSE 1e18
+         END,
+         tn.id
+       LIMIT 1
+    ) flights_es ON true
+    LEFT JOIN LATERAL (
+      SELECT tr.name_es AS route_name_es, ts.name_es AS stop_name_es
+        FROM transport_stops ts
+        JOIN transport_routes tr ON tr.key = ts.route_key
+       WHERE mp.layer = 'transport'
+         AND ts.map_id = mp.map_id
+         AND m.world_x IS NOT NULL
+         AND m.world_y IS NOT NULL
+         AND (
+           power(((ST_X(mp.geom) + 180.0) / 360.0) * 68266.66666666667 - ((32.0 + m.world_x) * 533.3333333333334 - ts.y_yd), 2)
+           + power(((1.0 - ln(tan(radians(GREATEST(-85.0511287798066, LEAST(85.0511287798066, ST_Y(mp.geom))))) + 1.0 / cos(radians(GREATEST(-85.0511287798066, LEAST(85.0511287798066, ST_Y(mp.geom)))))) / pi()) / 2.0) * 68266.66666666667 - ((32.0 + m.world_y) * 533.3333333333334 - ts.x_yd), 2)
+         ) <= 62500.0
+       ORDER BY
+         power(((ST_X(mp.geom) + 180.0) / 360.0) * 68266.66666666667 - ((32.0 + m.world_x) * 533.3333333333334 - ts.y_yd), 2)
+         + power(((1.0 - ln(tan(radians(GREATEST(-85.0511287798066, LEAST(85.0511287798066, ST_Y(mp.geom))))) + 1.0 / cos(radians(GREATEST(-85.0511287798066, LEAST(85.0511287798066, ST_Y(mp.geom)))))) / pi()) / 2.0) * 68266.66666666667 - ((32.0 + m.world_y) * 533.3333333333334 - ts.x_yd), 2),
+         ts.route_key,
+         ts.stop_index
+       LIMIT 1
+    ) transport_es ON true`
+    : "";
   return `
     WITH params AS (
       SELECT
@@ -69,7 +127,7 @@ function buildSearchSql(regconfig: "spanish" | "english", tsvColumn: "search_tsv
       mp.icon,
       mp.map_id,
       mp.npc_id,
-      mp.label,
+      ${labelExpr},
       mp.sublabel,
       n.category,
       n.service_kind,
@@ -95,7 +153,7 @@ function buildSearchSql(regconfig: "spanish" | "english", tsvColumn: "search_tsv
         END
       )::float8 AS score
     FROM map_points mp
-    LEFT JOIN npcs n ON n.id = mp.npc_id
+    LEFT JOIN npcs n ON n.id = mp.npc_id${localizedJoins}
     CROSS JOIN params
     WHERE
       (params.tsq <> ''::tsquery AND (mp.${tsvColumn} @@ params.tsq OR (n.id IS NOT NULL AND n.${tsvColumn} @@ params.tsq)))

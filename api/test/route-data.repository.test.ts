@@ -107,6 +107,24 @@ describe("route data repository", () => {
     expect(calls[0]?.params).toEqual([2]);
     expect(calls[0]?.text).toContain("(faction_mask & $1) <> 0");
     expect(calls[0]?.text).toContain("ORDER BY id");
+    expect(calls[0]?.text).not.toContain("map_points");
+  });
+
+  it("enriches taxi node names from English map_points flights rows when lang=en", async () => {
+    const { pool, calls } = fakePool([
+      { id: 2, name: "Example Town, Zone", map_id: 9001, x_yd: 1, y_yd: 2, z_yd: 3, faction_mask: 1, on_grid: true },
+    ]);
+
+    const nodes = await createRouteDataRepository(pool).catalogTaxiNodes(1, "en");
+
+    expect(nodes).toEqual([
+      { id: 2, name: "Example Town, Zone", mapId: 9001, x: 1, y: 2, z: 3, factionMask: 1, onGrid: true },
+    ]);
+    expect(calls[0]?.params).toEqual([1]);
+    expect(calls[0]?.text).toContain("FROM map_points mp");
+    expect(calls[0]?.text).toContain("mp.layer = 'flights'");
+    expect(calls[0]?.text).toContain("COALESCE(NULLIF(mp_en.label, ''), tn.name)");
+    expect(calls[0]?.text).toContain("taxi_node_id");
   });
 
   it("maps catalog innkeeper rows and binds the requested faction", async () => {

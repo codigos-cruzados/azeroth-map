@@ -13,6 +13,7 @@ import {
   type RouteCatalogDto,
 } from "@wowmap/api-client";
 import { log } from "../log";
+import type { Locale } from "../i18n/i18n.svelte";
 import {
   KNOWN_PROFILE_PATHS,
   fieldProblems,
@@ -40,6 +41,8 @@ export interface ProfileControllerDeps {
   readonly store: Pick<RouteStore, "profileId" | "selectProfile">;
   /** Displays a route-catalogue toast notification. */
   readonly notify: (message: RouteMessage) => void;
+  /** Optional reader returning the active UI locale for localized catalog requests. */
+  readonly getLocale?: () => Locale;
 }
 
 /** Reactive profile controller exposed to `RoutePanelView`, `ProfileSection`, and `ProfileEditor`. */
@@ -99,6 +102,13 @@ export interface ProfileController {
    * @returns Display name or `null`.
    */
   innkeeperName(npcId: number): string | null;
+  /**
+   * Switch the active catalog language; clears cached faction flags and re-fetches the active catalog when the
+   * language changes.
+   *
+   * @param locale - New active UI locale.
+   */
+  setLocale(locale: Locale): void;
   /** Clear stored `E6` validation problems. */
   clearProblems(): void;
   /** Abort every in-flight request and ignore subsequent asynchronous completions. */
@@ -158,6 +168,7 @@ export function createProfileController(deps: ProfileControllerDeps): ProfileCon
   let innkeepersByFaction = $state.raw<ReadonlyMap<Faction, ReadonlyMap<number, string>>>(new Map());
 
   const attemptedFactions = new Set<Faction>();
+  let activeLocale: Locale | null = deps.getLocale?.() ?? null;
   let listAbort: AbortController | null = null;
   let catalogAbort: AbortController | null = null;
   let disposed = false;
@@ -220,7 +231,11 @@ export function createProfileController(deps: ProfileControllerDeps): ProfileCon
     catalogStatus = "loading";
 
     try {
-      const result = await deps.client.getRouteCatalog(faction, { signal: controller.signal });
+      const lang = deps.getLocale?.() ?? activeLocale ?? undefined;
+      const result = await deps.client.getRouteCatalog(faction, {
+        signal: controller.signal,
+        ...(lang === undefined ? {} : { lang }),
+      });
       if (isDisposed() || controller.signal.aborted || catalogAbort !== controller) {
         return;
       }
@@ -432,6 +447,23 @@ export function createProfileController(deps: ProfileControllerDeps): ProfileCon
     return null;
   }
 
+  /**
+   * Update the active catalog locale and re-fetch the active faction catalog when it changed.
+   *
+   * @param locale - New UI locale.
+   */
+  function setLocale(locale: Locale): void {
+    if (disposed || locale === activeLocale) {
+      return;
+    }
+    activeLocale = locale;
+    attemptedFactions.clear();
+    const targetFaction = catalog?.faction ?? resolveActiveProfile(profiles)?.faction;
+    if (targetFaction !== undefined) {
+      void loadCatalog(targetFaction);
+    }
+  }
+
   /** Clear stored validation problems. */
   function clearProblems(): void {
     problems = EMPTY_PROBLEMS;
@@ -478,6 +510,7 @@ export function createProfileController(deps: ProfileControllerDeps): ProfileCon
     save,
     remove,
     innkeeperName,
+    setLocale,
     clearProblems,
     dispose,
   };

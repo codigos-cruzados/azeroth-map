@@ -15,6 +15,7 @@ import {
   type LayerPassContext,
 } from "../../core/layer.js";
 import { PRIORITY_BAND_CRITICAL, PRIORITY_BAND_WALKABILITY, schedulerPriority } from "../../core/scheduler.js";
+import type { OpaqueDepthSource } from "../../core/opaque-depth.js";
 import type { TerrainSurfaceSource } from "../../core/terrain-surface.js";
 import type { DecodeOutcome } from "../../core/workers.js";
 import { type MapFrame, type MapFrameTable, TILE_YD } from "../../tiles/client-frame.js";
@@ -50,6 +51,7 @@ import {
   discoverMapFootprints,
   packSurfaceGeometry,
   resolveCellLinks,
+  surfaceClassAt,
   walkCellKey,
   walkabilityLegend,
 } from "./planner.js";
@@ -74,6 +76,8 @@ export interface WalkabilityLayerOptions {
   readonly drapeDepthMode?: DrapeDepthMode;
   /** When `true`, allocates a viewport-size `r8uint` debug class target and enables {@link WalkabilityLayer.debugClassAt}. Defaults to `false`. */
   readonly debugClassTarget?: boolean;
+  /** Optional opaque occluder depth source (for example buildings) used to seed the debug depth buffer when `debugClassTarget` is enabled. */
+  readonly debugDepthSource?: OpaqueDepthSource;
 }
 
 export type { WalkabilityLegendEntry };
@@ -92,11 +96,16 @@ export interface WalkabilityLayer extends Layer {
    * Overlay class at an engine-plane point from resident data; `"noData"` for a failed/pending/unreadable cell of a
    * placed map, or `null` when the cell is not resident.
    *
+   * When `z` (displayed yards) is provided on a 3D structure pick, resolves strictly against resident `WWLK` surface
+   * triangles (returning `null` when no surface triangle matches at that height) rather than falling back to the 2D
+   * terrain raster underneath.
+   *
    * @param x - Engine-plane X in yards.
    * @param y - Engine-plane Y in yards.
+   * @param z - Optional displayed height in yards for 3D structure lookup.
    * @returns Overlay class name, `"noData"`, or `null`.
    */
-  classAt(x: number, y: number): string | null;
+  classAt(x: number, y: number, z?: number): string | null;
   /**
    * Reads back one texel from the optional `r8uint` debug class target at device pixel `(pxX, pxY)`.
    * Returns `null` when `debugClassTarget` is disabled or the pixel is out of bounds.
@@ -166,6 +175,8 @@ interface ResidentCell {
   readonly slot: number;
   /** 512 x 512 raster classes kept on CPU for `classAt`. */
   readonly raster: Uint8Array | null;
+  /** Decoded `WWLK` surface triangles kept on CPU only when `debugClassTarget` is enabled, for 3D `classAt`. */
+  readonly surface: WwlkCellPayload["surface"] | null;
   /** Surface `B` minimum for culling refinement. */
   readonly bMin: number;
   /** Surface `B` maximum for culling refinement. */
@@ -259,6 +270,8 @@ class WalkabilityLayerImpl implements WalkabilityLayer {
   private readonly drapeDepthMode: DrapeDepthMode;
   /** Whether the optional debug class target is enabled. */
   private readonly debugClassTarget: boolean;
+  /** Optional opaque occluder depth source seeded into the debug depth buffer. */
+  private readonly debugDepthSource: OpaqueDepthSource | undefined;
 
   /** Active render context, set in `init`. */
   private ctx: LayerContext | undefined;
@@ -315,6 +328,8 @@ class WalkabilityLayerImpl implements WalkabilityLayer {
   private arenaWaits = 0;
   /** Whether the last planned frame was flat 2D. */
   private lastIs2d = true;
+  /** Vertical exaggeration * tilt scale factor of the last planned frame. */
+  private lastScale = 0;
   /** Whether the layer has been disposed. */
   private disposed = false;
 
@@ -335,6 +350,7 @@ class WalkabilityLayerImpl implements WalkabilityLayer {
     this.heightRangeYards = range;
     this.drapeDepthMode = options.drapeDepthMode ?? DRAPE_DEPTH_MODE;
     this.debugClassTarget = options.debugClassTarget ?? false;
+    this.debugDepthSource = options.debugDepthSource;
   }
 
   /**
@@ -505,6 +521,7 @@ class WalkabilityLayerImpl implements WalkabilityLayer {
     const tilt = tiltFactorFromPitch(cameraState.pitchDeg);
     const is2d = cameraState.pitchDeg <= FLAT_PITCH_EPSILON_DEG;
     this.lastIs2d = is2d;
+    this.lastScale = is2d ? 0 : TERRAIN_EXAGGERATION * tilt;
 
     gpu.writeFrameUniformIfDirty(
       vp,
@@ -583,14 +600,18 @@ class WalkabilityLayerImpl implements WalkabilityLayer {
   }
 
   /**
-   * Returns the overlay class at an engine-plane point from resident raster data, `"noData"` for a
+   * Returns the overlay class at an engine-plane point from resident data, `"noData"` for a
    * `failed`/`pending`/unreadable cell of a placed map, or `null` for a non-resident cell or 204 map.
+   *
+   * When `z` (displayed yards) is provided, resolves against resident 3D `WWLK` surface triangles (kept when
+   * `debugClassTarget` is enabled) and returns `null` when no surface triangle matches at that height.
    *
    * @param x - Engine-plane X in yards.
    * @param y - Engine-plane Y in yards.
+   * @param z - Optional displayed height in yards for 3D structure lookup.
    * @returns Overlay class string, `"noData"`, or `null`.
    */
-  classAt(x: number, y: number): string | null {
+  classAt(x: number, y: number, z?: number): string | null {
     if (!Number.isFinite(x) || !Number.isFinite(y)) {
       return null;
     }
@@ -603,15 +624,27 @@ class WalkabilityLayerImpl implements WalkabilityLayer {
 
     const resident = this.residentCells.get(key);
     if (resident !== undefined) {
+      const localYardsX = x - wx * TILE_YD;
+      const localYardsY = y - wy * TILE_YD;
+      if (z !== undefined && Number.isFinite(z)) {
+        if (resident.surface === null) {
+          return null;
+        }
+        return surfaceClassAt(resident.surface, localYardsX, localYardsY, z, this.lastScale, this.lastIs2d);
+      }
       if (resident.raster === null) {
         return null;
       }
-      const localX = (x - wx * TILE_YD) / TILE_YD;
-      const localY = (y - wy * TILE_YD) / TILE_YD;
+      const localX = localYardsX / TILE_YD;
+      const localY = localYardsY / TILE_YD;
       const tx = Math.min(WALK_CLASS_TILE_TEXELS - 1, Math.max(0, Math.floor(localX * WALK_CLASS_TILE_TEXELS)));
       const ty = Math.min(WALK_CLASS_TILE_TEXELS - 1, Math.max(0, Math.floor(localY * WALK_CLASS_TILE_TEXELS)));
       const rasterClass = resident.raster[ty * WALK_CLASS_TILE_TEXELS + tx] ?? 0;
       return overlayClassOf(rasterClass);
+    }
+
+    if (z !== undefined && Number.isFinite(z)) {
+      return null;
     }
 
     if (this.noDataCells.has(key) || this.unreadableCells.has(key)) {
@@ -644,7 +677,14 @@ class WalkabilityLayerImpl implements WalkabilityLayer {
       return Promise.resolve(null);
     }
     this.collectSurfaceDraws();
-    return this.gpu.readDebugClassAt(pxX, pxY, this.terrain, this.surfaceDrawList, this.lastIs2d);
+    return this.gpu.readDebugClassAt(
+      pxX,
+      pxY,
+      this.terrain,
+      this.surfaceDrawList,
+      this.lastIs2d,
+      this.debugDepthSource,
+    );
   }
 
   /**
@@ -972,6 +1012,7 @@ class WalkabilityLayerImpl implements WalkabilityLayer {
         sha256: inflight.sha256,
         slot,
         raster: payload.raster,
+        surface: this.debugClassTarget ? payload.surface : null,
         bMin: payload.bMin,
         bMax: payload.bMax,
         withoutPlacement: payload.withoutPlacement,

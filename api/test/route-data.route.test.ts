@@ -108,6 +108,42 @@ describe("GET /api/route-data/catalog", () => {
     },
   );
 
+  it("forwards optional lang=en and lang=es and rejects invalid lang with 400", async () => {
+    const langs: (string | undefined)[] = [];
+    const app = buildApp(
+      fakeRepository({
+        catalogTaxiNodes: (bit, lang) => {
+          langs.push(lang);
+          const name = lang === "en" ? "Example English Node" : "Example Node";
+          return Promise.resolve([
+            { id: 2, name, mapId: 9001, x: 1.5, y: 2.5, z: 3.5, factionMask: bit, onGrid: true },
+          ]);
+        },
+      }),
+    );
+
+    const enRes = await app.request("/api/route-data/catalog?faction=alliance&lang=en");
+    expect(enRes.status).toBe(200);
+    expect(await enRes.json()).toMatchObject({ taxiNodes: [{ name: "Example English Node" }] });
+
+    const esRes = await app.request("/api/route-data/catalog?faction=horde&lang=es");
+    expect(esRes.status).toBe(200);
+    expect(await esRes.json()).toMatchObject({ taxiNodes: [{ name: "Example Node" }] });
+
+    const defaultRes = await app.request("/api/route-data/catalog?faction=horde");
+    expect(defaultRes.status).toBe(200);
+
+    expect(langs).toEqual(["en", "es", undefined]);
+
+    const badRes = await app.request("/api/route-data/catalog?faction=horde&lang=de");
+    expect(badRes.status).toBe(400);
+    expect(await badRes.json()).toEqual({
+      error: "invalid_lang",
+      message: "The lang must be en or es.",
+      details: [{ path: "lang", problem: "enum" }],
+    });
+  });
+
   it("answers 503 route_data_unavailable when there is no import", async () => {
     const app = buildApp(fakeRepository({ latestImport: () => Promise.resolve(null) }));
 
