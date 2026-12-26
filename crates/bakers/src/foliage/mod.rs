@@ -7,6 +7,7 @@
 
 pub mod import_plan;
 pub mod impostor_math;
+pub mod lod0;
 pub mod mesh;
 pub mod repack;
 pub mod vertex_ao;

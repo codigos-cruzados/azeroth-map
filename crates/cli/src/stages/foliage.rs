@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,6 +22,7 @@ use bakers::foliage::import_plan::{
     PlacedInstance, SPECIES_CACHE_VERSION, SpeciesCache, SpeciesCandidate, SpeciesSource,
     assign_species_pages, build_instance_tiles, collect_species, resolve_fdid,
 };
+use bakers::foliage::lod0::DEFAULT_MAX_TREES;
 use bakers::foliage::mesh::{
     SpeciesBounds, WMSH_MAX_ATLAS_SIZE, encode_species_atlas_webp, pack_wmesh,
 };
@@ -29,6 +31,7 @@ use bakers::world::{LAYOUT, Placement, validate_layout};
 use basis::UastcEncoder;
 use image::RgbaImage;
 use impostor::{BakeSettings, ImpostorBaker, PageInfo, PageSpecies};
+use rayon::prelude::*;
 use serde_json::{Map, Value};
 use wowread::blp::decode_blp;
 use wowread::listfile::Listfile;
@@ -57,6 +60,9 @@ const CENSUS_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
 /// Species rendered in one validation log line.
 const VALIDATE_LOG_EVERY: usize = 10;
 
+/// Default upper bound on parallel foliage worker threads.
+const MAX_DEFAULT_WORKERS: usize = 8;
+
 /// Options of a `foliage` run, from the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FoliageOptions {
@@ -76,6 +82,8 @@ pub struct FoliageOptions {
     pub meshes_only: bool,
     /// Also write the raw RGBA8 fallback pages.
     pub write_bin: bool,
+    /// Worker threads for parallel validation and mesh export; `None` picks CPU count capped at 8.
+    pub workers: Option<usize>,
 }
 
 impl Default for FoliageOptions {
@@ -89,8 +97,29 @@ impl Default for FoliageOptions {
             meshes: false,
             meshes_only: false,
             write_bin: true,
+            workers: None,
         }
     }
+}
+
+/// Resolves the parallel worker count for foliage validation and mesh export.
+///
+/// # Arguments
+///
+/// * `requested` - Optional `--workers` override.
+///
+/// # Returns
+///
+/// Positive worker thread count (`min(available_parallelism, 8)` when omitted).
+#[must_use]
+pub(crate) fn resolved_workers(requested: Option<usize>) -> usize {
+    requested
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(MAX_DEFAULT_WORKERS)
+        })
+        .max(1)
 }
 
 impl FoliageOptions {
@@ -278,10 +307,12 @@ pub fn run_foliage(
     let placed = build_placed_instances(&maps);
     let mut tiles = sorted_tiles(build_instance_tiles(&placed, &by_fdid(&species))?);
 
+    let workers = resolved_workers(options.workers);
+    let shared_storage = Arc::new(Mutex::new(storage));
     let mut page_infos: Vec<PageInfo> = Vec::new();
     let mut mesh_bytes = 0_u64;
     if options.bakes_atlas() {
-        let (survived, valid) = validate_species(&mut storage, &species)?;
+        let (survived, valid) = validate_species(&shared_storage, &species, workers)?;
         if valid < species.len() {
             tracing::warn!(
                 event = "foliage.species_skipped",
@@ -290,16 +321,17 @@ pub fn run_foliage(
         }
         species = assign_species_pages(&candidates_from_species(&survived), max_layers)?;
         tiles = sorted_tiles(build_instance_tiles(&placed, &by_fdid(&species))?);
-        page_infos = bake_pages(settings, &mut storage, &species, options, max_layers)?;
+        page_infos = bake_pages(settings, &shared_storage, &species, options, max_layers)?;
         if options.exports_meshes() {
-            let (kept, bytes) = export_species_meshes(&mut storage, &species, &settings.tiles_dir)?;
+            let (kept, bytes) =
+                export_species_meshes(&shared_storage, &species, &settings.tiles_dir, workers)?;
             // The pages are already written with this layout, so the surviving species keep their page and layer.
             species = kept;
             tiles = sorted_tiles(build_instance_tiles(&placed, &by_fdid(&species))?);
             mesh_bytes = bytes;
         }
     } else if options.exports_meshes() {
-        let (survived, valid) = validate_species(&mut storage, &species)?;
+        let (survived, valid) = validate_species(&shared_storage, &species, workers)?;
         if valid < species.len() {
             tracing::warn!(
                 event = "foliage.species_skipped",
@@ -308,7 +340,8 @@ pub fn run_foliage(
         }
         // Renumber before writing index-named mesh files so surviving species match index.json and WTI1 tiles.
         species = assign_species_pages(&candidates_from_species(&survived), max_layers)?;
-        let (kept, bytes) = export_species_meshes(&mut storage, &species, &settings.tiles_dir)?;
+        let (kept, bytes) =
+            export_species_meshes(&shared_storage, &species, &settings.tiles_dir, workers)?;
         species = kept;
         tiles = sorted_tiles(build_instance_tiles(&placed, &by_fdid(&species))?);
         mesh_bytes = bytes;
@@ -340,6 +373,12 @@ pub fn run_foliage(
     };
     let (tile_bytes, tile_count, instance_count) =
         write_foliage_tiles(settings, &tiles, &species, options, max_layers, pages)?;
+    if tile_count > 0 {
+        let _ = crate::stages::foliage_lod0::run_foliage_lod0(
+            &settings.tiles_dir.join("foliage"),
+            DEFAULT_MAX_TREES,
+        )?;
+    }
 
     if write_db {
         if let Some(url) = settings.database_url.as_deref() {
@@ -838,60 +877,112 @@ fn sorted_tiles(tiles: Vec<((i32, i32), FoliageTile)>) -> Vec<((i32, i32), Folia
     tiles
 }
 
-/// Loads every species mesh once, dropping the ones that cannot be built, and records their bounds.
+/// Runs `work` across `items` on a bounded rayon thread pool and returns results sorted by `key`.
+///
+/// Used so parallel validation and mesh export stay strictly deterministic across worker counts.
+fn run_parallel_sorted<T, K, R, KF, WF>(
+    items: &[T],
+    workers: usize,
+    key: KF,
+    work: WF,
+) -> Result<Vec<R>, CliError>
+where
+    T: Sync,
+    K: Ord + Send,
+    R: Send,
+    KF: Fn(&T) -> K + Sync,
+    WF: Fn(&T) -> R + Sync,
+{
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers.max(1))
+        .build()
+        .map_err(|error| CliError::Import(format!("foliage worker pool: {error}")))?;
+    let mut keyed: Vec<(K, R)> = pool.install(|| {
+        items
+            .par_iter()
+            .map(|item| (key(item), work(item)))
+            .collect()
+    });
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(keyed.into_iter().map(|(_, value)| value).collect())
+}
+
+/// Loads every species mesh in parallel, dropping the ones that cannot be built, and records their bounds.
+///
+/// CASC reads serialize behind `shared`; parsing, BLP decoding, and mesh building execute in parallel outside the lock.
 ///
 /// # Arguments
 ///
-/// * `storage` - Open CASC storage.
+/// * `shared` - Open CASC storage behind a mutex.
 /// * `species` - The assigned species.
+/// * `workers` - Maximum parallel worker threads.
 ///
 /// # Returns
 ///
-/// The surviving species with `bounds` set, and how many survived.
+/// The surviving species sorted by `index` with `bounds` set, and how many survived.
 ///
 /// # Errors
 ///
-/// Returns [`CliError::Read`] when a client read fails in a non-skippable way.
+/// Returns [`CliError::Import`] when the worker pool cannot be constructed.
 fn validate_species(
-    storage: &mut InstallStorage,
+    shared: &Mutex<InstallStorage>,
     species: &[FoliageSpecies],
+    workers: usize,
 ) -> Result<(Vec<FoliageSpecies>, usize), CliError> {
-    let mut survived = Vec::with_capacity(species.len());
+    let started = Instant::now();
     let total = species.len();
-    for (done, item) in species.iter().enumerate() {
-        match load_species_mesh(storage, item) {
-            Ok(mesh) => {
-                let bounds = bounds_tuple(&mesh);
-                let mut kept = item.clone();
-                kept.bounds = Some(bounds);
-                survived.push(kept);
+    let done = AtomicUsize::new(0);
+    let results = run_parallel_sorted(
+        species,
+        workers,
+        |item| item.index,
+        |item| {
+            let outcome = match load_species_mesh_locked(shared, item) {
+                Ok(mesh) => {
+                    let mut kept = item.clone();
+                    kept.bounds = Some(bounds_tuple(&mesh));
+                    Some(kept)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        event = "foliage.species_unbakeable",
+                        file_data_id = item.fdid,
+                        index = item.index,
+                        reason = "mesh",
+                        message = %error,
+                    );
+                    None
+                }
+            };
+            let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+            if finished % VALIDATE_LOG_EVERY == 0 || finished == total {
+                tracing::info!(
+                    event = "foliage.validate_progress",
+                    done = finished,
+                    total,
+                    workers,
+                );
             }
-            Err(error) => tracing::warn!(
-                event = "foliage.species_unbakeable",
-                file_data_id = item.fdid,
-                index = item.index,
-                reason = "mesh",
-                message = %error,
-            ),
-        }
-        if (done + 1) % VALIDATE_LOG_EVERY == 0 || done + 1 == total {
-            tracing::info!(
-                event = "foliage.validate_progress",
-                done = done + 1,
-                total,
-                kept = survived.len(),
-            );
-        }
-    }
+            outcome
+        },
+    )?;
+    let survived: Vec<FoliageSpecies> = results.into_iter().flatten().collect();
     let count = survived.len();
+    tracing::info!(
+        event = "foliage.validate_done",
+        workers,
+        kept = count,
+        skipped = total - count,
+        elapsed_ms = crate::telemetry::elapsed_ms(started),
+    );
     Ok((survived, count))
 }
 
-/// Loads the highest-detail skin and the decoded textures of one species, and builds its bake mesh.
+/// Loads the highest-detail skin and decoded textures of one species while holding `shared` only for CASC reads.
 ///
 /// # Arguments
 ///
-/// * `storage` - Open CASC storage.
+/// * `shared` - Open CASC storage behind a mutex.
 /// * `species` - The species metadata.
 ///
 /// # Returns
@@ -900,23 +991,39 @@ fn validate_species(
 ///
 /// # Errors
 ///
-/// Returns [`CliError::Import`] when no skin or no locally readable texture can be read, [`CliError::Read`] for a
+/// Returns [`CliError::Import`] when the lock is poisoned or no skin/texture can be read, [`CliError::Read`] for a
 /// client read failure, and [`CliError::Encode`] when the mesh cannot be assembled.
-fn load_species_mesh(
-    storage: &mut InstallStorage,
+fn load_species_mesh_locked(
+    shared: &Mutex<InstallStorage>,
     species: &FoliageSpecies,
 ) -> Result<impostor::SpeciesMesh, CliError> {
-    let m2 = parse_m2(&storage.read_fdid(species.fdid)?)?;
+    let m2_bytes = {
+        let mut storage = shared
+            .lock()
+            .map_err(|_| CliError::Import("the storage lock is poisoned".to_owned()))?;
+        storage.read_fdid(species.fdid)?
+    };
+    let m2 = parse_m2(&m2_bytes)?;
+
+    let raw_skins: Vec<(bool, Vec<u8>)> = {
+        let mut storage = shared
+            .lock()
+            .map_err(|_| CliError::Import("the storage lock is poisoned".to_owned()))?;
+        m2.skin_fdids
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, skin_fdid)| {
+                if *skin_fdid == 0 {
+                    return None;
+                }
+                let bytes = storage.read_fdid(*skin_fdid).ok()?;
+                Some((idx > 0, bytes))
+            })
+            .collect()
+    };
     let mut skins = Vec::new();
-    for (idx, skin_fdid) in m2.skin_fdids.iter().enumerate() {
-        if *skin_fdid == 0 {
-            continue;
-        }
-        let is_lod_skin = idx > 0;
-        if let Ok(skin) = storage
-            .read_fdid(*skin_fdid)
-            .and_then(|bytes| parse_skin(&bytes, &m2, is_lod_skin))
-        {
+    for (is_lod_skin, bytes) in raw_skins {
+        if let Ok(skin) = parse_skin(&bytes, &m2, is_lod_skin) {
             if !skin.triangles.is_empty() {
                 skins.push(skin);
             }
@@ -929,26 +1036,32 @@ fn load_species_mesh(
 
     let raw_fdids: Vec<u32> = skin.triangle_texture_fdids.clone();
     let wanted: HashSet<u32> = raw_fdids.iter().copied().filter(|fdid| *fdid > 0).collect();
-    let local = if wanted.is_empty() {
-        HashMap::new()
+    let raw_textures: Vec<(u32, Vec<u8>)> = if wanted.is_empty() {
+        Vec::new()
     } else {
-        storage.locate_local_fdids(&wanted)?
+        let mut storage = shared
+            .lock()
+            .map_err(|_| CliError::Import("the storage lock is poisoned".to_owned()))?;
+        let local = storage.locate_local_fdids(&wanted)?;
+        wanted
+            .iter()
+            .filter_map(|fdid| {
+                let ekey = local.get(fdid).copied()?;
+                let bytes = storage.read_ekey(&ekey).ok()?;
+                Some((*fdid, bytes))
+            })
+            .collect()
     };
+
     let mut textures: BTreeMap<u32, RgbaImage> = BTreeMap::new();
-    for fdid in &wanted {
-        let Some(ekey) = local.get(fdid).copied() else {
-            continue;
-        };
-        let Ok(bytes) = storage.read_ekey(&ekey) else {
-            continue;
-        };
+    for (fdid, bytes) in raw_textures {
         let Ok(buffer) = decode_blp(&bytes) else {
             continue;
         };
         let Some(image) = RgbaImage::from_raw(buffer.width, buffer.height, buffer.pixels) else {
             continue;
         };
-        textures.insert(*fdid, image);
+        textures.insert(fdid, image);
     }
     if textures.is_empty() {
         return Err(CliError::Import(format!(
@@ -1017,12 +1130,12 @@ fn bounds_tuple(mesh: &impostor::SpeciesMesh) -> (f64, f64, f64, f64) {
 /// that fails to bake or write.
 fn bake_pages(
     settings: &Settings,
-    storage: &mut InstallStorage,
+    shared: &Arc<Mutex<InstallStorage>>,
     species: &[FoliageSpecies],
     options: &FoliageOptions,
     max_layers: u32,
 ) -> Result<Vec<PageInfo>, CliError> {
-    let threads = std::thread::available_parallelism().map_or(1, |value| value.get());
+    let threads = resolved_workers(options.workers);
     let compressor: Arc<dyn impostor::BasisCompressor> =
         Arc::new(UastcEncoder::new(u32::try_from(threads).unwrap_or(1)));
     let baker = ImpostorBaker::new(compressor)
@@ -1034,7 +1147,6 @@ fn bake_pages(
         write_bin: options.write_bin,
         thread_count: u32::try_from(threads).unwrap_or(1),
     };
-    let shared = Arc::new(Mutex::new(storage));
     let loader = |item: &PageSpecies| -> Result<impostor::SpeciesMesh, impostor::ImpostorError> {
         let Some(species) = species.iter().find(|candidate| candidate.fdid == item.fdid) else {
             return Err(impostor::ImpostorError::InvalidInput(format!(
@@ -1042,10 +1154,7 @@ fn bake_pages(
                 item.fdid
             )));
         };
-        let mut guard = shared.lock().map_err(|_| {
-            impostor::ImpostorError::InvalidInput("the storage lock is poisoned".to_owned())
-        })?;
-        load_species_mesh(&mut guard, species).map_err(|error| {
+        load_species_mesh_locked(shared, species).map_err(|error| {
             impostor::ImpostorError::InvalidInput(format!("species {}: {error}", item.fdid))
         })
     };
@@ -1069,56 +1178,87 @@ fn bake_pages(
         .map_err(|error| CliError::Import(format!("impostor pages: {error}")))
 }
 
-/// Exports the near-camera `WMSH` meshes and their WebP atlas for every surviving species.
+/// Exports the near-camera `WMSH` meshes and their WebP atlas in parallel for every surviving species.
+///
+/// CASC reads serialize behind `shared`; parsing, BLP decoding, mesh packing, WebP encoding, and atomic writes run in
+/// parallel outside the lock. Results are sorted deterministically by `item.index`.
 ///
 /// # Arguments
 ///
-/// * `storage` - Open CASC storage.
+/// * `shared` - Open CASC storage behind a mutex.
 /// * `species` - The assigned species.
 /// * `tiles_dir` - Root tile directory.
+/// * `workers` - Maximum parallel worker threads.
 ///
 /// # Returns
 ///
-/// The surviving species with `bounds` set, and the bytes written.
+/// The surviving species sorted by `index` with `bounds` set, and the total bytes written.
 ///
 /// # Errors
 ///
-/// Returns [`CliError::Read`] for a client read failure and [`CliError::Io`] for a failed write.
+/// Returns [`CliError::Import`] when the worker pool cannot be built and [`CliError::Io`] when `foliage/species`
+/// cannot be created.
 fn export_species_meshes(
-    storage: &mut InstallStorage,
+    shared: &Mutex<InstallStorage>,
     species: &[FoliageSpecies],
     tiles_dir: &Path,
+    workers: usize,
 ) -> Result<(Vec<FoliageSpecies>, u64), CliError> {
+    let started = Instant::now();
     let species_dir = tiles_dir.join("foliage").join(SPECIES_DIR);
     fs::create_dir_all(&species_dir).map_err(|source| io_error(&species_dir, source))?;
-    let mut survived = Vec::with_capacity(species.len());
-    let mut total_bytes = 0_u64;
-    for (done, item) in species.iter().enumerate() {
-        match export_one_mesh(storage, &species_dir, item) {
-            Ok((bounds, written)) => {
-                total_bytes += written;
-                let mut kept = item.clone();
-                if kept.bounds.is_none() {
-                    kept.bounds = Some(bounds);
+    let total = species.len();
+    let done = AtomicUsize::new(0);
+    let results = run_parallel_sorted(
+        species,
+        workers,
+        |item| item.index,
+        |item| {
+            let outcome = match export_one_mesh(shared, &species_dir, item) {
+                Ok((bounds, written)) => {
+                    let mut kept = item.clone();
+                    if kept.bounds.is_none() {
+                        kept.bounds = Some(bounds);
+                    }
+                    Some((kept, written))
                 }
-                survived.push(kept);
+                Err(error) => {
+                    tracing::warn!(
+                        event = "foliage.species_unbakeable",
+                        file_data_id = item.fdid,
+                        index = item.index,
+                        reason = "mesh_worker",
+                        message = %error,
+                    );
+                    None
+                }
+            };
+            let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+            if finished % 20 == 0 || finished == total {
+                tracing::info!(
+                    event = "foliage.mesh_progress",
+                    done = finished,
+                    total,
+                    workers,
+                );
             }
-            Err(error) => tracing::warn!(
-                event = "foliage.species_unbakeable",
-                file_data_id = item.fdid,
-                index = item.index,
-                reason = "mesh_worker",
-                message = %error,
-            ),
-        }
-        if (done + 1) % 20 == 0 || done + 1 == species.len() {
-            tracing::info!(
-                event = "foliage.mesh_progress",
-                done = done + 1,
-                total = species.len(),
-            );
-        }
+            outcome
+        },
+    )?;
+
+    let mut survived = Vec::with_capacity(results.len());
+    let mut total_bytes = 0_u64;
+    for (kept, written) in results.into_iter().flatten() {
+        total_bytes += written;
+        survived.push(kept);
     }
+    tracing::info!(
+        event = "foliage.meshes_done",
+        workers,
+        exported = survived.len(),
+        skipped = total - survived.len(),
+        elapsed_ms = crate::telemetry::elapsed_ms(started),
+    );
     Ok((survived, total_bytes))
 }
 
@@ -1126,7 +1266,7 @@ fn export_species_meshes(
 ///
 /// # Arguments
 ///
-/// * `storage` - Open CASC storage.
+/// * `shared` - Open CASC storage behind a mutex.
 /// * `species_dir` - The `foliage/species` directory.
 /// * `item` - The species metadata.
 ///
@@ -1136,14 +1276,14 @@ fn export_species_meshes(
 ///
 /// # Errors
 ///
-/// Returns the error of [`load_species_mesh`], [`CliError::Encode`] when the mesh or the WebP cannot be encoded, and
-/// [`CliError::Io`] when a file cannot be written.
+/// Returns the error of [`load_species_mesh_locked`], [`CliError::Encode`] when the mesh or the WebP cannot be encoded,
+/// and [`CliError::Io`] when a file cannot be written.
 fn export_one_mesh(
-    storage: &mut InstallStorage,
+    shared: &Mutex<InstallStorage>,
     species_dir: &Path,
     item: &FoliageSpecies,
 ) -> Result<((f64, f64, f64, f64), u64), CliError> {
-    let mesh = load_species_mesh(storage, item)?;
+    let mesh = load_species_mesh_locked(shared, item)?;
     let (height, radius, center_z, half_extent) = bounds_tuple(&mesh);
     let packable = near_mesh(&mesh);
     let wmesh = pack_wmesh(
@@ -1243,8 +1383,11 @@ fn run_meshes_only(
     if let Some(limit) = options.limit {
         parsed.truncate(limit);
     }
-    let (mut storage, _build) = open_install(&settings.wow_root, &settings.wow_product)?;
-    let (survived, mesh_bytes) = export_species_meshes(&mut storage, &parsed, &settings.tiles_dir)?;
+    let (storage, _build) = open_install(&settings.wow_root, &settings.wow_product)?;
+    let shared_storage = Mutex::new(storage);
+    let workers = resolved_workers(options.workers);
+    let (survived, mesh_bytes) =
+        export_species_meshes(&shared_storage, &parsed, &settings.tiles_dir, workers)?;
     if let Some(object) = index.as_object_mut() {
         object.insert("hasMeshes".to_owned(), Value::from(true));
         object.insert("importedAtMs".to_owned(), Value::from(now_ms()));
@@ -1563,5 +1706,23 @@ mod tests {
         assert_eq!(value["tileSize"], 128);
         assert_eq!(value["extentYards"], 12.346);
         assert_eq!(value["heightYards"], 1.0);
+    }
+
+    #[test]
+    fn resolved_workers_honors_override_and_caps_default() {
+        assert_eq!(resolved_workers(Some(3)), 3);
+        assert_eq!(resolved_workers(Some(0)), 1);
+        let default = resolved_workers(None);
+        assert!((1..=MAX_DEFAULT_WORKERS).contains(&default));
+    }
+
+    #[test]
+    fn parallel_sorted_matches_single_worker_order_and_values() {
+        let input: Vec<u32> = (0..64).rev().collect();
+        let single = run_parallel_sorted(&input, 1, |v| *v, |v| v * v).expect("single worker");
+        let multi = run_parallel_sorted(&input, 4, |v| *v, |v| v * v).expect("four workers");
+        assert_eq!(single, multi);
+        let expected: Vec<u32> = (0..64).map(|v| v * v).collect();
+        assert_eq!(multi, expected);
     }
 }
