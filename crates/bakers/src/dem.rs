@@ -87,7 +87,11 @@ fn nan_to_num(height: f32) -> f64 {
 /// # Returns
 ///
 /// `round_half_even((height + 10000) / 0.1)`, clamped to `0..=0xFFFFFF`.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "the clamp keeps the value in 24 bits")]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the clamp keeps the value in 24 bits"
+)]
 fn encode_height(height: f32) -> u32 {
     let encoded = ((nan_to_num(height) - TERRAIN_RGB_OFFSET) / TERRAIN_RGB_STEP).round_ties_even();
     // The clamp keeps the value in `0..=16777215`, so the conversion is exact.
@@ -106,7 +110,11 @@ fn encode_height(height: f32) -> u32 {
 /// # Returns
 ///
 /// Three bytes per height, `R, G, B`.
-#[allow(clippy::cast_possible_truncation, reason = "each channel is masked to eight bits before the cast")]
+#[must_use]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "each channel is masked to eight bits before the cast"
+)]
 pub fn encode_terrain_rgb(heights: &[f32]) -> Vec<u8> {
     let mut rgb = Vec::with_capacity(heights.len() * 3);
     for &height in heights {
@@ -128,7 +136,11 @@ pub fn encode_terrain_rgb(heights: &[f32]) -> Vec<u8> {
 ///
 /// `height` when it is NaN or not below zero, otherwise `0.0`.
 fn maximum_with_sea_level(height: f32) -> f32 {
-    if height.is_nan() || height >= 0.0 { height } else { 0.0 }
+    if height.is_nan() || height >= 0.0 {
+        height
+    } else {
+        0.0
+    }
 }
 
 /// Encodes an RGB pixel grid as a lossless PNG.
@@ -147,7 +159,12 @@ fn maximum_with_sea_level(height: f32) -> f32 {
 /// # Errors
 ///
 /// Returns [`EncodeError::Image`] when the PNG encoder fails.
-fn encode_rgb8_png(rgb: &[u8], width: u32, height: u32, compression: CompressionType) -> Result<Vec<u8>, EncodeError> {
+fn encode_rgb8_png(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    compression: CompressionType,
+) -> Result<Vec<u8>, EncodeError> {
     let mut out = Vec::new();
     PngEncoder::new_with_quality(&mut out, compression, FilterType::Adaptive).write_image(
         rgb,
@@ -204,7 +221,12 @@ pub fn bake_adt_png(
         }
     }
     let tile = downsample_2x2(&heights, DEM_ADT_SIZE, DEM_ADT_SIZE)?;
-    encode_rgb8_png(&encode_terrain_rgb(&tile), pixels(DEM_TILE_SIZE), pixels(DEM_TILE_SIZE), CompressionType::Default)
+    encode_rgb8_png(
+        &encode_terrain_rgb(&tile),
+        pixels(DEM_TILE_SIZE),
+        pixels(DEM_TILE_SIZE),
+        CompressionType::Default,
+    )
 }
 
 /// Decodes a child tile's PNG into RGB pixels.
@@ -263,11 +285,81 @@ pub fn compose_parent_png(children: &[DemChild<'_>]) -> Result<Vec<u8>, EncodeEr
         for y in 0..DEM_TILE_SIZE {
             for x in 0..DEM_TILE_SIZE {
                 let at = (y * DEM_TILE_SIZE + x) * 3;
-                let value = (u32::from(rgb[at]) << 16) | (u32::from(rgb[at + 1]) << 8) | u32::from(rgb[at + 2]);
+                let value = (u32::from(rgb[at]) << 16)
+                    | (u32::from(rgb[at + 1]) << 8)
+                    | u32::from(rgb[at + 2]);
                 canvas[(y0 + y) * DEM_ADT_SIZE + x0 + x] = decode_value(value);
             }
         }
     }
     let tile = downsample_2x2(&canvas, DEM_ADT_SIZE, DEM_ADT_SIZE)?;
-    encode_rgb8_png(&encode_terrain_rgb(&tile), pixels(DEM_TILE_SIZE), pixels(DEM_TILE_SIZE), CompressionType::Default)
+    encode_rgb8_png(
+        &encode_terrain_rgb(&tile),
+        pixels(DEM_TILE_SIZE),
+        pixels(DEM_TILE_SIZE),
+        CompressionType::Default,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_terrain_rgb_handles_sea_level_nan_and_infinities() {
+        let rgb = encode_terrain_rgb(&[
+            0.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            10.0,
+            -10000.0,
+        ]);
+        assert_eq!(
+            rgb,
+            vec![
+                1, 134, 160, // 0.0 -> 100000
+                1, 134, 160, // NaN -> 0.0
+                255, 255, 255, // +inf -> 0xFFFFFF
+                0, 0, 0, // -inf -> 0
+                1, 135, 4, // 10.0 -> 100100
+                0, 0, 0, // -10000.0 -> 0
+            ]
+        );
+    }
+
+    #[test]
+    fn bake_adt_png_and_compose_parent_png_average_in_height_space() {
+        let heights = vec![10.0_f32; DEM_ADT_SIZE * DEM_ADT_SIZE];
+        let mut holes = vec![false; DEM_ADT_SIZE * DEM_ADT_SIZE];
+        // Four pixels of one 2x2 block are holes -> that output pixel averages to 0.0.
+        holes[0] = true;
+        holes[1] = true;
+        holes[DEM_ADT_SIZE] = true;
+        holes[DEM_ADT_SIZE + 1] = true;
+
+        let child_png = bake_adt_png(heights, &holes, Some(2.0)).expect("bake child png");
+        let (cw, ch, crgb) = decode_rgb(&child_png).expect("decode child");
+        assert_eq!((cw, ch), (512, 512));
+        // Top-left pixel was a hole -> 0.0 yards -> (1, 134, 160)
+        assert_eq!(&crgb[0..3], &[1, 134, 160]);
+        // Second pixel had height 10.0 - 2.0 = 8.0 yards -> 100080 -> (1, 134, 240)
+        assert_eq!(&crgb[3..6], &[1, 134, 240]);
+
+        let parent_png = compose_parent_png(&[DemChild {
+            quadrant_x: 0,
+            quadrant_y: 0,
+            png: &child_png,
+        }])
+        .expect("compose parent");
+        let (pw, ph, prgb) = decode_rgb(&parent_png).expect("decode parent");
+        assert_eq!((pw, ph), (512, 512));
+        // Quadrant (0,0) has 8.0 yards everywhere except (0,0) hole (0.0). Pixel (1,0) averages four 8.0 samples -> 8.0.
+        let p1 = &prgb[3..6];
+        let val = (u32::from(p1[0]) << 16) | (u32::from(p1[1]) << 8) | u32::from(p1[2]);
+        assert!((decode_value(val) - 8.0).abs() < 0.15);
+        // Quadrant (1,0) is missing ocean -> 0.0 yards -> (1, 134, 160)
+        let q10 = (256 * 3)..(256 * 3 + 3);
+        assert_eq!(&prgb[q10], &[1, 134, 160]);
+    }
 }

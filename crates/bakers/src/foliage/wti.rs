@@ -108,12 +108,12 @@ pub struct FoliageTile {
 
 /// Returns the stable 32-bit species hash stored in [`TileSpecies::species_hash`].
 ///
-/// The hash is the BLAKE2b digest (4 bytes) of `"{lowercase path}|{fdid}|{lod}|{bake_version}"`, read as a
+/// The hash is the `BLAKE2b` digest (4 bytes) of `"{lowercase path}|{fdid}|{lod}|{bake_version}"`, read as a
 /// little-endian integer. A zero digest is replaced by `1`, as the Python importer does.
 ///
 /// # Arguments
 ///
-/// * `file_data_id` - M2 FileDataID, a `u32`.
+/// * `file_data_id` - M2 `FileDataID`, a `u32`.
 /// * `path` - Normalized client path of the M2; lowercased before hashing.
 /// * `lod` - Selected skin LOD index, a `u16`.
 /// * `bake_version` - Baker contract version, a `u16`.
@@ -123,7 +123,10 @@ pub struct FoliageTile {
 /// A non-zero `u32` hash.
 #[must_use]
 pub fn species_hash(file_data_id: u32, path: &str, lod: u16, bake_version: u16) -> u32 {
-    let material = format!("{}|{file_data_id}|{lod}|{bake_version}", path.to_lowercase());
+    let material = format!(
+        "{}|{file_data_id}|{lod}|{bake_version}",
+        path.to_lowercase()
+    );
     let mut hasher = Blake2b::<U4>::new();
     hasher.update(material.as_bytes());
     let digest = hasher.finalize();
@@ -187,7 +190,9 @@ fn check_finite(value: f64, name: &str) -> Result<(), EncodeError> {
     if value.is_finite() {
         Ok(())
     } else {
-        Err(EncodeError::InvalidInput(format!("{name} must be a finite number, got {value}")))
+        Err(EncodeError::InvalidInput(format!(
+            "{name} must be a finite number, got {value}"
+        )))
     }
 }
 
@@ -206,10 +211,14 @@ fn check_wire_float(value: f64, name: &str, positive: bool) -> Result<(), Encode
     check_finite(value, name)?;
     let narrowed = value as f32;
     if !narrowed.is_finite() {
-        return Err(EncodeError::InvalidInput(format!("{name} does not fit in float32, got {value}")));
+        return Err(EncodeError::InvalidInput(format!(
+            "{name} does not fit in float32, got {value}"
+        )));
     }
     if positive && value <= 0.0 {
-        return Err(EncodeError::InvalidInput(format!("{name} must be > 0, got {value}")));
+        return Err(EncodeError::InvalidInput(format!(
+            "{name} must be > 0, got {value}"
+        )));
     }
     Ok(())
 }
@@ -230,7 +239,9 @@ fn validate_instance(instance: &TreeInstance) -> Result<(), EncodeError> {
     check_wire_float(instance.rtc_z, "rtc_z", false)?;
     check_wire_float(instance.scale, "scale", true)?;
     if instance.reserved != 0 {
-        return Err(EncodeError::InvalidInput("instance.reserved must be zero in WTI1".to_owned()));
+        return Err(EncodeError::InvalidInput(
+            "instance.reserved must be zero in WTI1".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -274,10 +285,14 @@ fn validate_species(entry: &TileSpecies) -> Result<(), EncodeError> {
 /// instance count.
 fn validate_group(group: &TileDrawGroup, instance_count: u64) -> Result<(), EncodeError> {
     if group.reserved != 0 {
-        return Err(EncodeError::InvalidInput("group.reserved must be zero in WTI1".to_owned()));
+        return Err(EncodeError::InvalidInput(
+            "group.reserved must be zero in WTI1".to_owned(),
+        ));
     }
     if group.instance_count == 0 {
-        return Err(EncodeError::InvalidInput("group.instance_count must be > 0".to_owned()));
+        return Err(EncodeError::InvalidInput(
+            "group.instance_count must be > 0".to_owned(),
+        ));
     }
     let end = u64::from(group.first_instance) + u64::from(group.instance_count);
     if end > instance_count {
@@ -299,7 +314,8 @@ fn validate_group(group: &TileDrawGroup, instance_count: u64) -> Result<(), Enco
 ///
 /// Returns [`EncodeError::InvalidInput`] when the value does not fit in `u32`.
 fn to_u32(value: usize) -> Result<u32, EncodeError> {
-    u32::try_from(value).map_err(|_| EncodeError::InvalidInput(format!("{value} does not fit in a WTI1 u32 field")))
+    u32::try_from(value)
+        .map_err(|_| EncodeError::InvalidInput(format!("{value} does not fit in a WTI1 u32 field")))
 }
 
 /// Encodes one complete `WTI1` tile.
@@ -320,28 +336,44 @@ fn to_u32(value: usize) -> Result<u32, EncodeError> {
 /// list is empty, a list length does not fit its header field, or a draw group is invalid.
 pub fn build_wti_tile(tile: &FoliageTile) -> Result<Vec<u8>, EncodeError> {
     if i16::try_from(tile.tile_wx).is_err() {
-        return Err(EncodeError::InvalidInput(format!("tile_wx must be in [-32768, 32767], got {}", tile.tile_wx)));
+        return Err(EncodeError::InvalidInput(format!(
+            "tile_wx must be in [-32768, 32767], got {}",
+            tile.tile_wx
+        )));
     }
     if i16::try_from(tile.tile_wy).is_err() {
-        return Err(EncodeError::InvalidInput(format!("tile_wy must be in [-32768, 32767], got {}", tile.tile_wy)));
+        return Err(EncodeError::InvalidInput(format!(
+            "tile_wy must be in [-32768, 32767], got {}",
+            tile.tile_wy
+        )));
     }
     if tile.reserved != 0 {
-        return Err(EncodeError::InvalidInput("tile.reserved must be zero in WTI1".to_owned()));
+        return Err(EncodeError::InvalidInput(
+            "tile.reserved must be zero in WTI1".to_owned(),
+        ));
     }
     for value in [tile.center.0, tile.center.1, tile.center.2] {
         check_finite(value, "center")?;
     }
     if tile.species.is_empty() {
-        return Err(EncodeError::InvalidInput("tile.species must not be empty".to_owned()));
+        return Err(EncodeError::InvalidInput(
+            "tile.species must not be empty".to_owned(),
+        ));
     }
     if tile.instances.is_empty() {
-        return Err(EncodeError::InvalidInput("tile.instances must not be empty".to_owned()));
+        return Err(EncodeError::InvalidInput(
+            "tile.instances must not be empty".to_owned(),
+        ));
     }
     if tile.species.len() > 0xFFFF || tile.groups.len() > 0xFFFF {
-        return Err(EncodeError::InvalidInput("species/group counts must fit in uint16".to_owned()));
+        return Err(EncodeError::InvalidInput(
+            "species/group counts must fit in uint16".to_owned(),
+        ));
     }
     if u32::try_from(tile.instances.len()).is_err() {
-        return Err(EncodeError::InvalidInput("instance count must fit in uint32".to_owned()));
+        return Err(EncodeError::InvalidInput(
+            "instance count must fit in uint32".to_owned(),
+        ));
     }
     for entry in &tile.species {
         validate_species(entry)?;
@@ -405,4 +437,290 @@ pub fn build_wti_tile(tile: &FoliageTile) -> Result<Vec<u8>, EncodeError> {
     }
     debug_assert_eq!(out.len(), end);
     Ok(out)
+}
+
+/// Reads one little-endian value of a fixed width from a byte cursor.
+struct Cursor<'a> {
+    /// Remaining bytes.
+    data: &'a [u8],
+    /// Byte offset of the cursor from the start of the file.
+    offset: usize,
+}
+
+impl<'a> Cursor<'a> {
+    /// Creates a cursor over the whole tile.
+    ///
+    /// # Arguments
+    ///
+    /// * `data` - The tile bytes.
+    ///
+    /// # Returns
+    ///
+    /// The cursor at offset zero.
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, offset: 0 }
+    }
+
+    /// Takes the next `N` bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `N` - Number of bytes.
+    ///
+    /// # Returns
+    ///
+    /// The bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::InvalidInput`] when the tile ends early.
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], EncodeError> {
+        let chunk = self
+            .data
+            .get(self.offset..self.offset + N)
+            .and_then(|slice| slice.first_chunk::<N>())
+            .copied()
+            .ok_or_else(|| {
+                EncodeError::InvalidInput(format!(
+                    "WTI1 tile ends at byte {}, expected {N} more at offset {}",
+                    self.data.len(),
+                    self.offset
+                ))
+            })?;
+        self.offset += N;
+        Ok(chunk)
+    }
+
+    /// Reads a `u16`.
+    ///
+    /// # Returns
+    ///
+    /// The value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::InvalidInput`] when the tile ends early.
+    fn u16(&mut self) -> Result<u16, EncodeError> {
+        Ok(u16::from_le_bytes(self.take()?))
+    }
+
+    /// Reads a `u32`.
+    ///
+    /// # Returns
+    ///
+    /// The value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::InvalidInput`] when the tile ends early.
+    fn u32(&mut self) -> Result<u32, EncodeError> {
+        Ok(u32::from_le_bytes(self.take()?))
+    }
+
+    /// Reads an `i16`.
+    ///
+    /// # Returns
+    ///
+    /// The value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::InvalidInput`] when the tile ends early.
+    fn i16(&mut self) -> Result<i16, EncodeError> {
+        Ok(i16::from_le_bytes(self.take()?))
+    }
+
+    /// Reads a `u64`.
+    ///
+    /// # Returns
+    ///
+    /// The value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::InvalidInput`] when the tile ends early.
+    fn u64(&mut self) -> Result<u64, EncodeError> {
+        Ok(u64::from_le_bytes(self.take()?))
+    }
+
+    /// Reads one byte.
+    ///
+    /// # Returns
+    ///
+    /// The value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::InvalidInput`] when the tile ends early.
+    fn u8(&mut self) -> Result<u8, EncodeError> {
+        Ok(self.take::<1>()?[0])
+    }
+
+    /// Reads an `f32`.
+    ///
+    /// # Returns
+    ///
+    /// The value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::InvalidInput`] when the tile ends early.
+    fn f32(&mut self) -> Result<f32, EncodeError> {
+        Ok(f32::from_le_bytes(self.take()?))
+    }
+
+    /// Reads an `f64`.
+    ///
+    /// # Returns
+    ///
+    /// The value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::InvalidInput`] when the tile ends early.
+    fn f64(&mut self) -> Result<f64, EncodeError> {
+        Ok(f64::from_le_bytes(self.take()?))
+    }
+}
+
+/// Decodes and validates one complete `WTI1` tile (port of `parse_wti_tile` in `foliage.py`).
+///
+/// The three offsets must describe the contiguous layout, the tile length must match exactly, and every record is
+/// validated with the same rules as the encoder.
+///
+/// # Arguments
+///
+/// * `data` - The raw tile bytes.
+///
+/// # Returns
+///
+/// The decoded tile.
+///
+/// # Errors
+///
+/// Returns [`EncodeError::InvalidInput`] when the magic, version, header size, reserved words, offsets, length or any
+/// record are invalid.
+pub fn parse_wti_tile(data: &[u8]) -> Result<FoliageTile, EncodeError> {
+    if data.len() < WTI_HEADER_BYTES {
+        return Err(EncodeError::InvalidInput(format!(
+            "WTI1 tile needs at least {WTI_HEADER_BYTES} bytes, got {}",
+            data.len()
+        )));
+    }
+    let mut cursor = Cursor::new(data);
+    let magic = cursor.take::<4>()?;
+    if magic != WTI_MAGIC {
+        return Err(EncodeError::InvalidInput(format!(
+            "invalid WTI1 magic: {magic:?}"
+        )));
+    }
+    let version = cursor.u16()?;
+    if version != WTI_VERSION {
+        return Err(EncodeError::InvalidInput(format!(
+            "unsupported WTI1 version {version}, expected {WTI_VERSION}"
+        )));
+    }
+    let header_bytes = cursor.u16()?;
+    if usize::from(header_bytes) != WTI_HEADER_BYTES {
+        return Err(EncodeError::InvalidInput(format!(
+            "invalid WTI1 header size {header_bytes}, expected {WTI_HEADER_BYTES}"
+        )));
+    }
+    let tile_wx = i32::from(cursor.i16()?);
+    let tile_wy = i32::from(cursor.i16()?);
+    let species_count = cursor.u16()?;
+    let group_count = cursor.u16()?;
+    let instance_count = cursor.u32()?;
+    let species_offset = cursor.u32()?;
+    let instance_offset = cursor.u32()?;
+    let group_offset = cursor.u32()?;
+    let center = (cursor.f64()?, cursor.f64()?, cursor.f64()?);
+    let reserved = cursor.u64()?;
+    if reserved != 0 {
+        return Err(EncodeError::InvalidInput(
+            "WTI1 header reserved must be zero".to_owned(),
+        ));
+    }
+    if species_count == 0 || instance_count == 0 {
+        return Err(EncodeError::InvalidInput(
+            "WTI1 tile must contain at least one species and one instance".to_owned(),
+        ));
+    }
+    let expected_species = WTI_HEADER_BYTES;
+    let expected_instances = expected_species + usize::from(species_count) * WTI_SPECIES_BYTES;
+    let expected_groups = expected_instances + instance_count as usize * TREE_INSTANCE_BYTES;
+    if (
+        species_offset as usize,
+        instance_offset as usize,
+        group_offset as usize,
+    ) != (expected_species, expected_instances, expected_groups)
+    {
+        return Err(EncodeError::InvalidInput(format!(
+            "WTI1 offsets do not match the contiguous layout: got ({species_offset}, \
+             {instance_offset}, {group_offset}), expected ({expected_species}, \
+             {expected_instances}, {expected_groups})"
+        )));
+    }
+    let end = expected_groups + usize::from(group_count) * WTI_GROUP_BYTES;
+    if data.len() != end {
+        return Err(EncodeError::InvalidInput(format!(
+            "WTI1 tile length is {}, expected {end}",
+            data.len()
+        )));
+    }
+
+    let mut species = Vec::with_capacity(usize::from(species_count));
+    for _ in 0..species_count {
+        species.push(TileSpecies {
+            species_hash: cursor.u32()?,
+            global_species: cursor.u16()?,
+            page: cursor.u16()?,
+            layer_base: cursor.u32()?,
+            views_per_side: cursor.u8()?,
+            tile_size_log2: cursor.u8()?,
+            flags: cursor.u16()?,
+        });
+    }
+    let mut instances = Vec::with_capacity(instance_count as usize);
+    for _ in 0..instance_count {
+        instances.push(TreeInstance {
+            rtc_x: f64::from(cursor.f32()?),
+            rtc_y: f64::from(cursor.f32()?),
+            rtc_z: f64::from(cursor.f32()?),
+            yaw: cursor.u16()?,
+            species: cursor.u16()?,
+            scale: f64::from(cursor.f32()?),
+            seed: cursor.u16()?,
+            flags: cursor.u8()?,
+            lod_bias: i8::from_le_bytes(cursor.take::<1>()?),
+            reserved: cursor.u32()?,
+        });
+    }
+    let mut groups = Vec::with_capacity(usize::from(group_count));
+    for _ in 0..group_count {
+        groups.push(TileDrawGroup {
+            page: cursor.u16()?,
+            first_instance: cursor.u32()?,
+            instance_count: cursor.u32()?,
+            reserved: cursor.u16()?,
+        });
+    }
+    for entry in &species {
+        validate_species(entry)?;
+    }
+    for instance in &instances {
+        validate_instance(instance)?;
+    }
+    for group in &groups {
+        validate_group(group, u64::from(instance_count))?;
+    }
+    Ok(FoliageTile {
+        tile_wx,
+        tile_wy,
+        center,
+        species,
+        instances,
+        groups,
+        reserved,
+    })
 }

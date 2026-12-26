@@ -6,16 +6,17 @@
 //!    (UASTC, quality/effort level 2, no RDO, explicit mip levels, no mip generation). The encoder call is `unsafe`
 //!    in the `basis-universal` 0.3 bindings, and this crate forbids `unsafe`, so the implementation lives in a crate
 //!    that allows it (see the report). This module only depends on the trait.
-//! 2. [`transcode_uastc`] transcodes every `(layer, level)` of the `.basis` file to raw UASTC 4x4 blocks with the
-//!    safe `basis_universal::transcoding::Transcoder`. Those blocks are the same UASTC payload libktx would write.
+//! 2. [`transcode_uastc`] reads every `(layer, level)` slice payload of the `.basis` file through the safe
+//!    `basis_universal::transcoding::Transcoder` slice descriptors. UASTC data is stored verbatim in the `.basis` file,
+//!    so those payloads are the same UASTC blocks libktx would write.
 //!
 //! The blocks are then wrapped by `bakers::ktx2::encode_zstd`, which writes the KTX2 header, the index, the data
 //! format descriptor and the Zstd-compressed levels in the layout the foliage repack produces.
 
 use std::path::Path;
 
-use basis_universal::transcoding::{TranscodeParameters, Transcoder, TranscoderTextureFormat};
 use bakers::ktx2::{DEFAULT_ZSTD_LEVEL, Ktx2Image, encode_zstd};
+use basis_universal::transcoding::Transcoder;
 
 use crate::error::{ImpostorError, Result};
 use crate::page::write_atomic;
@@ -80,13 +81,17 @@ pub trait BasisCompressor: Send + Sync {
     fn compress(&self, request: &BasisRequest<'_>) -> Result<Vec<u8>>;
 }
 
-/// Transcodes every mip level of every layer of a `.basis` file to raw UASTC 4x4 blocks.
+/// Returns the raw UASTC 4x4 blocks of every mip level of every layer of a `.basis` file.
+///
+/// The `.basis` file stores UASTC data verbatim: each slice descriptor carries the file offset and length of its block
+/// payload. `transcode_uastc` reads those payloads; it does not run the transcoder, because the pages are published as
+/// UASTC and the browser transcodes them to BC7 or ASTC at load time.
 ///
 /// # Arguments
 ///
 /// * `basis` - The `.basis` file bytes.
-/// * `layers` - Number of layers to transcode (the image indices `0..layers`).
-/// * `level_sizes` - `(width, height)` of each level, base first. Level `l` is transcoded for every layer.
+/// * `layers` - Number of layers to read (the image indices `0..layers`).
+/// * `level_sizes` - `(width, height)` of each level, base first. Level `l` is read for every layer.
 ///
 /// # Returns
 ///
@@ -94,35 +99,45 @@ pub trait BasisCompressor: Send + Sync {
 ///
 /// # Errors
 ///
-/// Returns [`ImpostorError::Basis`] when the file cannot be prepared or a level fails to transcode, or when a level
-/// does not contain the expected `ceil(w / 4) * ceil(h / 4) * 16` bytes per layer.
-pub fn transcode_uastc(basis: &[u8], layers: u32, level_sizes: &[(u32, u32)]) -> Result<Vec<Vec<u8>>> {
+/// Returns [`ImpostorError::Basis`] when the file cannot be prepared or a slice is missing, or when a slice does not
+/// contain the expected `ceil(w / 4) * ceil(h / 4) * 16` bytes per layer.
+pub fn transcode_uastc(
+    basis: &[u8],
+    layers: u32,
+    level_sizes: &[(u32, u32)],
+) -> Result<Vec<Vec<u8>>> {
     let mut transcoder = Transcoder::new();
-    transcoder
-        .prepare_transcoding(basis)
-        .map_err(|()| ImpostorError::Basis("the .basis file cannot be prepared for transcoding".to_owned()))?;
+    transcoder.prepare_transcoding(basis).map_err(|()| {
+        ImpostorError::Basis("the .basis file cannot be prepared for transcoding".to_owned())
+    })?;
     let mut payloads = Vec::with_capacity(level_sizes.len());
     for (level, &(width, height)) in level_sizes.iter().enumerate() {
-        let expected = (width.div_ceil(4) as usize) * (height.div_ceil(4) as usize) * UASTC_BLOCK_BYTES;
+        let expected =
+            (width.div_ceil(4) as usize) * (height.div_ceil(4) as usize) * UASTC_BLOCK_BYTES;
         let mut payload = Vec::with_capacity(expected * layers as usize);
         for layer in 0..layers {
-            let parameters = TranscodeParameters {
-                image_index: layer,
-                level_index: level as u32,
-                ..Default::default()
-            };
-            let blocks = transcoder
-                .transcode_image_level(basis, TranscoderTextureFormat::UASTC4x4, parameters)
-                .map_err(|error| {
-                    ImpostorError::Basis(format!("transcoding layer {layer} level {level} failed: {error:?}"))
+            let info = transcoder
+                .image_level_info(basis, layer, level as u32)
+                .ok_or_else(|| {
+                    ImpostorError::Basis(format!(
+                        "layer {layer} level {level} has no slice descriptor"
+                    ))
                 })?;
-            if blocks.len() != expected {
+            let offset = info.m_rgb_file_ofs as usize;
+            let length = info.m_rgb_file_len as usize;
+            let slice = basis.get(offset..offset + length).ok_or_else(|| {
+                ImpostorError::Basis(format!(
+                    "layer {layer} level {level} slice {offset}..{} is outside the .basis file",
+                    offset + length
+                ))
+            })?;
+            if slice.len() != expected {
                 return Err(ImpostorError::Basis(format!(
-                    "layer {layer} level {level} transcoded to {} bytes, expected {expected}",
-                    blocks.len()
+                    "layer {layer} level {level} holds {} bytes, expected {expected}",
+                    slice.len()
                 )));
             }
-            payload.extend_from_slice(&blocks);
+            payload.extend_from_slice(slice);
         }
         payloads.push(payload);
     }
@@ -142,10 +157,15 @@ pub fn transcode_uastc(basis: &[u8], layers: u32, level_sizes: &[(u32, u32)]) ->
 /// # Returns
 ///
 /// The descriptor bytes, little-endian, stored verbatim in the KTX2 file.
+#[must_use]
 pub fn uastc_dfd(srgb: bool) -> Vec<u8> {
     const SAMPLES: u32 = 4;
     let block_size: u32 = 24 + 16 * SAMPLES;
-    let transfer = if srgb { KHR_DF_TRANSFER_SRGB } else { KHR_DF_TRANSFER_LINEAR };
+    let transfer = if srgb {
+        KHR_DF_TRANSFER_SRGB
+    } else {
+        KHR_DF_TRANSFER_LINEAR
+    };
     let mut out = Vec::with_capacity(4 + block_size as usize);
     out.extend_from_slice(&(4 + block_size).to_le_bytes());
     // Vendor 0 (Khronos) in the low 17 bits, descriptor type 0 (basic), version 2 (KHR_DF 1.3), block size.
@@ -194,11 +214,15 @@ pub fn write_ktx2_array(
     thread_count: u32,
 ) -> Result<u64> {
     let Some(base) = levels.first() else {
-        return Err(ImpostorError::InvalidInput("a KTX2 array needs at least one level".to_owned()));
+        return Err(ImpostorError::InvalidInput(
+            "a KTX2 array needs at least one level".to_owned(),
+        ));
     };
     let layers = base.layers;
     if layers == 0 {
-        return Err(ImpostorError::InvalidInput("a KTX2 array needs at least one layer".to_owned()));
+        return Err(ImpostorError::InvalidInput(
+            "a KTX2 array needs at least one layer".to_owned(),
+        ));
     }
     for level in levels {
         if level.layers != layers || level.data.len() != level.layer_bytes() * layers as usize {
@@ -217,7 +241,10 @@ pub fn write_ktx2_array(
         rdo_scalar: None,
         thread_count,
     })?;
-    let level_sizes: Vec<(u32, u32)> = levels.iter().map(|level| (level.width, level.height)).collect();
+    let level_sizes: Vec<(u32, u32)> = levels
+        .iter()
+        .map(|level| (level.width, level.height))
+        .collect();
     let payloads = transcode_uastc(&basis, layers, &level_sizes)?;
 
     let image = Ktx2Image {

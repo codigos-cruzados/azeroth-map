@@ -65,7 +65,7 @@ pub fn vertex_block_size(vertex_size: usize) -> usize {
 /// Returns [`EncodeError::InvalidInput`] when `vertex_size` is zero, above [`MAX_VERTEX_STRIDE`], not a multiple of 4,
 /// or when `vertex_count * vertex_size` overflows `usize`.
 fn validate_vertex_layout(vertex_count: usize, vertex_size: usize) -> Result<usize, EncodeError> {
-    if vertex_size == 0 || vertex_size > MAX_VERTEX_STRIDE || vertex_size % 4 != 0 {
+    if vertex_size == 0 || vertex_size > MAX_VERTEX_STRIDE || !vertex_size.is_multiple_of(4) {
         return Err(EncodeError::InvalidInput(format!(
             "meshopt vertex stride must be in 4..={MAX_VERTEX_STRIDE} and a multiple of 4, got {vertex_size}"
         )));
@@ -539,9 +539,9 @@ fn push_vertex_fifo(fifo: &mut [u32; 16], offset: &mut usize, vertex: u32) {
     *offset = (*offset + 1) & 15;
 }
 
-/// Finds a vertex index in the 14 most recent slots of the vertex FIFO, returning `1..=14`.
-fn find_vertex_fifo(fifo: &[u32; 16], offset: usize, vertex: u32) -> Option<u8> {
-    (1_u8..=14).find(|&age| fifo[offset.wrapping_sub(usize::from(age)) & 15] == vertex)
+/// Finds a vertex index in the `max_age` most recent slots of the vertex FIFO, returning `1..=max_age`.
+fn find_vertex_fifo(fifo: &[u32; 16], offset: usize, vertex: u32, max_age: u8) -> Option<u8> {
+    (1_u8..=max_age).find(|&age| fifo[offset.wrapping_sub(1 + usize::from(age)) & 15] == vertex)
 }
 
 /// Finds the rotated winding of triangle `(a, b, c)` that matches the edge FIFO, if any.
@@ -590,8 +590,16 @@ fn encode_edge_third_vertex(
         *next += 1;
         push_vertex_fifo(vertex_fifo, vertex_fifo_offset, c);
         0
-    } else if let Some(age) = find_vertex_fifo(vertex_fifo, *vertex_fifo_offset, c) {
+    } else if let Some(age) = find_vertex_fifo(vertex_fifo, *vertex_fifo_offset, c, 12) {
         age
+    } else if c == last.wrapping_add(1) {
+        *last = c;
+        push_vertex_fifo(vertex_fifo, vertex_fifo_offset, c);
+        13
+    } else if c == last.wrapping_sub(1) {
+        *last = c;
+        push_vertex_fifo(vertex_fifo, vertex_fifo_offset, c);
+        14
     } else {
         encode_index_delta(c, *last, data);
         *last = c;
@@ -612,7 +620,7 @@ fn encode_restart_corner(
     if vertex == *next {
         *next += 1;
         0
-    } else if let Some(age) = find_vertex_fifo(vertex_fifo, vertex_fifo_offset, vertex) {
+    } else if let Some(age) = find_vertex_fifo(vertex_fifo, vertex_fifo_offset, vertex, 14) {
         age
     } else {
         encode_index_delta(vertex, *last, data);
@@ -635,7 +643,7 @@ fn encode_restart_corner(
 ///
 /// Returns [`EncodeError::InvalidInput`] when `indices.len()` is not a multiple of 3.
 pub fn encode_index_buffer(indices: &[u32]) -> Result<Vec<u8>, EncodeError> {
-    if indices.len() % 3 != 0 {
+    if !indices.len().is_multiple_of(3) {
         return Err(EncodeError::InvalidInput(format!(
             "meshopt index count must be a multiple of 3, got {}",
             indices.len()
@@ -685,7 +693,10 @@ pub fn encode_index_buffer(indices: &[u32]) -> Result<Vec<u8>, EncodeError> {
             encode_index_delta(a, last, &mut pending_data);
             last = a;
         }
-        let feb = encode_restart_corner(
+        let a_data_len = pending_data.len();
+        let next_before_bc = next;
+        let last_before_bc = last;
+        let mut feb = encode_restart_corner(
             b,
             &vertex_fifo,
             vertex_fifo_offset,
@@ -693,7 +704,7 @@ pub fn encode_index_buffer(indices: &[u32]) -> Result<Vec<u8>, EncodeError> {
             &mut last,
             &mut pending_data,
         );
-        let fec = encode_restart_corner(
+        let mut fec = encode_restart_corner(
             c,
             &vertex_fifo,
             vertex_fifo_offset,
@@ -701,6 +712,18 @@ pub fn encode_index_buffer(indices: &[u32]) -> Result<Vec<u8>, EncodeError> {
             &mut last,
             &mut pending_data,
         );
+        // `0xff 0x00` is reserved for `next = 0` reset in the decoder; encode b/c as deltas instead.
+        if fea == 15 && feb == 0 && fec == 0 {
+            next = next_before_bc;
+            last = last_before_bc;
+            pending_data.truncate(a_data_len);
+            feb = 15;
+            fec = 15;
+            encode_index_delta(b, last, &mut pending_data);
+            last = b;
+            encode_index_delta(c, last, &mut pending_data);
+            last = c;
+        }
         let codeaux = (feb << 4) | fec;
 
         if fea == 0 {
@@ -754,7 +777,7 @@ fn decode_restart_corner(
         *next += 1;
         Ok(v)
     } else if code_nibble < 15 {
-        Ok(vertex_fifo[vertex_fifo_offset.wrapping_sub(usize::from(code_nibble)) & 15])
+        Ok(vertex_fifo[vertex_fifo_offset.wrapping_sub(1 + usize::from(code_nibble)) & 15])
     } else {
         let v = decode_index_delta(data, *last)?;
         *last = v;
@@ -807,8 +830,17 @@ impl IndexDecodeState {
                 self.next += 1;
                 push_vertex_fifo(&mut self.vertex_fifo, &mut self.vertex_fifo_offset, v);
                 v
-            } else if fec < 15 {
-                self.vertex_fifo[self.vertex_fifo_offset.wrapping_sub(usize::from(fec)) & 15]
+            } else if fec < 13 {
+                self.vertex_fifo[self.vertex_fifo_offset.wrapping_sub(1 + usize::from(fec)) & 15]
+            } else if fec == 13 || fec == 14 {
+                let v = if fec == 13 {
+                    self.last.wrapping_add(1)
+                } else {
+                    self.last.wrapping_sub(1)
+                };
+                self.last = v;
+                push_vertex_fifo(&mut self.vertex_fifo, &mut self.vertex_fifo_offset, v);
+                v
             } else {
                 let v = decode_index_delta(data, self.last)?;
                 self.last = v;
@@ -890,7 +922,7 @@ impl IndexDecodeState {
 /// Returns [`EncodeError::InvalidInput`] when `index_count` is not a multiple of 3, the header is not `0xe1`, or the
 /// stream is truncated or has trailing bytes.
 pub fn decode_index_buffer(encoded: &[u8], index_count: usize) -> Result<Vec<u32>, EncodeError> {
-    if index_count % 3 != 0 {
+    if !index_count.is_multiple_of(3) {
         return Err(EncodeError::InvalidInput(format!(
             "meshopt index count must be a multiple of 3, got {index_count}"
         )));

@@ -134,15 +134,43 @@ impl Renderer {
             immediate_size: 0,
         });
         let vertex_attributes = [
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 12, shader_location: 1 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 20, shader_location: 2 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 32, shader_location: 3 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 44, shader_location: 4 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 48, shader_location: 5 },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 12,
+                shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 20,
+                shader_location: 2,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 32,
+                shader_location: 3,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32,
+                offset: 44,
+                shader_location: 4,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32,
+                offset: 48,
+                shader_location: 5,
+            },
         ];
         let target = |format| {
-            Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })
+            Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })
         };
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("impostor"),
@@ -151,11 +179,11 @@ impl Renderer {
                 module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: VERTEX_STRIDE,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &vertex_attributes,
-                }],
+                })],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -210,12 +238,21 @@ impl Renderer {
     ///
     /// Returns [`ImpostorError::InvalidInput`] for a zero size, fewer than two views or inconsistent vertex arrays, and
     /// [`ImpostorError::Gpu`] when the submit, the poll or the read-back fails.
-    pub(crate) fn render_species(&self, mesh: &SpeciesMesh, size: u32, views: u32) -> Result<RenderedViews> {
+    pub(crate) fn render_species(
+        &self,
+        mesh: &SpeciesMesh,
+        size: u32,
+        views: u32,
+    ) -> Result<RenderedViews> {
         if size == 0 {
-            return Err(ImpostorError::InvalidInput("tile size must be at least one pixel".to_owned()));
+            return Err(ImpostorError::InvalidInput(
+                "tile size must be at least one pixel".to_owned(),
+            ));
         }
         if views < 2 {
-            return Err(ImpostorError::InvalidInput("the view grid needs at least two views per side".to_owned()));
+            return Err(ImpostorError::InvalidInput(
+                "the view grid needs at least two views per side".to_owned(),
+            ));
         }
         let vertex_count = mesh.positions.len();
         if vertex_count == 0
@@ -225,16 +262,26 @@ impl Renderer {
             || mesh.ao.len() != vertex_count
             || mesh.uv_cells.len() != vertex_count
         {
-            return Err(ImpostorError::InvalidInput("species mesh arrays have inconsistent lengths".to_owned()));
+            return Err(ImpostorError::InvalidInput(
+                "species mesh arrays have inconsistent lengths".to_owned(),
+            ));
         }
-        let vertex_count_u32 = u32::try_from(vertex_count)
-            .map_err(|_| ImpostorError::InvalidInput("species mesh has too many corners".to_owned()))?;
+        let vertex_count_u32 = u32::try_from(vertex_count).map_err(|_| {
+            ImpostorError::InvalidInput("species mesh has too many corners".to_owned())
+        })?;
 
-        let _gate = self.gate.lock().map_err(|_| ImpostorError::Gpu("submit gate poisoned".to_owned()))?;
+        let _gate = self
+            .gate
+            .lock()
+            .map_err(|_| ImpostorError::Gpu("submit gate poisoned".to_owned()))?;
 
         let atlas_width = mesh.atlas.width();
         let atlas_height = mesh.atlas.height();
-        let atlas_extent = wgpu::Extent3d { width: atlas_width, height: atlas_height, depth_or_array_layers: 1 };
+        let atlas_extent = wgpu::Extent3d {
+            width: atlas_width,
+            height: atlas_height,
+            depth_or_array_layers: 1,
+        };
         let atlas = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("impostor atlas"),
             size: atlas_extent,
@@ -244,6 +291,7 @@ impl Renderer {
             format: COLOR_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -262,7 +310,11 @@ impl Renderer {
         );
         let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
         let grid = mesh.atlas_grid.max(1);
-        let address_mode = if grid <= 1 { wgpu::AddressMode::Repeat } else { wgpu::AddressMode::ClampToEdge };
+        let address_mode = if grid <= 1 {
+            wgpu::AddressMode::Repeat
+        } else {
+            wgpu::AddressMode::ClampToEdge
+        };
         let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("impostor atlas sampler"),
             address_mode_u: address_mode,
@@ -275,8 +327,14 @@ impl Renderer {
             label: Some("impostor atlas"),
             layout: &self.texture_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&atlas_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&atlas_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
             ],
         });
 
@@ -305,7 +363,11 @@ impl Renderer {
         }
         self.queue.write_buffer(&vertex_buffer, 0, &vertex_bytes);
 
-        let target_extent = wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 };
+        let target_extent = wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        };
         let albedo_target = self.create_target("impostor albedo", COLOR_FORMAT, target_extent);
         let surface_target = self.create_target("impostor surface", COLOR_FORMAT, target_extent);
         let depth_target = self.create_target("impostor depth", DEPTH_FORMAT, target_extent);
@@ -351,7 +413,10 @@ impl Renderer {
                 params[32] = half as f32;
                 params[33] = grid as f32;
                 params[34] = ALPHA_CLAMP;
-                let bytes: Vec<u8> = params.iter().flat_map(|value| value.to_le_bytes()).collect();
+                let bytes: Vec<u8> = params
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect();
                 let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("impostor view params"),
                     size: (PARAM_FLOATS * 4) as u64,
@@ -370,10 +435,17 @@ impl Renderer {
             }
         }
 
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("impostor views"),
-        });
-        let clear = wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("impostor views"),
+            });
+        let clear = wgpu::Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
         for (layer, group) in uniform_groups.iter().enumerate() {
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -383,13 +455,19 @@ impl Renderer {
                             view: &albedo_view,
                             depth_slice: None,
                             resolve_target: None,
-                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(clear),
+                                store: wgpu::StoreOp::Store,
+                            },
                         }),
                         Some(wgpu::RenderPassColorAttachment {
                             view: &surface_view,
                             depth_slice: None,
                             resolve_target: None,
-                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(clear),
+                                store: wgpu::StoreOp::Store,
+                            },
                         }),
                     ],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -471,16 +549,16 @@ impl Renderer {
             .map_err(|error| ImpostorError::Gpu(format!("surface map failed: {error}")))?;
 
         let albedo = {
-            let mapped = albedo_slice
-                .get_mapped_range()
-                .map_err(|error| ImpostorError::Gpu(format!("albedo range unavailable: {error}")))?;
+            let mapped = albedo_slice.get_mapped_range().map_err(|error| {
+                ImpostorError::Gpu(format!("albedo range unavailable: {error}"))
+            })?;
             strip_padding(&mapped, layers, size as usize, padded_row, row_bytes)
         };
         albedo_readback.unmap();
         let surface = {
-            let mapped = surface_slice
-                .get_mapped_range()
-                .map_err(|error| ImpostorError::Gpu(format!("surface range unavailable: {error}")))?;
+            let mapped = surface_slice.get_mapped_range().map_err(|error| {
+                ImpostorError::Gpu(format!("surface range unavailable: {error}"))
+            })?;
             strip_padding(&mapped, layers, size as usize, padded_row, row_bytes)
         };
         surface_readback.unmap();
@@ -499,7 +577,12 @@ impl Renderer {
     /// # Returns
     ///
     /// The texture, usable as a render attachment and as a copy source.
-    fn create_target(&self, label: &str, format: wgpu::TextureFormat, extent: wgpu::Extent3d) -> wgpu::Texture {
+    fn create_target(
+        &self,
+        label: &str,
+        format: wgpu::TextureFormat,
+        extent: wgpu::Extent3d,
+    ) -> wgpu::Texture {
         self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: extent,
@@ -509,6 +592,7 @@ impl Renderer {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     }
 
@@ -559,7 +643,13 @@ fn align_up(value: usize, alignment: usize) -> usize {
 /// # Returns
 ///
 /// The tightly packed rows, layer-major, top row first.
-fn strip_padding(mapped: &[u8], layers: usize, size: usize, padded_row: usize, row_bytes: usize) -> Vec<u8> {
+fn strip_padding(
+    mapped: &[u8],
+    layers: usize,
+    size: usize,
+    padded_row: usize,
+    row_bytes: usize,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(layers * size * row_bytes);
     for layer in 0..layers {
         for row in 0..size {

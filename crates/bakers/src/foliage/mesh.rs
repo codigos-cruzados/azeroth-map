@@ -162,7 +162,9 @@ fn unique_with_inverse(vertices: &[Vertex]) -> (Vec<Vertex>, Vec<u32>) {
     let mut inverse = vec![0u32; vertices.len()];
     for corner in order {
         let vertex = vertices[corner];
-        let same = unique.last().is_some_and(|last| compare_vertices(last, &vertex).is_eq());
+        let same = unique
+            .last()
+            .is_some_and(|last| compare_vertices(last, &vertex).is_eq());
         if !same {
             unique.push(vertex);
         }
@@ -199,20 +201,31 @@ pub fn pack_wmesh(
 ) -> Result<Vec<u8>, EncodeError> {
     let atlas_grid = mesh.atlas_grid;
     if !(1..=4).contains(&atlas_grid) {
-        return Err(EncodeError::InvalidInput(format!("atlas_grid must be in 1..4, got {atlas_grid}")));
+        return Err(EncodeError::InvalidInput(format!(
+            "atlas_grid must be in 1..4, got {atlas_grid}"
+        )));
     }
     let corner_count = mesh.positions.len();
     if mesh.uvs.len() != corner_count {
-        return Err(EncodeError::InvalidInput(format!("uvs must have shape ({corner_count}, 2)")));
+        return Err(EncodeError::InvalidInput(format!(
+            "uvs must have shape ({corner_count}, 2)"
+        )));
     }
     if mesh.normals.len() != corner_count {
-        return Err(EncodeError::InvalidInput(format!("normals must have shape ({corner_count}, 3)")));
+        return Err(EncodeError::InvalidInput(format!(
+            "normals must have shape ({corner_count}, 3)"
+        )));
     }
-    if mesh.colors.len() != corner_count || !(mesh.color_channels == 3 || mesh.color_channels == 4) {
-        return Err(EncodeError::InvalidInput(format!("colors must have shape ({corner_count}, 3|4)")));
+    if mesh.colors.len() != corner_count || !(mesh.color_channels == 3 || mesh.color_channels == 4)
+    {
+        return Err(EncodeError::InvalidInput(format!(
+            "colors must have shape ({corner_count}, 3|4)"
+        )));
     }
     if mesh.ao.len() != corner_count {
-        return Err(EncodeError::InvalidInput(format!("ao must have shape ({corner_count},)")));
+        return Err(EncodeError::InvalidInput(format!(
+            "ao must have shape ({corner_count},)"
+        )));
     }
     let grid_cells = u32::from(atlas_grid) * u32::from(atlas_grid);
     let mut uv_cells: Option<&[u8]> = None;
@@ -221,18 +234,39 @@ pub fn pack_wmesh(
             EncodeError::InvalidInput(format!("uv_cells is required when atlas_grid={atlas_grid}"))
         })?;
         if cells.len() != corner_count {
-            return Err(EncodeError::InvalidInput(format!("uv_cells must have shape ({corner_count},)")));
+            return Err(EncodeError::InvalidInput(format!(
+                "uv_cells must have shape ({corner_count},)"
+            )));
         }
         if corner_count > 0 && cells.iter().any(|cell| u32::from(*cell) >= grid_cells) {
-            return Err(EncodeError::InvalidInput(format!("uv_cells values must be in 0..{}", grid_cells - 1)));
+            return Err(EncodeError::InvalidInput(format!(
+                "uv_cells values must be in 0..{}",
+                grid_cells - 1
+            )));
         }
         uv_cells = Some(cells);
     }
 
-    let grid_field = if atlas_grid >= 2 { u32::from(atlas_grid) } else { 0 };
-    let base_flags = if atlas_grid >= 2 { WMSH_FLAG_ATLAS_CELL_UV } else { 0 };
+    let grid_field = if atlas_grid >= 2 {
+        u32::from(atlas_grid)
+    } else {
+        0
+    };
+    let base_flags = if atlas_grid >= 2 {
+        WMSH_FLAG_ATLAS_CELL_UV
+    } else {
+        0
+    };
     if corner_count == 0 {
-        return Ok(encode_header(base_flags, 0, 0, half_extent_yards, center_z_yards, height_yards, grid_field));
+        return Ok(encode_header(
+            base_flags,
+            0,
+            0,
+            half_extent_yards,
+            center_z_yards,
+            height_yards,
+            grid_field,
+        ));
     }
 
     let vertices: Vec<Vertex> = (0..corner_count)
@@ -254,7 +288,12 @@ pub fn pack_wmesh(
                     rint(normal[2].clamp(-1.0, 1.0) * 127.0) as i8,
                 ],
                 ao: unit_to_u8(mesh.ao[corner]),
-                rgba: [unit_to_u8(color[0]), unit_to_u8(color[1]), unit_to_u8(color[2]), alpha],
+                rgba: [
+                    unit_to_u8(color[0]),
+                    unit_to_u8(color[1]),
+                    unit_to_u8(color[2]),
+                    alpha,
+                ],
             }
         })
         .collect();
@@ -355,12 +394,15 @@ fn encode_header(
 /// Returns [`EncodeError::InvalidInput`] when `max_size` is zero, and [`EncodeError::Webp`] when encoding fails.
 pub fn encode_species_atlas_webp(atlas: &RgbaImage, max_size: u32) -> Result<Vec<u8>, EncodeError> {
     if max_size == 0 {
-        return Err(EncodeError::InvalidInput(format!("max_size must be positive, got {max_size}")));
+        return Err(EncodeError::InvalidInput(format!(
+            "max_size must be positive, got {max_size}"
+        )));
     }
     let (width, height) = atlas.dimensions();
     let resized;
     let image: &RgbaImage = if width > max_size || height > max_size {
-        let scale = (f64::from(max_size) / f64::from(width)).min(f64::from(max_size) / f64::from(height));
+        let scale =
+            (f64::from(max_size) / f64::from(width)).min(f64::from(max_size) / f64::from(height));
         let new_width = ((f64::from(width) * scale).round_ties_even()).max(1.0) as u32;
         let new_height = ((f64::from(height) * scale).round_ties_even()).max(1.0) as u32;
         resized = image::imageops::resize(atlas, new_width, new_height, FilterType::Lanczos3);
@@ -368,5 +410,10 @@ pub fn encode_species_atlas_webp(atlas: &RgbaImage, max_size: u32) -> Result<Vec
     } else {
         atlas
     };
-    encode_lossy(image.as_raw(), image.width(), image.height(), SPECIES_ATLAS_WEBP_QUALITY)
+    encode_lossy(
+        image.as_raw(),
+        image.width(),
+        image.height(),
+        SPECIES_ATLAS_WEBP_QUALITY,
+    )
 }

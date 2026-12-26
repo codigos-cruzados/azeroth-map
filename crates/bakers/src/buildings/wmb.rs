@@ -10,7 +10,9 @@ use super::{
     WMB_VERSION_V3, WMB_VERTEX_STRIDE,
 };
 use crate::error::EncodeError;
-use crate::meshopt::{encode_index_buffer, encode_vertex_buffer};
+use crate::meshopt::{
+    decode_index_buffer, decode_vertex_buffer, encode_index_buffer, encode_vertex_buffer,
+};
 
 /// The unit-triangle normal used for zero-area and non-finite faces.
 const UP_NORMAL: [f64; 3] = [0.0, 0.0, 1.0];
@@ -139,7 +141,7 @@ fn validate_wmb_inputs(
     triangle_fdids: &[u32],
 ) -> Result<(usize, usize), EncodeError> {
     let vertex_count = positions.len();
-    if vertex_count % 3 != 0 {
+    if !vertex_count.is_multiple_of(3) {
         return Err(EncodeError::InvalidInput(format!(
             "expected a vertex count divisible by 3, got {vertex_count}"
         )));
@@ -290,7 +292,64 @@ pub fn encode_wmb_v3(
     use_ktx2: bool,
 ) -> Result<Vec<u8>, EncodeError> {
     let (index_count, _) = validate_wmb_inputs(positions, uvs, normals, colors, triangle_fdids)?;
-    if index_count == 0 {
+    let mut records = Vec::with_capacity(index_count * WMB_VERTEX_STRIDE);
+    for corner in 0..index_count {
+        let record = pack_vertex_record(
+            positions[corner],
+            uvs[corner],
+            normals[corner],
+            colors[corner],
+        );
+        records.extend_from_slice(&record);
+    }
+    encode_wmb_v3_records(&records, triangle_fdids, use_ktx2)
+}
+
+/// Encodes one unindexed triangle soup of 28-byte vertex records into a `WMB2` v3 tile.
+///
+/// The records are the canonical `WMB2` corners, three consecutive records per triangle. They are deduplicated across
+/// the whole soup and the index stream points into the deduplicated table, then both streams go through meshopt. This is
+/// the encoder the 4x4 chunk packer uses to merge whole tiles without unpacking them into typed vertices.
+///
+/// # Arguments
+///
+/// * `records` - `WMB_VERTEX_STRIDE`-byte vertex records, three per triangle, in triangle order.
+/// * `triangle_fdids` - Texture `FileDataID` of each triangle (bit 31 = foliage flag).
+/// * `use_ktx2` - Sets bit 0 of `flags` (`1` for KTX2 textures, `0` for WebP).
+///
+/// # Returns
+///
+/// The complete `WMB2` v3 file bytes.
+///
+/// # Errors
+///
+/// Returns [`EncodeError::InvalidInput`] when `records` is not a whole number of 28-byte corners, the corner count is not
+/// divisible by three, `triangle_fdids` does not hold one entry per triangle, or a count overflows `u32`.
+pub fn encode_wmb_v3_records(
+    records: &[u8],
+    triangle_fdids: &[u32],
+    use_ktx2: bool,
+) -> Result<Vec<u8>, EncodeError> {
+    if !records.len().is_multiple_of(WMB_VERTEX_STRIDE) {
+        return Err(EncodeError::InvalidInput(format!(
+            "vertex payload of {} bytes is not a multiple of {WMB_VERTEX_STRIDE}",
+            records.len()
+        )));
+    }
+    let corner_count = records.len() / WMB_VERTEX_STRIDE;
+    if !corner_count.is_multiple_of(3) {
+        return Err(EncodeError::InvalidInput(format!(
+            "expected a corner count divisible by 3, got {corner_count}"
+        )));
+    }
+    let tri_count = corner_count / 3;
+    if triangle_fdids.len() != tri_count {
+        return Err(EncodeError::InvalidInput(format!(
+            "expected {tri_count} triangle FileDataIDs, got {}",
+            triangle_fdids.len()
+        )));
+    }
+    if tri_count == 0 {
         let mut header = Vec::with_capacity(WMB_HEADER_LEN);
         header.extend_from_slice(&WMB_MAGIC);
         header.extend_from_slice(&WMB_VERSION_V3.to_le_bytes());
@@ -302,17 +361,17 @@ pub fn encode_wmb_v3(
     let (order, batches) = sort_and_batch_triangles(triangle_fdids);
     let mut vertex_map: HashMap<[u8; WMB_VERTEX_STRIDE], u32> = HashMap::new();
     let mut dedup_vertices: Vec<u8> = Vec::new();
-    let mut indices: Vec<u32> = Vec::with_capacity(index_count);
+    let mut indices: Vec<u32> = Vec::with_capacity(corner_count);
 
     for &triangle in &order {
         for corner in 0..3 {
-            let corner_idx = triangle * 3 + corner;
-            let record = pack_vertex_record(
-                positions[corner_idx],
-                uvs[corner_idx],
-                normals[corner_idx],
-                colors[corner_idx],
-            );
+            let start = (triangle * 3 + corner) * WMB_VERTEX_STRIDE;
+            let record = records
+                .get(start..start + WMB_VERTEX_STRIDE)
+                .and_then(|bytes| bytes.first_chunk::<WMB_VERTEX_STRIDE>().copied())
+                .ok_or_else(|| {
+                    EncodeError::InvalidInput("vertex record out of range".to_owned())
+                })?;
             let vertex_idx = if let Some(&existing) = vertex_map.get(&record) {
                 existing
             } else {
@@ -342,7 +401,7 @@ pub fn encode_wmb_v3(
     out.extend_from_slice(&WMB_VERSION_V3.to_le_bytes());
     out.extend_from_slice(&to_u32(dedup_vertex_count, "vertexCount")?.to_le_bytes());
     out.extend_from_slice(&to_u32(batch_count, "batchCount")?.to_le_bytes());
-    out.extend_from_slice(&to_u32(index_count, "indexCount")?.to_le_bytes());
+    out.extend_from_slice(&to_u32(corner_count, "indexCount")?.to_le_bytes());
     out.extend_from_slice(&to_u32(vertex_stream.len(), "vertexStreamBytes")?.to_le_bytes());
     out.extend_from_slice(&to_u32(index_stream.len(), "indexStreamBytes")?.to_le_bytes());
     out.extend_from_slice(&flags.to_le_bytes());
@@ -355,6 +414,159 @@ pub fn encode_wmb_v3(
     out.extend_from_slice(&vertex_stream);
     out.extend_from_slice(&index_stream);
     Ok(out)
+}
+
+/// One batch of a decoded `WMB2` tile: its texture and its unindexed triangle-soup corners.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WmbVertexBatch {
+    /// Texture `FileDataID` of the batch.
+    pub texture_fdid: u32,
+    /// `WMB_VERTEX_STRIDE`-byte vertex records, three per triangle.
+    pub records: Vec<u8>,
+}
+
+impl WmbVertexBatch {
+    /// Number of triangles in the batch.
+    ///
+    /// # Returns
+    ///
+    /// The corner count divided by three.
+    #[must_use]
+    pub fn triangle_count(&self) -> usize {
+        self.records.len() / WMB_VERTEX_STRIDE / 3
+    }
+}
+
+/// The batches of one decoded `WMB2` tile, with the tile's header flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WmbTileBatches {
+    /// `WMB2` v3 header flags of the tile (bit 0 is [`WMB_V3_FLAG_KTX2`]).
+    pub flags: u32,
+    /// Batches with a non-zero triangle count, in table order.
+    pub batches: Vec<WmbVertexBatch>,
+}
+
+impl WmbTileBatches {
+    /// Number of triangles in the tile.
+    ///
+    /// # Returns
+    ///
+    /// The sum of the batch triangle counts.
+    #[must_use]
+    pub fn triangle_count(&self) -> usize {
+        self.batches
+            .iter()
+            .map(WmbVertexBatch::triangle_count)
+            .sum()
+    }
+}
+
+/// Reads one `WMB2` v3 tile into per-texture unindexed vertex records.
+///
+/// The meshopt streams are decoded and the index stream is expanded back into a triangle soup, so every batch comes back
+/// in the same unindexed form the encoders take. A tile with no vertices or no batches reads as empty.
+///
+/// # Arguments
+///
+/// * `data` - The complete tile bytes.
+///
+/// # Returns
+///
+/// The header flags and the batches, in table order.
+///
+/// # Errors
+///
+/// Returns [`EncodeError::InvalidInput`] when the buffer is too short, is not a `WMB2` v3 tile, a stream length or a batch
+/// range is inconsistent, or the streams do not decode.
+pub fn decode_wmb_v3(data: &[u8]) -> Result<WmbTileBatches, EncodeError> {
+    if data.len() < WMB_HEADER_LEN || data.get(..4) != Some(&WMB_MAGIC) {
+        return Err(EncodeError::InvalidInput(
+            "not a WMB2 tile: the header is truncated or the magic is wrong".to_owned(),
+        ));
+    }
+    let short = || EncodeError::InvalidInput("WMB2 v3 header is truncated".to_owned());
+    let field = |at: usize| -> Result<u32, EncodeError> {
+        data.get(at..at + 4)
+            .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            .ok_or_else(short)
+    };
+    let version = field(4)?;
+    if version != WMB_VERSION_V3 {
+        return Err(EncodeError::InvalidInput(format!(
+            "WMB2 version {version} is not the v3 tile format; reimport the tiles with this binary"
+        )));
+    }
+    let vertex_count = field(8)? as usize;
+    let batch_count = field(12)? as usize;
+    if vertex_count == 0 || batch_count == 0 {
+        return Ok(WmbTileBatches {
+            flags: 0,
+            batches: Vec::new(),
+        });
+    }
+    let index_count = field(16)? as usize;
+    let vertex_stream_bytes = field(20)? as usize;
+    let index_stream_bytes = field(24)? as usize;
+    let flags = field(28)?;
+    if !index_count.is_multiple_of(3) {
+        return Err(EncodeError::InvalidInput(format!(
+            "WMB2 v3 index count {index_count} is not a multiple of 3"
+        )));
+    }
+    let table_start = WMB_HEADER_LEN + WMB_V3_EXT_HEADER_LEN;
+    let table_end = table_start + batch_count * WMB_BATCH_LEN;
+    let vertex_start = table_end;
+    let index_start = vertex_start + vertex_stream_bytes;
+    let end = index_start + index_stream_bytes;
+    if data.len() < end {
+        return Err(EncodeError::InvalidInput(format!(
+            "WMB2 v3 payload ends at {end} bytes but the buffer holds {}",
+            data.len()
+        )));
+    }
+    let vertices = decode_vertex_buffer(
+        &data[vertex_start..index_start],
+        vertex_count,
+        WMB_VERTEX_STRIDE,
+    )?;
+    let indices = decode_index_buffer(&data[index_start..end], index_count)?;
+
+    let mut batches = Vec::with_capacity(batch_count);
+    for slot in 0..batch_count {
+        let base = table_start + slot * WMB_BATCH_LEN;
+        let table = data
+            .get(base..base + WMB_BATCH_LEN)
+            .ok_or_else(|| EncodeError::InvalidInput("WMB2 batch table is truncated".to_owned()))?;
+        let texture_fdid = u32::from_le_bytes([table[0], table[1], table[2], table[3]]);
+        let first = u32::from_le_bytes([table[4], table[5], table[6], table[7]]) as usize;
+        let count = u32::from_le_bytes([table[8], table[9], table[10], table[11]]) as usize;
+        if count == 0 {
+            continue;
+        }
+        let last = first
+            .checked_add(count)
+            .ok_or_else(|| EncodeError::InvalidInput("WMB2 batch range overflows".to_owned()))?;
+        let run = indices.get(first..last).ok_or_else(|| {
+            EncodeError::InvalidInput("WMB2 batch range is out of bounds".to_owned())
+        })?;
+        let mut records = Vec::with_capacity(count * WMB_VERTEX_STRIDE);
+        for &index in run {
+            let start = (index as usize)
+                .checked_mul(WMB_VERTEX_STRIDE)
+                .ok_or_else(|| EncodeError::InvalidInput("WMB2 index overflows".to_owned()))?;
+            let record = vertices
+                .get(start..start + WMB_VERTEX_STRIDE)
+                .ok_or_else(|| {
+                    EncodeError::InvalidInput("WMB2 index is out of range".to_owned())
+                })?;
+            records.extend_from_slice(record);
+        }
+        batches.push(WmbVertexBatch {
+            texture_fdid,
+            records,
+        });
+    }
+    Ok(WmbTileBatches { flags, batches })
 }
 
 /// Flattened per-corner and per-triangle slices gathered from a list of [`CellChunk`]s.
@@ -648,5 +860,99 @@ mod tests {
             u32::from_le_bytes(encoded[52..56].try_into().expect("u32")),
             6
         );
+    }
+
+    /// A v3 tile decodes back into the unindexed triangle soup it was encoded from.
+    #[test]
+    fn decode_v3_expands_the_indices_back_into_triangle_soup() {
+        let positions = vec![
+            [0.1, 0.1, 5.0],
+            [0.2, 0.1, 5.0],
+            [0.2, 0.2, 5.0],
+            [0.1, 0.1, 5.0],
+            [0.2, 0.2, 5.0],
+            [0.1, 0.2, 5.0],
+            [0.3, 0.3, 8.0],
+            [0.4, 0.3, 8.0],
+            [0.3, 0.4, 8.0],
+        ];
+        let uvs = vec![
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+        ];
+        let normals = vec![[0.0, 0.0, 1.0]; 9];
+        let colors = vec![[128, 128, 128]; 9];
+        let fdids = vec![200, 200, 100];
+        let encoded =
+            encode_wmb_v3(&positions, &uvs, &normals, &colors, &fdids, true).expect("encode");
+
+        let decoded = decode_wmb_v3(&encoded).expect("decode");
+        assert_eq!(decoded.flags, WMB_V3_FLAG_KTX2);
+        assert_eq!(decoded.triangle_count(), 3);
+        assert_eq!(decoded.batches.len(), 2);
+        // Sorted by FileDataID: 100 first, then the two 200 triangles.
+        assert_eq!(decoded.batches[0].texture_fdid, 100);
+        assert_eq!(decoded.batches[0].triangle_count(), 1);
+        assert_eq!(decoded.batches[1].texture_fdid, 200);
+        assert_eq!(decoded.batches[1].triangle_count(), 2);
+
+        // Re-encoding the decoded soup reproduces the same tile bytes.
+        let mut records = Vec::new();
+        let mut reencoded_fdids = Vec::new();
+        for batch in &decoded.batches {
+            records.extend_from_slice(&batch.records);
+            reencoded_fdids.extend(std::iter::repeat_n(
+                batch.texture_fdid,
+                batch.triangle_count(),
+            ));
+        }
+        let reencoded = encode_wmb_v3_records(&records, &reencoded_fdids, true).expect("re-encode");
+        assert_eq!(reencoded, encoded);
+    }
+
+    /// A v2 tile is rejected with a message that names the format.
+    #[test]
+    fn decode_v3_rejects_a_v2_tile() {
+        let v2 = encode_tile(&[]).expect("empty v2");
+        let error = decode_wmb_v3(&v2).expect_err("v2 is not readable");
+        assert!(error.to_string().contains("version 2"));
+    }
+
+    /// The records encoder rejects a payload that is not a whole number of corners.
+    #[test]
+    fn records_encoder_rejects_a_partial_corner() {
+        let error = encode_wmb_v3_records(&[0_u8; WMB_VERTEX_STRIDE - 1], &[7], false)
+            .expect_err("partial corner");
+        assert!(matches!(error, EncodeError::InvalidInput(_)));
+    }
+
+    /// A tile cut inside its vertex stream is rejected instead of panicking.
+    #[test]
+    fn decode_v3_rejects_a_truncated_payload() {
+        let tile =
+            encode_wmb_v3_records(&[7_u8; WMB_VERTEX_STRIDE * 3], &[7], false).expect("encode");
+        let truncated = &tile[..tile.len() - 1];
+        let error = decode_wmb_v3(truncated).expect_err("truncated payload");
+        assert!(matches!(error, EncodeError::InvalidInput(_)));
+    }
+
+    /// A batch that claims more indices than the stream holds is rejected.
+    #[test]
+    fn decode_v3_rejects_a_batch_outside_the_index_stream() {
+        let mut tile =
+            encode_wmb_v3_records(&[7_u8; WMB_VERTEX_STRIDE * 3], &[7], false).expect("encode");
+        // One batch: the table starts after the 32-byte header and its indexCount is the last field.
+        let count = u32::from_le_bytes(tile[40..44].try_into().expect("u32"));
+        tile[40..44].copy_from_slice(&(count + 3).to_le_bytes());
+
+        let error = decode_wmb_v3(&tile).expect_err("batch range outside the stream");
+        assert!(matches!(error, EncodeError::InvalidInput(_)));
     }
 }

@@ -47,5 +47,8 @@ pub enum ImpostorError {
 ///
 /// An [`ImpostorError::Io`] carrying both values.
 pub fn io_error(path: impl Into<PathBuf>, source: std::io::Error) -> ImpostorError {
-    ImpostorError::Io { path: path.into(), source }
+    ImpostorError::Io {
+        path: path.into(),
+        source,
+    }
 }

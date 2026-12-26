@@ -6,7 +6,7 @@
 /// A 4x4 matrix stored row-major, the convention of the `bakers` math functions.
 pub type Mat4 = [[f64; 4]; 4];
 
-/// Multiplies two 4x4 matrices (`a @ b` in NumPy terms).
+/// Multiplies two 4x4 matrices (`a @ b` in `NumPy` terms).
 ///
 /// # Arguments
 ///
@@ -16,6 +16,7 @@ pub type Mat4 = [[f64; 4]; 4];
 /// # Returns
 ///
 /// The product `a * b`, row-major.
+#[must_use]
 pub fn mat4_mul(a: &Mat4, b: &Mat4) -> Mat4 {
     let mut out = [[0.0f64; 4]; 4];
     for (row, out_row) in out.iter_mut().enumerate() {
@@ -37,6 +38,7 @@ pub fn mat4_mul(a: &Mat4, b: &Mat4) -> Mat4 {
 /// # Returns
 ///
 /// The projection for WebGPU, row-major.
+#[must_use]
 pub fn gl_to_wgpu_depth(projection: &Mat4) -> Mat4 {
     let remap: Mat4 = [
         [1.0, 0.0, 0.0, 0.0],
@@ -58,6 +60,7 @@ pub fn gl_to_wgpu_depth(projection: &Mat4) -> Mat4 {
 /// # Returns
 ///
 /// Sixteen `f32` values, column by column.
+#[must_use]
 pub fn to_column_major(matrix: &Mat4) -> [f32; 16] {
     let mut out = [0.0f32; 16];
     for column in 0..4 {

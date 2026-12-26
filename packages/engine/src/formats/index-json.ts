@@ -3,7 +3,7 @@
  * the versions it knows and rejects anything else with a typed error.
  *
  * - `foliage/index.json`: version 1 (`FoliageIndex`), written by the foliage stage of the importer.
- * - `buildings/index.json` under `/tiles/3d`: version 2 (`BuildingsIndex`), written by the buildings stage.
+ * - `buildings/index.json` under `/tiles/3d`: version 2 or 3 (`BuildingsIndex`), written by the buildings stage.
  *
  * The validators check the shape field by field and name the failing path in the error message. They never coerce.
  *
@@ -21,8 +21,11 @@ const BUILDINGS = "buildings/index.json";
 /** Version of `foliage/index.json` this reader accepts. */
 export const FOLIAGE_INDEX_VERSION = 1;
 
-/** Version of the buildings `index.json` this reader accepts. */
+/** Version of the buildings `index.json` this reader defaults to. */
 export const BUILDINGS_INDEX_VERSION = 2;
+
+/** Versions of the buildings `index.json` this reader accepts without breaking existing volumes. */
+export const BUILDINGS_INDEX_SUPPORTED_VERSIONS = [2, 3] as const;
 
 /** An atlas page entry of the foliage index. */
 export interface FoliagePageEntry {
@@ -152,10 +155,10 @@ export interface BuildingChunkEntry {
   readonly bytes: number;
 }
 
-/** Parsed buildings `index.json`, version 2. */
+/** Parsed buildings `index.json`, version 2 or 3. */
 export interface BuildingsIndex {
-  /** Always `2`. */
-  readonly version: 2;
+  /** Schema version: `2` (legacy Python volume) or `3` (Rust importer). */
+  readonly version: 2 | 3;
   /** Per-cell tiles. */
   readonly tiles: readonly BuildingTileEntry[];
   /** 4 x 4 chunks, when written. */
@@ -296,12 +299,8 @@ export function parseFoliageIndex(json: unknown): FoliageIndex {
  */
 export function parseBuildingsIndex(json: unknown): BuildingsIndex {
   const version = readIndexVersion(BUILDINGS, json);
-  if (version !== BUILDINGS_INDEX_VERSION) {
-    throw new FormatError(
-      BUILDINGS,
-      "unsupported-version",
-      `version ${String(version)}, this reader reads ${String(BUILDINGS_INDEX_VERSION)}`,
-    );
+  if (version !== 2 && version !== 3) {
+    throw new FormatError(BUILDINGS, "unsupported-version", `version ${String(version)}, this reader reads 2 or 3`);
   }
   const root = expectObject(BUILDINGS, json, "$");
   const tiles = expectArray(BUILDINGS, root, "tiles", "$").map((item, i) => {
@@ -333,7 +332,7 @@ export function parseBuildingsIndex(json: unknown): BuildingsIndex {
             bytes: expectInteger(BUILDINGS, chunk, "bytes", path),
           };
         });
-  return { version: 2, tiles, ...(chunks === undefined ? {} : { chunks }) };
+  return { version, tiles, ...(chunks === undefined ? {} : { chunks }) };
 }
 
 /**

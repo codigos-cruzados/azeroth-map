@@ -12,6 +12,8 @@
 //! Every constant keeps the value of the Python importer (`importer/src/wowmap_import/buildings.py`).
 
 pub mod cache;
+pub mod chunks;
+pub mod mesh;
 pub mod path;
 pub mod resample;
 pub mod texture;
@@ -25,6 +27,11 @@ pub const WMB_VERSION: u32 = 2;
 
 /// Version written in the `WMB2` v3 header (meshopt-compressed vertex and index streams).
 pub const WMB_VERSION_V3: u32 = 3;
+
+/// Version of the `3d/index.json` schema the importer writes and the engine reads.
+///
+/// The index describes its own schema, not the binary tile format: tiles declare their version in their own header.
+pub const BUILDINGS_INDEX_VERSION: u32 = 3;
 
 /// Size in bytes of the base `WMB2` header: magic, version, vertex count and batch count.
 pub const WMB_HEADER_LEN: usize = 16;

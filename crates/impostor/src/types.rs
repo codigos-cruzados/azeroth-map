@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 /// One species' placement inside an atlas page (port of the fields of `FoliageSpecies` that the baker reads).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageSpecies {
-    /// M2 FileDataID, used in error messages and logs.
+    /// M2 `FileDataID`, used in error messages and logs.
     pub fdid: u32,
     /// Global species index, used in logs.
     pub index: u32,
@@ -34,6 +34,7 @@ impl LevelStack {
     /// # Returns
     ///
     /// `width * height * 4`.
+    #[must_use]
     pub fn layer_bytes(&self) -> usize {
         self.width as usize * self.height as usize * 4
     }
@@ -76,19 +77,32 @@ impl PageInfo {
     ///
     /// A JSON object with `index`, `layers`, `albedo`, `surface`, `albedoBytes`, `surfaceBytes` and, when written,
     /// `albedoBin` and `surfaceBin`. Paths are prefixed with `pages/`.
+    #[must_use]
     pub fn to_json(&self) -> Value {
         let mut map = Map::new();
         map.insert("index".to_owned(), Value::from(self.index));
         map.insert("layers".to_owned(), Value::from(self.layers));
-        map.insert("albedo".to_owned(), Value::from(format!("pages/{}", self.albedo)));
-        map.insert("surface".to_owned(), Value::from(format!("pages/{}", self.surface)));
+        map.insert(
+            "albedo".to_owned(),
+            Value::from(format!("pages/{}", self.albedo)),
+        );
+        map.insert(
+            "surface".to_owned(),
+            Value::from(format!("pages/{}", self.surface)),
+        );
         map.insert("albedoBytes".to_owned(), Value::from(self.albedo_bytes));
         map.insert("surfaceBytes".to_owned(), Value::from(self.surface_bytes));
         if !self.albedo_bin.is_empty() {
-            map.insert("albedoBin".to_owned(), Value::from(format!("pages/{}", self.albedo_bin)));
+            map.insert(
+                "albedoBin".to_owned(),
+                Value::from(format!("pages/{}", self.albedo_bin)),
+            );
         }
         if !self.surface_bin.is_empty() {
-            map.insert("surfaceBin".to_owned(), Value::from(format!("pages/{}", self.surface_bin)));
+            map.insert(
+                "surfaceBin".to_owned(),
+                Value::from(format!("pages/{}", self.surface_bin)),
+            );
         }
         Value::Object(map)
     }

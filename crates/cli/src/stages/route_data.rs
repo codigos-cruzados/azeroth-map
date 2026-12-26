@@ -1338,6 +1338,9 @@ mod tests {
             order_index: -33,
             map_id: -1,
             area_id: 34,
+            ui_min: [0.0, 0.0],
+            ui_max: [1.0, 1.0],
+            region: [0.0; 6],
         });
         assert_eq!(
             (
@@ -1416,6 +1419,7 @@ mod tests {
             wow_product: "wowf".to_owned(),
             tiles_dir: tiles_dir.to_path_buf(),
             cache_dir: tiles_dir.join("cache"),
+            npcs3d_dir: None,
             database_url: None,
             collision_model_cache_mib: 512,
             route_curated_file: curated,

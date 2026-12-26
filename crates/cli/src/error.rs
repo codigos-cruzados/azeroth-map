@@ -11,14 +11,6 @@ pub enum CliError {
     /// The command line asks for something that cannot run. Exit code 2.
     #[error("usage: {0}")]
     Usage(String),
-    /// The subcommand exists but is not ported to Rust yet. Exit code 1.
-    #[error("{0} is not ported to Rust yet; run the Python importer (importer/) for it")]
-    NotPorted(&'static str),
-    /// Writing the `maps` rows needs Postgres, which this build does not speak yet. Exit code 2.
-    #[error(
-        "database writes are not ported to Rust yet; rerun with --no-db or use the Python importer"
-    )]
-    DatabaseNotPorted,
     /// The import could not produce a consistent result. Exit code 1.
     #[error("import failed: {0}")]
     Import(String),

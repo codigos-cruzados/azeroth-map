@@ -117,7 +117,7 @@ pub fn downsample_2x2(
     width: usize,
     height: usize,
 ) -> Result<Vec<f32>, EncodeError> {
-    if width % 2 != 0 || height % 2 != 0 || heights.len() != width * height {
+    if !width.is_multiple_of(2) || !height.is_multiple_of(2) || heights.len() != width * height {
         return Err(EncodeError::InvalidInput(format!(
             "cannot halve a {width}x{height} grid of {} values",
             heights.len()

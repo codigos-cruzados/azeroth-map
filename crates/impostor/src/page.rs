@@ -74,7 +74,9 @@ pub fn pack_page(
     max_layers: u32,
 ) -> Result<PackedPage> {
     if species.len() != atlases.len() {
-        return Err(ImpostorError::InvalidInput("species and atlases differ in length".to_owned()));
+        return Err(ImpostorError::InvalidInput(
+            "species and atlases differ in length".to_owned(),
+        ));
     }
     let layers_per_species = views * views;
     let mut layers_total = 0u32;
@@ -88,7 +90,11 @@ pub fn pack_page(
         }
         layers_total = layers_total.max(end);
     }
-    let levels = atlases.iter().map(|atlas| atlas.albedo.len()).max().unwrap_or(0);
+    let levels = atlases
+        .iter()
+        .map(|atlas| atlas.albedo.len())
+        .max()
+        .unwrap_or(0);
     let mut albedo_page = Vec::with_capacity(levels);
     let mut surface_page = Vec::with_capacity(levels);
     for level in 0..levels {
@@ -100,7 +106,9 @@ pub fn pack_page(
         let mut albedo = vec![0u8; layers_total as usize * layer_bytes];
         let mut surface = vec![0u8; layers_total as usize * layer_bytes];
         for (item, atlas) in species.iter().zip(atlases.iter()) {
-            let (Some(albedo_level), Some(surface_level)) = (atlas.albedo.get(level), atlas.surface.get(level)) else {
+            let (Some(albedo_level), Some(surface_level)) =
+                (atlas.albedo.get(level), atlas.surface.get(level))
+            else {
                 continue;
             };
             if albedo_level.width != width
@@ -118,10 +126,24 @@ pub fn pack_page(
             albedo[start..end].copy_from_slice(&albedo_level.data);
             surface[start..end].copy_from_slice(&surface_level.data);
         }
-        albedo_page.push(LevelStack { layers: layers_total, width, height, data: albedo });
-        surface_page.push(LevelStack { layers: layers_total, width, height, data: surface });
+        albedo_page.push(LevelStack {
+            layers: layers_total,
+            width,
+            height,
+            data: albedo,
+        });
+        surface_page.push(LevelStack {
+            layers: layers_total,
+            width,
+            height,
+            data: surface,
+        });
     }
-    Ok(PackedPage { layers: layers_total, albedo: albedo_page, surface: surface_page })
+    Ok(PackedPage {
+        layers: layers_total,
+        albedo: albedo_page,
+        surface: surface_page,
+    })
 }
 
 /// Settings that apply to every page of a bake.
@@ -140,7 +162,7 @@ pub struct PageOptions {
 /// Writes one packed page: the albedo and surface KTX2 arrays and, when requested, their raw base levels.
 ///
 /// File names are `NNNN_albedo.ktx2`, `NNNN_surface.ktx2`, `NNNN_albedo.bin` and `NNNN_surface.bin`, where `NNNN` is the
-/// zero-padded page index. The `.bin` files hold the base level, layer-major, as NumPy's `tofile` writes it.
+/// zero-padded page index. The `.bin` files hold the base level, layer-major, as `NumPy`'s `tofile` writes it.
 ///
 /// # Arguments
 ///
@@ -166,14 +188,29 @@ pub fn write_page(
 ) -> Result<PageInfo> {
     let albedo_name = format!("{page_index:04}_albedo.ktx2");
     let surface_name = format!("{page_index:04}_surface.ktx2");
-    let albedo_bytes = write_ktx2_array(&packed.albedo, &out_dir.join(&albedo_name), true, compressor, options.thread_count)?;
-    let surface_bytes =
-        write_ktx2_array(&packed.surface, &out_dir.join(&surface_name), false, compressor, options.thread_count)?;
+    let albedo_bytes = write_ktx2_array(
+        &packed.albedo,
+        &out_dir.join(&albedo_name),
+        true,
+        compressor,
+        options.thread_count,
+    )?;
+    let surface_bytes = write_ktx2_array(
+        &packed.surface,
+        &out_dir.join(&surface_name),
+        false,
+        compressor,
+        options.thread_count,
+    )?;
     let (albedo_bin, surface_bin) = if options.write_bin {
         let albedo_bin = format!("{page_index:04}_albedo.bin");
         let surface_bin = format!("{page_index:04}_surface.bin");
-        let (Some(albedo_base), Some(surface_base)) = (packed.albedo.first(), packed.surface.first()) else {
-            return Err(ImpostorError::InvalidInput(format!("page {page_index} has no base level to write")));
+        let (Some(albedo_base), Some(surface_base)) =
+            (packed.albedo.first(), packed.surface.first())
+        else {
+            return Err(ImpostorError::InvalidInput(format!(
+                "page {page_index} has no base level to write"
+            )));
         };
         write_atomic(&out_dir.join(&albedo_bin), &albedo_base.data)?;
         write_atomic(&out_dir.join(&surface_bin), &surface_base.data)?;

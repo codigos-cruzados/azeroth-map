@@ -1,7 +1,7 @@
 //! NumPy-compatible `default_rng(seed)`: `SeedSequence` hashing and the PCG64 (XSL RR 128/64) generator.
 //!
 //! The Python baker draws the AO ray jitter from `numpy.random.default_rng(20261206)`. Reproducing those draws
-//! bit for bit keeps the baked surface alpha identical. The algorithm follows NumPy's `bit_generator` and `pcg64`
+//! bit for bit keeps the baked surface alpha identical. The algorithm follows `NumPy`'s `bit_generator` and `pcg64`
 //! sources: entropy hashing with the `INIT_A`/`MULT_A` and `INIT_B`/`MULT_B` constants, `generate_state` for four
 //! `uint64` words, and `pcg_setseq_128_srandom_r` seeding.
 
@@ -22,7 +22,7 @@ const XSHIFT: u32 = 16;
 /// PCG 128-bit LCG multiplier.
 const PCG_MULTIPLIER: u128 = 0x2360_ED05_1FC6_5DA4_4385_DF64_9FCC_F645;
 
-/// One step of NumPy's `hashmix`: mixes `value` with the evolving hash constant.
+/// One step of `NumPy`'s `hashmix`: mixes `value` with the evolving hash constant.
 ///
 /// # Arguments
 ///
@@ -39,7 +39,7 @@ fn hashmix(value: u32, hash_const: &mut u32) -> u32 {
     mixed ^ (mixed >> XSHIFT)
 }
 
-/// NumPy's `mix` function that combines two pool words.
+/// `NumPy`'s `mix` function that combines two pool words.
 ///
 /// # Arguments
 ///
@@ -50,12 +50,14 @@ fn hashmix(value: u32, hash_const: &mut u32) -> u32 {
 ///
 /// The combined word.
 fn mix(x: u32, y: u32) -> u32 {
-    let mut result = MIX_MULT_L.wrapping_mul(x).wrapping_sub(MIX_MULT_R.wrapping_mul(y));
+    let mut result = MIX_MULT_L
+        .wrapping_mul(x)
+        .wrapping_sub(MIX_MULT_R.wrapping_mul(y));
     result ^= result >> XSHIFT;
     result
 }
 
-/// Derives the four `uint64` seed words of `default_rng(seed)` through NumPy's `SeedSequence`.
+/// Derives the four `uint64` seed words of `default_rng(seed)` through `NumPy`'s `SeedSequence`.
 ///
 /// The entropy of an integer seed is its little-endian 32-bit words (`[0]` for zero). The pool has four words.
 ///
@@ -65,7 +67,7 @@ fn mix(x: u32, y: u32) -> u32 {
 ///
 /// # Returns
 ///
-/// The four `uint64` words that NumPy passes to `pcg64_set_seed`.
+/// The four `uint64` words that `NumPy` passes to `pcg64_set_seed`.
 fn seed_words(seed: u64) -> [u64; 4] {
     let mut entropy: Vec<u32> = Vec::new();
     let mut remaining = seed;
@@ -107,7 +109,7 @@ fn seed_words(seed: u64) -> [u64; 4] {
     words
 }
 
-/// NumPy's default bit generator (PCG64) as used by `numpy.random.default_rng(seed)`.
+/// `NumPy`'s default bit generator (PCG64) as used by `numpy.random.default_rng(seed)`.
 #[derive(Debug, Clone)]
 pub struct NumpyRng {
     /// 128-bit LCG state.
@@ -126,11 +128,15 @@ impl NumpyRng {
     /// # Returns
     ///
     /// A generator positioned at the start of its stream.
+    #[must_use]
     pub fn new(seed: u64) -> Self {
         let words = seed_words(seed);
         let init_state = (u128::from(words[0]) << 64) | u128::from(words[1]);
         let init_seq = (u128::from(words[2]) << 64) | u128::from(words[3]);
-        let mut rng = Self { state: 0, increment: (init_seq << 1) | 1 };
+        let mut rng = Self {
+            state: 0,
+            increment: (init_seq << 1) | 1,
+        };
         rng.advance();
         rng.state = rng.state.wrapping_add(init_state);
         rng.advance();
@@ -139,7 +145,10 @@ impl NumpyRng {
 
     /// Advances the 128-bit LCG by one step.
     fn advance(&mut self) {
-        self.state = self.state.wrapping_mul(PCG_MULTIPLIER).wrapping_add(self.increment);
+        self.state = self
+            .state
+            .wrapping_mul(PCG_MULTIPLIER)
+            .wrapping_add(self.increment);
     }
 
     /// Draws the next 64-bit value (step, then XSL RR output of the new state, as PCG64 does).
@@ -155,7 +164,7 @@ impl NumpyRng {
         folded.rotate_right(rotation)
     }
 
-    /// Draws the next uniform double in `[0, 1)` exactly as NumPy's `random()` does.
+    /// Draws the next uniform double in `[0, 1)` exactly as `NumPy`'s `random()` does.
     ///
     /// # Returns
     ///

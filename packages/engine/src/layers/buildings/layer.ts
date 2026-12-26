@@ -136,14 +136,14 @@ function unversionedUrl(ctx: LayerContext, path: string, version: number): strin
  * Type guard checking whether a decoded payload is a valid {@link BuildingsIndex}.
  *
  * @param payload - Decoded JSON payload.
- * @returns `true` when `payload` has `version === 2` and a `tiles` array.
+ * @returns `true` when `payload` has `version === 2` or `version === 3` and a `tiles` array.
  */
 function isBuildingsIndex(payload: unknown): payload is BuildingsIndex {
   if (typeof payload !== "object" || payload === null) {
     return false;
   }
   const candidate = payload as { readonly version?: unknown; readonly tiles?: unknown };
-  return candidate.version === 2 && Array.isArray(candidate.tiles);
+  return (candidate.version === 2 || candidate.version === 3) && Array.isArray(candidate.tiles);
 }
 
 /**

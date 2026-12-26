@@ -1101,6 +1101,7 @@ mod tests {
             wow_product: "wowf".to_owned(),
             tiles_dir: "tiles".into(),
             cache_dir: "cache".into(),
+            npcs3d_dir: None,
             database_url: None,
             collision_model_cache_mib: 64,
             route_curated_file: None,
