@@ -31,6 +31,8 @@ pub enum Command {
     Terrain(MapScope),
     /// Rebuild `world/liquids.png` from root ADT `MH2O` chunks.
     Liquids(MapScope),
+    /// Bake `world/maelstrom.png` from the local client's Maelstrom whirlpool BLP textures.
+    Maelstrom(MaelstromArgs),
     /// Bake Terrain-RGB elevation tiles (`z7..z0`) from root ADT heights.
     Dem(MapScope),
     /// Bake low-poly building meshes (`WMB2`) and their textures.
@@ -58,6 +60,14 @@ pub enum Command {
     Navmesh(NavmeshArgs),
     /// Check live navmesh tiles against probes and the overlay (read-only).
     NavmeshCheck(NavmeshCheckArgs),
+}
+
+/// Flags of `maelstrom`.
+#[derive(Debug, Args)]
+pub struct MaelstromArgs {
+    /// Also append the JSON log lines to this file.
+    #[arg(long, env = "IMPORT_LOG_FILE", value_name = "PATH")]
+    pub log_file: Option<PathBuf>,
 }
 
 /// Flags of `navmesh-check`.

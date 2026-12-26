@@ -5,6 +5,7 @@
  */
 
 import type { FrameInfo, Layer, LayerActivity, LayerContext, LayerPassContext } from "../../core/layer.js";
+import { PRIORITY_BAND_BUILDINGS_TEX, schedulerPriority } from "../../core/scheduler.js";
 import type { DecodeJob, DecodeOutcome } from "../../core/workers.js";
 import { computeCoastFieldFromRgba, parseCoastField, type CoastField } from "../../formats/coast.js";
 import { WaterGpu } from "./adapter.js";
@@ -13,6 +14,7 @@ import {
   MAELSTROM_RADIUS_ADT,
   WATER_UNIFORM_FLOATS,
   evaluateWaterActivity,
+  isMaelstromVisible,
   packWaterUniform,
 } from "./planner.js";
 
@@ -24,6 +26,9 @@ const DEFAULT_COAST_PATH = "tiles/world/coast.bin";
 
 /** Default asset path for the world overview tile whose alpha channel derives the fallback coast field. */
 const DEFAULT_COAST_MASK_PATH = "tiles/world/0/0/0.webp";
+
+/** Default asset path for the optional baked Maelstrom whirlpool texture. */
+const DEFAULT_MAELSTROM_PATH = "tiles/world/maelstrom.png";
 
 /** Loader function used to fetch `/tiles/world/coast.bin`. Returning `null` triggers the world overview alpha fallback. */
 export type CoastLoader = (url: string, signal: AbortSignal) => Promise<ArrayBuffer | null>;
@@ -43,6 +48,11 @@ export interface WaterLayerOptions {
    * `coast.bin` is absent. Defaults to `"tiles/world/0/0/0.webp"`.
    */
   readonly coastMaskPath?: string;
+  /**
+   * Relative asset path for the optional packed Maelstrom whirlpool texture. Defaults to
+   * `"tiles/world/maelstrom.png"`. When absent (`204`), the shader falls back to the procedural vortex.
+   */
+  readonly maelstromPath?: string;
   /**
    * Optional loader for `/tiles/world/coast.bin`. When omitted, `coast.bin` is fetched via `ctx.scheduler`
    * (`kind: "coast"`).
@@ -163,6 +173,10 @@ class WaterLayerImpl implements WaterLayer {
   private liquidsTexSize = 1;
   /** Whether a real (or derived) coast field has been uploaded to the GPU. */
   private hasCoast = false;
+  /** Whether the optional baked Maelstrom whirlpool texture has been uploaded to the GPU. */
+  private hasMaelstromTex = false;
+  /** Whether the Maelstrom overlay bounds intersected the frustum during the latest update. */
+  private maelstromVisible = false;
   /** State of the coast fetch so `coast.bin` and the fallback world overview tile coordinate cleanly. */
   private coastState: "pending" | "fallback-requested" | "ready" | "missing" = "pending";
 
@@ -220,6 +234,7 @@ class WaterLayerImpl implements WaterLayer {
     this.abortController = controller;
     this.requestLiquids(ctx, controller.signal);
     this.requestCoast(ctx, controller.signal);
+    this.requestMaelstrom(ctx, controller.signal);
 
     ctx.logger.info("water.init", { animated: this.animated, calm: this.calm });
     return Promise.resolve();
@@ -242,9 +257,14 @@ class WaterLayerImpl implements WaterLayer {
     gpu.touchOwned();
 
     const { centerX, centerY, zoom } = frame.camera.state;
+    const viewProjection = frame.camera.relativeMatrix(centerX, centerY);
+    const useMaelstromTex = this.hasMaelstromTex && gpu.hasMaelstromTexture();
+    this.maelstromVisible =
+      useMaelstromTex &&
+      isMaelstromVisible(viewProjection, centerX, centerY, this.maelstromCenter, this.maelstromRadius);
     packWaterUniform(
       {
-        viewProjection: frame.camera.relativeMatrix(centerX, centerY),
+        viewProjection,
         originX: centerX,
         originY: centerY,
         zoom,
@@ -254,6 +274,7 @@ class WaterLayerImpl implements WaterLayer {
         calm: this.calm,
         hasCoast: this.hasCoast,
         liquidsTexSize: this.liquidsTexSize,
+        hasMaelstromTex: useMaelstromTex,
         maelstromCenter: this.maelstromCenter,
         maelstromRadius: this.maelstromRadius,
       },
@@ -276,7 +297,7 @@ class WaterLayerImpl implements WaterLayer {
     if (pass.phase !== "opaque" || this.gpu === undefined || !this.committed) {
       return;
     }
-    this.gpu.encode(pass);
+    this.gpu.encode(pass, this.maelstromVisible);
   }
 
   /**
@@ -433,6 +454,73 @@ class WaterLayerImpl implements WaterLayer {
   }
 
   /**
+   * Requests `/tiles/world/maelstrom.png` through `ctx.scheduler` at a priority strictly below imagery and DEM.
+   *
+   * @param ctx - Active layer context.
+   * @param signal - Abort signal for this init epoch.
+   */
+  private requestMaelstrom(ctx: LayerContext, signal: AbortSignal): void {
+    const path = this.options.maelstromPath ?? DEFAULT_MAELSTROM_PATH;
+    const job: DecodeJob = {
+      kind: "png-terrain",
+      url: unversionedUrl(ctx, path, this.options.assetVersion),
+      version: this.options.assetVersion,
+    };
+    ctx.scheduler.request({
+      job,
+      priority: schedulerPriority(PRIORITY_BAND_BUILDINGS_TEX, 0),
+      signal,
+      onResult: (outcome: DecodeOutcome) => {
+        this.onMaelstromDecoded(ctx, signal, outcome);
+      },
+    });
+  }
+
+  /**
+   * Handles the decoded `maelstrom.png` result from the worker scheduler, leaving the stand-in and procedural
+   * fallback active when the asset is absent or invalid.
+   *
+   * @param ctx - Context for which the request was issued.
+   * @param signal - Abort signal for this init epoch.
+   * @param outcome - Worker decode outcome.
+   */
+  private onMaelstromDecoded(ctx: LayerContext, signal: AbortSignal, outcome: DecodeOutcome): void {
+    if (signal.aborted || this.ctx !== ctx) {
+      return;
+    }
+    if (!outcome.ok) {
+      ctx.logger.warn("water.maelstrom-failed", { error: outcome.error.message });
+      return;
+    }
+    if (outcome.payload === null || outcome.payload === undefined) {
+      ctx.logger.debug("water.maelstrom-missing", {});
+      return;
+    }
+    const pixels = parseRgbaPayload(outcome.payload);
+    if (pixels === null) {
+      ctx.logger.warn("water.maelstrom-invalid-shape", {});
+      return;
+    }
+
+    const bytes = pixels.width * pixels.height * 4;
+    ctx.uploads.enqueue({
+      id: "water/maelstrom",
+      class: "imagery",
+      bytes,
+      run: () => {
+        if (signal.aborted || this.ctx !== ctx || this.gpu === undefined) {
+          return;
+        }
+        if (this.gpu.uploadMaelstrom(pixels.width, pixels.height, pixels.data, this.options.assetVersion)) {
+          this.hasMaelstromTex = true;
+          ctx.requestFrame();
+          ctx.logger.debug("water.maelstrom-ready", { width: pixels.width, height: pixels.height });
+        }
+      },
+    });
+  }
+
+  /**
    * Handles `coast.bin` being absent (`null`) or failing to load/parse by requesting the RGBA world overview tile
    * (`coastMaskPath`, defaulting to `tiles/world/0/0/0.webp`) to derive the coast distance field from its alpha channel.
    *
@@ -529,6 +617,8 @@ class WaterLayerImpl implements WaterLayer {
     this.committed = false;
     this.liquidsTexSize = 1;
     this.hasCoast = false;
+    this.hasMaelstromTex = false;
+    this.maelstromVisible = false;
     this.coastState = "pending";
   }
 }

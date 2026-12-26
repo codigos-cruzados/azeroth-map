@@ -9,6 +9,7 @@
 import type { LayerContext, LayerPassContext } from "../../core/layer.js";
 import type { BufferDescriptor, ResourceDescriptor, TextureDescriptor } from "../../core/resources.js";
 import { WATER_UNIFORM_BYTES } from "./planner.js";
+import maelstromShaderSource from "./maelstrom.wgsl?raw";
 import shaderSource from "./water.wgsl?raw";
 
 /** Resource id of the water uniform buffer. */
@@ -19,6 +20,9 @@ export const WATER_LIQUIDS_TEXTURE_ID = "water/liquids";
 
 /** Resource id of the `coast.bin` R8 coastal distance-field texture. */
 export const WATER_COAST_TEXTURE_ID = "water/coast";
+
+/** Resource id of the optional `maelstrom.png` RGBA8 packed whirlpool texture. */
+export const WATER_MAELSTROM_TEXTURE_ID = "water/maelstrom";
 
 /** Dedicated nearest (`non-filtering`) sampler descriptor for discrete liquid categories and flow vectors. */
 export const LIQUIDS_SAMPLER_DESCRIPTOR: GPUSamplerDescriptor = {
@@ -40,6 +44,16 @@ export const COAST_SAMPLER_DESCRIPTOR: GPUSamplerDescriptor = {
   addressModeV: "clamp-to-edge",
 };
 
+/** Repeating linear (`filtering`) sampler descriptor for the seamless polar Maelstrom whirlpool texture. */
+export const MAELSTROM_SAMPLER_DESCRIPTOR: GPUSamplerDescriptor = {
+  label: "water-maelstrom-sampler",
+  magFilter: "linear",
+  minFilter: "linear",
+  mipmapFilter: "nearest",
+  addressModeU: "repeat",
+  addressModeV: "repeat",
+};
+
 /** 1x1 stand-in `liquids` pixel: ocean (`R = 0`), neutral flow (`G = 128, B = 128`), opaque alpha. */
 const STAND_IN_LIQUIDS_PIXEL = new Uint8Array([0, 128, 128, 255]);
 
@@ -47,21 +61,31 @@ const STAND_IN_LIQUIDS_PIXEL = new Uint8Array([0, 128, 128, 255]);
 const STAND_IN_COAST_PIXEL = new Uint8Array([255]);
 
 /**
- * GPU objects of the water layer.
+ * GPU objects of the water layer and its lazily created Maelstrom 3D funnel overlay pipeline.
  */
 export class WaterGpu {
-  /** Render pipeline. */
+  /** Backdrop water render pipeline. */
   private pipeline: GPURenderPipeline | undefined;
-  /** Bind group layout. */
+  /** Backdrop bind group layout. */
   private layout: GPUBindGroupLayout | undefined;
   /** Dedicated nearest sampler for `liquids`. */
   private liquidsSampler: GPUSampler | undefined;
   /** Linear sampler for `coast`. */
   private coastSampler: GPUSampler | undefined;
-  /** Cached bind group, rebuilt whenever either texture handle changes. */
+  /** Cached backdrop bind group, rebuilt whenever `liquids` or `coast` handle changes. */
   private bindGroup: GPUBindGroup | undefined;
   /** Texture handles currently bound by {@link WaterGpu.bindGroup}. */
   private bound: { readonly liquids: GPUTexture; readonly coast: GPUTexture } | undefined;
+  /** Lazily created alpha-blended Maelstrom overlay pipeline. */
+  private maelstromPipeline: GPURenderPipeline | undefined;
+  /** Lazily created bind group layout for the Maelstrom overlay pipeline. */
+  private maelstromLayout: GPUBindGroupLayout | undefined;
+  /** Lazily created repeating linear sampler for `maelstrom`. */
+  private maelstromSampler: GPUSampler | undefined;
+  /** Cached Maelstrom overlay bind group. */
+  private maelstromBindGroup: GPUBindGroup | undefined;
+  /** Buffer and texture handles currently bound by {@link WaterGpu.maelstromBindGroup}. */
+  private boundMaelstrom: { readonly buffer: GPUBuffer; readonly texture: GPUTexture } | undefined;
 
   /**
    * Creates the adapter. Call {@link WaterGpu.build} before use.
@@ -165,7 +189,7 @@ export class WaterGpu {
       primitive: { topology: "triangle-list", cullMode: "none" },
       depthStencil: { format: ctx.depthFormat, depthWriteEnabled: false, depthCompare: "always" },
     });
-    this.reportValidation();
+    this.reportValidation("water-pipeline");
   }
 
   /**
@@ -262,11 +286,63 @@ export class WaterGpu {
   }
 
   /**
-   * Records the full-screen water backdrop draw into the opaque render pass.
+   * Reserves VRAM, allocates a new `rgba8unorm` `maelstrom` whirlpool texture, uploads its pixels, and lazily compiles
+   * the alpha-blended Maelstrom overlay pipeline so absent textures incur zero boot-time shader cost.
+   *
+   * @param width - Texture width in texels (`> 0`).
+   * @param height - Texture height in texels (`> 0`).
+   * @param pixels - Interleaved RGBA8 pixels (`width * height * 4` bytes).
+   * @param version - Asset version stored in the descriptor.
+   * @returns `true` when registered and uploaded; `false` when the VRAM class budget rejected the descriptor.
+   */
+  uploadMaelstrom(width: number, height: number, pixels: Uint8Array, version: number): boolean {
+    const bytes = width * height * 4;
+    const descriptor: TextureDescriptor = {
+      kind: "texture",
+      id: WATER_MAELSTROM_TEXTURE_ID,
+      class: "imagery",
+      sourceUrl: "tiles/world/maelstrom.png",
+      version,
+      bytes,
+      width,
+      height,
+      layers: 1,
+      mipLevelCount: 1,
+      format: "rgba8unorm",
+    };
+    if (!this.ctx.registry.register(descriptor)) {
+      return false;
+    }
+    const texture = this.ctx.textures.allocate(descriptor);
+    this.ctx.gpu.queue.writeTexture(
+      { texture, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
+      pixels.buffer,
+      { offset: pixels.byteOffset, bytesPerRow: width * 4, rowsPerImage: height },
+      { width, height, depthOrArrayLayers: 1 },
+    );
+    this.ensureMaelstromPipeline();
+    this.maelstromBindGroup = undefined;
+    this.boundMaelstrom = undefined;
+    return true;
+  }
+
+  /**
+   * Reports whether the lazily created Maelstrom overlay pipeline and texture are both currently resident.
+   *
+   * @returns `true` when the textured 3D Maelstrom overlay can be drawn.
+   */
+  hasMaelstromTexture(): boolean {
+    return this.maelstromPipeline !== undefined && this.ctx.textures.get(WATER_MAELSTROM_TEXTURE_ID) !== undefined;
+  }
+
+  /**
+   * Records the full-screen water backdrop draw into the opaque render pass, optionally followed by the lazily
+   * created Maelstrom 3D funnel overlay pass when visible.
    *
    * @param pass - Phase objects. Nothing is recorded without a render pass.
+   * @param drawMaelstrom - When `true` and the overlay texture is resident, draws the Maelstrom overlay pass.
    */
-  encode(pass: LayerPassContext): void {
+  encode(pass: LayerPassContext, drawMaelstrom = false): void {
     const renderPass = pass.renderPass;
     const buffer = this.ctx.buffers.get(WATER_UNIFORM_BUFFER_ID);
     const liquids = this.ctx.textures.get(WATER_LIQUIDS_TEXTURE_ID);
@@ -283,6 +359,17 @@ export class WaterGpu {
     renderPass.setPipeline(this.pipeline);
     renderPass.setBindGroup(0, this.bindGroupFor(buffer, liquids, coast));
     renderPass.draw(3);
+
+    if (!drawMaelstrom || this.maelstromPipeline === undefined) {
+      return;
+    }
+    const maelstrom = this.ctx.textures.get(WATER_MAELSTROM_TEXTURE_ID);
+    if (maelstrom === undefined) {
+      return;
+    }
+    renderPass.setPipeline(this.maelstromPipeline);
+    renderPass.setBindGroup(0, this.maelstromBindGroupFor(buffer, maelstrom));
+    renderPass.draw(3);
   }
 
   /**
@@ -297,6 +384,11 @@ export class WaterGpu {
         present = false;
       }
     }
+    if (this.ctx.textures.get(WATER_MAELSTROM_TEXTURE_ID) !== undefined) {
+      if (this.ctx.registry.touch(WATER_MAELSTROM_TEXTURE_ID) === undefined) {
+        present = false;
+      }
+    }
     return present;
   }
 
@@ -304,7 +396,7 @@ export class WaterGpu {
    * Releases every GPU resource owned by this adapter and removes its registry entries.
    */
   dispose(): void {
-    for (const id of [WATER_LIQUIDS_TEXTURE_ID, WATER_COAST_TEXTURE_ID]) {
+    for (const id of [WATER_LIQUIDS_TEXTURE_ID, WATER_COAST_TEXTURE_ID, WATER_MAELSTROM_TEXTURE_ID]) {
       this.ctx.textures.release(id);
       this.ctx.registry.remove(id);
     }
@@ -316,15 +408,64 @@ export class WaterGpu {
     this.coastSampler = undefined;
     this.bindGroup = undefined;
     this.bound = undefined;
+    this.maelstromPipeline = undefined;
+    this.maelstromLayout = undefined;
+    this.maelstromSampler = undefined;
+    this.maelstromBindGroup = undefined;
+    this.boundMaelstrom = undefined;
   }
 
   /**
-   * Returns the cached bind group for the current texture handles, rebuilding it when either texture changed.
+   * Lazily creates the repeating linear sampler, 3-entry bind group layout, and alpha-blended render pipeline for the
+   * Maelstrom 3D funnel overlay pass.
+   */
+  private ensureMaelstromPipeline(): void {
+    if (this.maelstromPipeline !== undefined) {
+      return;
+    }
+    const { ctx } = this;
+    const gpu = ctx.gpu;
+    this.maelstromSampler = gpu.createSampler(MAELSTROM_SAMPLER_DESCRIPTOR);
+    this.maelstromLayout = gpu.createBindGroupLayout({
+      label: "water-maelstrom-layout",
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float", viewDimension: "2d" } },
+      ],
+    });
+    const module = gpu.createShaderModule({ label: "water-maelstrom-shader", code: maelstromShaderSource });
+    gpu.pushErrorScope("validation");
+    this.maelstromPipeline = gpu.createRenderPipeline({
+      label: "water-maelstrom-pipeline",
+      layout: gpu.createPipelineLayout({ bindGroupLayouts: [this.maelstromLayout] }),
+      vertex: { module, entryPoint: "vs_main" },
+      fragment: {
+        module,
+        entryPoint: "fs_main",
+        targets: [
+          {
+            format: ctx.canvasFormat,
+            blend: {
+              color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+              alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
+            },
+          },
+        ],
+      },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: { format: ctx.depthFormat, depthWriteEnabled: false, depthCompare: "always" },
+    });
+    this.reportValidation("water-maelstrom-pipeline");
+  }
+
+  /**
+   * Returns the cached backdrop bind group for the current texture handles, rebuilding it when either texture changed.
    *
    * @param buffer - Water uniform buffer.
    * @param liquids - Current `liquids` texture.
    * @param coast - Current `coast` texture.
-   * @returns The active bind group.
+   * @returns The active backdrop bind group.
    * @throws {Error} When called before {@link WaterGpu.build}.
    */
   private bindGroupFor(buffer: GPUBuffer, liquids: GPUTexture, coast: GPUTexture): GPUBindGroup {
@@ -350,6 +491,38 @@ export class WaterGpu {
   }
 
   /**
+   * Returns the cached Maelstrom overlay bind group, rebuilding it when the buffer or texture handle changed.
+   *
+   * @param buffer - Water uniform buffer.
+   * @param maelstrom - Current `maelstrom` texture.
+   * @returns The active Maelstrom overlay bind group.
+   * @throws {Error} When called before the Maelstrom pipeline has been initialized.
+   */
+  private maelstromBindGroupFor(buffer: GPUBuffer, maelstrom: GPUTexture): GPUBindGroup {
+    if (
+      this.maelstromBindGroup !== undefined &&
+      this.boundMaelstrom?.buffer === buffer &&
+      this.boundMaelstrom.texture === maelstrom
+    ) {
+      return this.maelstromBindGroup;
+    }
+    if (this.maelstromLayout === undefined || this.maelstromSampler === undefined) {
+      throw new Error("water maelstrom bind group requested before upload");
+    }
+    this.maelstromBindGroup = this.ctx.gpu.createBindGroup({
+      label: "water-maelstrom-bind-group",
+      layout: this.maelstromLayout,
+      entries: [
+        { binding: 0, resource: { buffer, offset: 0, size: WATER_UNIFORM_BYTES } },
+        { binding: 1, resource: this.maelstromSampler },
+        { binding: 2, resource: maelstrom.createView() },
+      ],
+    });
+    this.boundMaelstrom = { buffer, texture: maelstrom };
+    return this.maelstromBindGroup;
+  }
+
+  /**
    * Registers a descriptor in its VRAM class budget, throwing if the budget cannot hold it.
    *
    * @param descriptor - Resource descriptor to register.
@@ -365,16 +538,18 @@ export class WaterGpu {
 
   /**
    * Pops the GPU validation error scope from pipeline creation and logs any error.
+   *
+   * @param resource - Pipeline label recorded in error logs.
    */
-  private reportValidation(): void {
+  private reportValidation(resource: string): void {
     this.ctx.gpu.popErrorScope().then(
       (error: GPUError | null) => {
         if (error !== null) {
-          this.ctx.logger.error("water.gpu-validation", new Error(error.message), { resource: "water-pipeline" });
+          this.ctx.logger.error("water.gpu-validation", new Error(error.message), { resource });
         }
       },
       (cause: unknown) => {
-        this.ctx.logger.error("water.gpu-scope-failed", cause, { resource: "water-pipeline" });
+        this.ctx.logger.error("water.gpu-scope-failed", cause, { resource });
       },
     );
   }

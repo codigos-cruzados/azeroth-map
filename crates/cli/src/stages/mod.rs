@@ -8,6 +8,7 @@ pub mod foliage;
 pub mod foliage_lod0;
 pub mod foliage_repack;
 pub mod liquids;
+pub mod maelstrom;
 pub mod navmesh;
 pub mod navmesh_check;
 pub mod npcs;
