@@ -393,3 +393,50 @@ fn expand_565(colour: u16) -> [u8; 3] {
 fn blend(a: u16, b: u16, wa: u16, wb: u16, div: u16) -> u8 {
     u8::try_from((a * wa + b * wb) / div).unwrap_or(u8::MAX)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blp_header(encoding: u8, alpha_depth: u8, width: u32, height: u32, mip0: u32) -> Vec<u8> {
+        let mut out = vec![0u8; HEADER_LEN];
+        out[0..4].copy_from_slice(MAGIC);
+        out[4..8].copy_from_slice(&1u32.to_le_bytes());
+        out[8] = encoding;
+        out[9] = alpha_depth;
+        out[12..16].copy_from_slice(&width.to_le_bytes());
+        out[16..20].copy_from_slice(&height.to_le_bytes());
+        out[20..24].copy_from_slice(&mip0.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn decode_blp_decodes_argb_and_palette_images() {
+        let header_len_u32 = u32::try_from(HEADER_LEN).expect("header fits u32");
+        let mut argb = blp_header(ENCODING_ARGB, 8, 2, 1, header_len_u32);
+        argb.extend_from_slice(&[10, 20, 30, 200, 40, 50, 60, 255]);
+        let img = decode_blp(&argb).expect("decode argb");
+        assert_eq!((img.width, img.height), (2, 1));
+        assert_eq!(img.pixels, vec![30, 20, 10, 200, 60, 50, 40, 255]);
+
+        let mip0 = u32::try_from(HEADER_LEN + PALETTE_LEN).expect("u32");
+        let mut pal = blp_header(ENCODING_PALETTE, 8, 2, 1, mip0);
+        let mut palette = vec![0u8; PALETTE_LEN];
+        palette[0..4].copy_from_slice(&[5, 10, 15, 255]);
+        palette[4..8].copy_from_slice(&[25, 30, 35, 255]);
+        pal.extend_from_slice(&palette);
+        pal.extend_from_slice(&[0, 1, 100, 250]);
+        let pal_img = decode_blp(&pal).expect("decode palette");
+        assert_eq!(pal_img.pixels, vec![15, 10, 5, 100, 35, 30, 25, 250]);
+    }
+
+    #[test]
+    fn decode_blp_rejects_bad_magic_truncated_and_jpeg() {
+        let header_len_u32 = u32::try_from(HEADER_LEN).expect("header fits u32");
+        assert!(decode_blp(b"NOPE").is_err());
+        let short = blp_header(ENCODING_ARGB, 8, 4, 4, header_len_u32);
+        assert!(decode_blp(&short).is_err());
+        let jpeg = blp_header(ENCODING_JPEG, 0, 2, 2, header_len_u32);
+        assert!(decode_blp(&jpeg).is_err());
+    }
+}

@@ -120,3 +120,51 @@ pub fn compose_parent(children: &[Option<RgbaImage>; 4]) -> RgbaImage {
     }
     parent
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    #[test]
+    fn addressing_helpers_round_trip_quadrants_and_paths() {
+        assert_eq!(parent_of(0, 0), (0, 0));
+        assert_eq!(parent_of(5, 7), (2, 3));
+        assert_eq!(
+            children_of(2, 3),
+            [(0, 0, 4, 6), (1, 0, 5, 6), (0, 1, 4, 7), (1, 1, 5, 7)]
+        );
+        assert_eq!(tile_relative_path(8, 12, 34, "webp"), "world/8/12/34.webp");
+    }
+
+    #[test]
+    fn split_and_compose_preserve_quadrant_layout_and_transparency() {
+        let mut minimap = RgbaImage::new(64, 64);
+        for y in 0..64 {
+            for x in 0..64 {
+                let pixel = match (x >= 32, y >= 32) {
+                    (false, false) => Rgba([255, 0, 0, 255]),
+                    (true, false) => Rgba([0, 255, 0, 255]),
+                    (false, true) => Rgba([0, 0, 255, 255]),
+                    (true, true) => Rgba([255, 255, 0, 255]),
+                };
+                minimap.put_pixel(x, y, pixel);
+            }
+        }
+        let quads = split_minimap_adt(&minimap);
+        for quad in &quads {
+            assert_eq!(quad.dimensions(), (TILE_SIZE, TILE_SIZE));
+        }
+        assert!(quads[0].get_pixel(64, 64).0[0] > 200);
+        assert!(quads[1].get_pixel(448, 64).0[1] > 200);
+
+        let partial = [Some(quads[0].clone()), None, None, Some(quads[3].clone())];
+        let parent = compose_parent(&partial);
+        assert_eq!(parent.dimensions(), (TILE_SIZE, TILE_SIZE));
+        assert!(parent.get_pixel(64, 64).0[0] > 200);
+        assert_eq!(parent.get_pixel(384, 64).0[3], 0);
+        assert_eq!(parent.get_pixel(64, 384).0[3], 0);
+        assert!(parent.get_pixel(384, 384).0[0] > 200);
+        assert!(parent.get_pixel(384, 384).0[1] > 200);
+    }
+}

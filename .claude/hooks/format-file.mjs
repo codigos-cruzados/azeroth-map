@@ -8,7 +8,6 @@
  * - `.ts`, `.js`, `.mjs`, `.cjs`: ESLint with `--fix`, then Prettier.
  * - `.svelte`, `.json`, `.md`, `.css`, `.yml`, `.yaml`: Prettier.
  * - `.rs`: rustfmt.
- * - `.py`: ruff format, through the importer's uv project.
  *
  * It never fails the edit: the hook always exits with 0. When a tool reports problems, they are returned to the
  * agent as `additionalContext` in the hook output, so the agent sees them and can fix them. Tools that are not
@@ -81,14 +80,6 @@ function stepsFor(filePath, root) {
   }
   if (extension === ".rs") {
     steps.push({ label: "rustfmt", executable: "rustfmt", args: ["--edition", "2024", filePath], viaNode: false });
-  }
-  if (extension === ".py") {
-    steps.push({
-      label: "ruff",
-      executable: "uv",
-      args: ["run", "--project", join(root, "importer"), "ruff", "format", filePath],
-      viaNode: false,
-    });
   }
   return steps.filter((step) => !step.viaNode || existsSync(step.executable));
 }

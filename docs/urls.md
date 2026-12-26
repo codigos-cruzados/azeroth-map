@@ -15,7 +15,7 @@ Everything binds to `127.0.0.1`. Ports are fixed. A URL answers only while the c
 | Postgres / PostGIS | `127.0.0.1:5433` | Docker (`db`) | `mise run up` |
 | OpenTelemetry Collector, OTLP/HTTP | http://127.0.0.1:4318 | Docker (`otel-collector`) | `mise run up` |
 | OpenTelemetry Collector, OTLP/gRPC | `127.0.0.1:4317` | Docker (`otel-collector`) | `mise run up` |
-| Importer (one-shot) | none | Docker (`importer`, profile `import`) | `mise run import` |
+| Importer (one-shot) | none | Docker (`importer`, profile `import`, `wowmap-import`) | `mise run import` |
 | Rust importer (one-shot) | none | Docker (`wowmap-import`, profile `import`) | `mise run import:rust` |
 | Log viewer | http://127.0.0.1:5175 | Docker (`logs`) | `mise run logs:viewer` |
 

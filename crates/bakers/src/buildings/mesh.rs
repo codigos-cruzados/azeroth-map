@@ -76,6 +76,57 @@ pub struct Frame {
     pub z_offset: f64,
 }
 
+/// Computes the display-adjusted elevation of structure vertices relative to the map baseline.
+///
+/// Applies the basin rebase when a placement sits below sea level, clamps vertices to [`MIN_BUILDING_Z_YARDS`], and
+/// applies vertical exaggeration compensation above the anchor for non-mega placements.
+///
+/// # Arguments
+///
+/// * `z_rel` - Vertex elevations in yards after subtracting the map display baseline.
+/// * `pos_z` - Placement anchor elevation in yards after subtracting the map display baseline.
+/// * `bounds_max_rel` - Upper vertical bound of a WMO placement relative to the baseline, or `None` for doodads.
+/// * `is_mega` - `true` when the placement is a mega-WMO whose heights stay uncompensated.
+///
+/// # Returns
+///
+/// The display-adjusted vertex elevations in yards.
+#[must_use]
+pub fn baked_structure_height(
+    z_rel: &[f32],
+    pos_z: f64,
+    bounds_max_rel: Option<f64>,
+    is_mega: bool,
+) -> Vec<f32> {
+    let mut adjusted = z_rel.to_vec();
+    if is_mega {
+        let lift_wmo = pos_z < 0.0 && bounds_max_rel.is_some_and(|max_z| max_z < 0.0);
+        if lift_wmo {
+            for value in &mut adjusted {
+                *value += (-pos_z) as f32;
+            }
+        }
+        adjusted
+            .iter()
+            .map(|value| np_maximum(*value, MIN_BUILDING_Z_YARDS))
+            .collect()
+    } else {
+        let anchor_z = if pos_z < 0.0 {
+            for value in &mut adjusted {
+                *value += (-pos_z) as f32;
+            }
+            0.0
+        } else {
+            pos_z
+        };
+        let clamped: Vec<f32> = adjusted
+            .iter()
+            .map(|value| np_maximum(*value, MIN_BUILDING_Z_YARDS))
+            .collect();
+        compensate_vertical_height(&clamped, anchor_z)
+    }
+}
+
 /// Compresses the heights above an anchor so that structures render at 1:1 height.
 ///
 /// Heights above `anchor_z` are scaled by `1 / exaggeration`. Heights at or below it are unchanged.
@@ -437,40 +488,16 @@ pub fn place_triangles(
 
     let pos_z = position[1] - frame.z_offset;
     let z_offset = frame.z_offset as f32;
-    let mut z_rel: Vec<f32> = coords
+    let z_rel: Vec<f32> = coords
         .z_yards
         .iter()
         .map(|value| value - z_offset)
         .collect();
-    let z_adj: Vec<f32> = if is_mega {
-        let lift_wmo = match anchor {
-            Anchor::Wmo(entry) => pos_z < 0.0 && (entry.bounds_max[1] - frame.z_offset) < 0.0,
-            Anchor::Doodad(_) => false,
-        };
-        if lift_wmo {
-            for value in &mut z_rel {
-                *value += (-pos_z) as f32;
-            }
-        }
-        z_rel
-            .iter()
-            .map(|value| np_maximum(*value, MIN_BUILDING_Z_YARDS))
-            .collect()
-    } else {
-        let anchor_z = if pos_z < 0.0 {
-            for value in &mut z_rel {
-                *value += (-pos_z) as f32;
-            }
-            0.0
-        } else {
-            pos_z
-        };
-        let clamped: Vec<f32> = z_rel
-            .iter()
-            .map(|value| np_maximum(*value, MIN_BUILDING_Z_YARDS))
-            .collect();
-        compensate_vertical_height(&clamped, anchor_z)
+    let bounds_max_rel = match anchor {
+        Anchor::Wmo(entry) => Some(entry.bounds_max[1] - frame.z_offset),
+        Anchor::Doodad(_) => None,
     };
+    let z_adj = baked_structure_height(&z_rel, pos_z, bounds_max_rel, is_mega);
 
     let adt_scale = ADT_SIZE_YARDS as f32;
     let positions_yards: Vec<[f32; 3]> = (0..vertex_count)
@@ -752,4 +779,75 @@ pub fn referenced_extent(
 /// The side that an existing export must reach to be reused.
 pub fn export_target_max(width: u32, height: u32) -> u32 {
     BUILDING_TEX_MAX_SIZE.min(width.max(height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn wmo_with_extent(extent: f64) -> ModfEntry {
+        ModfEntry {
+            file_data_id: Some(1),
+            name_path: None,
+            unique_id: 1,
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            bounds_min: [0.0, 0.0, 0.0],
+            bounds_max: [extent, 1.0, extent],
+            scale: 1.0,
+            raw_scale: 1024,
+            flags: 0,
+            doodad_set: 0,
+            name_set: 0,
+        }
+    }
+
+    #[test]
+    fn display_height_fixture_matches_baked_structure_height() {
+        let raw = include_str!(
+            "../../../../packages/engine/src/tiles/__fixtures__/display-height-v1.json"
+        );
+        let fixture: Value = serde_json::from_str(raw).expect("valid display-height fixture");
+        assert_eq!(fixture["version"].as_u64(), Some(1));
+        let cases = fixture["cases"].as_array().expect("cases array");
+        assert!(cases.len() >= 10);
+
+        for case in cases {
+            let name = case["name"].as_str().expect("case name");
+            let kind = case["kind"].as_str().expect("kind");
+            let baseline = case["baseline"].as_f64().expect("baseline");
+            let z = case["z"].as_f64().expect("z");
+            let position_z = case["positionZ"].as_f64().expect("positionZ");
+            let expected = case["expectedB"].as_f64().expect("expectedB");
+            let bounds_max_rel = case["boundsMaxZ"].as_f64().map(|value| value - baseline);
+            let is_mega = if kind == "m2" {
+                false
+            } else {
+                let extent = case["extentYd"].as_f64().expect("extentYd");
+                is_mega_wmo(&wmo_with_extent(extent))
+            };
+            let result = baked_structure_height(
+                &[(z - baseline) as f32],
+                position_z - baseline,
+                bounds_max_rel,
+                is_mega,
+            );
+            assert!(
+                (f64::from(result[0]) - expected).abs() < 1e-5,
+                "{name}: got {}, expected {expected}",
+                result[0]
+            );
+        }
+    }
+
+    #[test]
+    fn compensate_and_mega_threshold_boundaries() {
+        assert!(!is_mega_wmo(&wmo_with_extent(249.984_375)));
+        assert!(is_mega_wmo(&wmo_with_extent(250.0)));
+        let compensated = compensate_vertical_height(&[12.0, 20.0, 25.5], 20.0);
+        assert!((compensated[0] - 12.0).abs() < 1e-5);
+        assert!((compensated[1] - 20.0).abs() < 1e-5);
+        assert!((compensated[2] - 30.0).abs() < 1e-5);
+    }
 }

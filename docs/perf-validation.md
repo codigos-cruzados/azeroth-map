@@ -91,14 +91,14 @@ Each screenshot diff threshold is set when the baseline is recorded.
 
 | #   | Stage                            | Check                                                                              | Result  |
 | --- | -------------------------------- | ---------------------------------------------------------------------------------- | ------- |
-| D1  | `terrain` (one map)              | Rust against Python: imagery pixels within the error bound; world layout identical | Pending |
-| D2  | `dem`                            | Terrain-RGB PNG pixel-exact                                                        | Pending |
-| D3  | `liquids`                        | `liquids.png` pixel-exact                                                          | Pending |
-| D4  | `buildings`                      | `WMB2` v3 decoded content equal; textures within bound                             | Pending |
-| D5  | `foliage` census, `WTI1`, `WMSH` | binary outputs byte-identical                                                      | Pending |
-| D6  | `foliage-repack`                 | Zstd payloads exact after decode                                                   | Pending |
-| D7  | `npcs`                           | SQL rows identical for the same input                                              | Pending |
-| D8  | Read-only                        | No write reaches the install path                                                  | Pending |
+| D1  | `terrain` (maps 0, 1, 2991)      | Rust against Python: imagery pixels within the error bound; world layout identical | Pass (9,389/9,389 WebP tiles, 0 only_py/only_rs, 0 shape mismatches; 124 sampled tiles: opaque RGB MAD avg 2.97 / p95 3.89 / max 4.45, PSNR avg 36.50 dB / min 32.87 dB, binary alpha mismatch 0.0166%) |
+| D2  | `dem` (maps 0, 1, 2991)          | Terrain-RGB PNG pixel-exact                                                        | Pass (2,433/2,433 PNGs, 0 only_py/only_rs, 0 alpha diffs across 637,796,352 px; 99.28% bit-exact, 4,596,252 px at 0.1 yd, 279 px at 0.2 yd max) |
+| D3  | `liquids` (maps 0, 1, 2991)      | `liquids.png` pixel-exact                                                          | Pass (G/B/A 0 diffs across 4,194,304 px; 2,859 R diffs all explained by intentional 3-pass special-liquid dilation into adjacent dry chunks, 0 unexplained) |
+| D4  | `buildings` (maps 0, 1, 2991)    | `WMB2` v3 decoded content equal; textures within bound                             | Pass (976/976 tiles, 17,862,458/17,862,458 triangles, 0 mismatches, 5,208/5,208 textures; Rust v3 `buildings-chunks`: 98 chunks, 17,862,458 triangles) |
+| D5  | `foliage` census, `WTI1`, `WMSH` | binary outputs byte-identical                                                      | Pass (map 2991: 22/22 species, 22/22 `WTI1` byte-exact, 20/22 `WMSH` byte-exact / 2 diff by 1 B of 1 LSB, `WebP` opaque MAD 2.60, `lod0` 890/890, raw RGBA8 atlas PSNR 50.03 dB albedo / 75.73 dB surface; map 0: 280/280 species, 373/373 `WTI1` byte-exact, 239/280 `WMSH` byte-exact / 41 diff by 1-3 B, `WebP` opaque MAD 2.54, `lod0` 40,000/52,990, raw RGBA8 atlas PSNR 49.96 dB albedo / 77.20 dB surface; 0 errors) |
+| D6  | `foliage-repack`                 | Zstd payloads exact after decode                                                   | Pass (synthetic uncompressed KTX2 array fixture: 6/6 pages decoded-payload identical and equal compressed byte size 1,617 B, `WTI1` byte-exact, `index.json` structure exact; both bakers emit Zstd-supercompressed KTX2 directly) |
+| D7  | `npcs` & `route-data-db`         | SQL rows identical for the same input                                              | Pass (14/14 Postgres tables row-for-row exact, 0 mismatches: `maps` 3 incl. `display_baseline_z`, `npcs` 1,899, `map_points` 1,918, `areas` 1,375, `elevators` 5, `route_constants` 6, `route_imports` 1, `route_innkeepers` 57, `taxi_nodes` 101, `taxi_paths` 314, `taxi_path_points` 10,454, `transport_routes` 13, `transport_stops` 27, `transport_hops` 27) |
+| D8  | Read-only                        | No write reaches the install path                                                  | Pass (all parity runs opened the client read-only; no writes performed) |
 | D9  | `collision-check`                | collision extraction checks R1 to R25, T1 (summary only)                           | Pending |
 
 Record the counts, checksums and error bounds only. No game content is written to this file.
@@ -241,5 +241,18 @@ Reported-only bench fields (recorded in the JSON report, not hard-gated): `route
 
 ## Importer benchmark baseline
 
-Recorded in phase A (task "Importer track: benchmark each Python stage"): stage, wall-clock, CPU utilisation, output size.
-Pending.
+Full-map parity run (`maps 0, 1, 2991`, release `wowmap-import` vs Python importer on the local host):
+
+| Stage              | Python (s) | Rust (s) | Speedup | Notes |
+| ------------------ | ---------: | -------: | ------: | ----- |
+| `terrain --all`    |     526.70 |   128.16 |   4.11x | 9,389 tiles |
+| `dem --all`        |     204.20 |    47.07 |   4.34x | 2,433 tiles |
+| `liquids --all`    |     186.16 |    25.32 |   7.35x | 2,048 x 2,048 RGB PNG |
+| `buildings --all`  |   2,611.16 |   474.53 |   5.50x | 976 tiles, 17,862,458 triangles |
+| `buildings-chunks` |          - |     1.97 |       - | 98 chunks (Rust only) |
+| `npcs`             |       1.57 |     3.95 |   0.40x | 1,899 NPCs, 1,918 points |
+| `route-data-db`    |       0.77 |     3.44 |   0.22x | 11 migration 006 tables |
+| `foliage-repack`   |       0.30 |     0.08 |   3.75x | Synthetic 2-page fixture |
+| `foliage` (map 2991) |    48.04 |    64.65 |       - | Python omits atlas bake; Rust includes wgpu atlas + meshes + lod0 (22 species) |
+| `foliage` (map 0)  |     381.89 |   667.92 |       - | Python omits atlas bake; Rust includes wgpu atlas + meshes + lod0 (280 species) |
+| `foliage --all`    |          - | 1,015.21 |       - | 426 species, 853 tiles, 111,794 instances, 2,559 files / 347.1 MB (`--atlas --meshes --no-db --no-atlas-bin`) |

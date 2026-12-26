@@ -1063,3 +1063,53 @@ pub(crate) fn gaussian_blur_l8(
     }
     transpose(&transposed, height, width)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_argb_blp(bgra: [u8; 4]) -> Vec<u8> {
+        let mut out = vec![0u8; 148 + 4];
+        out[0..4].copy_from_slice(b"BLP2");
+        out[4..8].copy_from_slice(&1u32.to_le_bytes());
+        out[8] = 3;
+        out[9] = 8;
+        out[12..16].copy_from_slice(&1u32.to_le_bytes());
+        out[16..20].copy_from_slice(&1u32.to_le_bytes());
+        out[20..24].copy_from_slice(&148u32.to_le_bytes());
+        out[148..152].copy_from_slice(&bgra);
+        out
+    }
+
+    #[test]
+    fn texture_cache_tracks_states_and_trims_to_budget() {
+        let mut cache = TextureCache::new(TEXTURE_BYTES);
+        let blp = synthetic_argb_blp([10, 20, 30, 255]);
+        cache.insert_blp(1, &blp);
+        cache.insert_blp(2, &blp);
+        cache.insert_blp(3, b"invalid");
+        cache.mark_unavailable(4);
+
+        assert!(cache.contains(1));
+        assert!(matches!(cache.get(1), Some(CachedTexture::Ready(_))));
+        assert!(matches!(cache.get(3), Some(CachedTexture::Failed(_))));
+        assert!(matches!(cache.get(4), Some(CachedTexture::Unavailable)));
+        assert_eq!(cache.bytes(), TEXTURE_BYTES * 2);
+
+        let keep = HashSet::from([2_u32]);
+        cache.trim(&keep);
+        assert_eq!(cache.bytes(), TEXTURE_BYTES);
+        assert!(!cache.contains(1));
+        assert!(cache.contains(2));
+        assert!(cache.contains(3));
+        assert!(cache.contains(4));
+    }
+
+    #[test]
+    fn bleed_edge_rgb_fills_transparent_neighbors_without_changing_opaque() {
+        let mut rgba = vec![200, 100, 50, 255, 0, 0, 0, 0];
+        bleed_edge_rgb(&mut rgba, 2, 1, 1);
+        assert_eq!(&rgba[0..4], &[200, 100, 50, 255]);
+        assert_eq!(&rgba[4..8], &[200, 100, 50, 0]);
+    }
+}

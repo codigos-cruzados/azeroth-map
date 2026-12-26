@@ -417,3 +417,68 @@ pub fn encode_species_atlas_webp(atlas: &RgbaImage, max_size: u32) -> Result<Vec
         SPECIES_ATLAS_WEBP_QUALITY,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    fn triangle_mesh(atlas_grid: u8, uv_cells: Option<Vec<u8>>) -> SpeciesMesh {
+        SpeciesMesh {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            colors: vec![[1.0, 0.5, 0.25, 1.0]; 3],
+            color_channels: 4,
+            ao: vec![1.0, 0.5, 0.0],
+            atlas: RgbaImage::from_pixel(4, 4, Rgba([60, 120, 40, 255])),
+            bounds: SpeciesBounds {
+                height: 1.0,
+                radius: 1.0,
+                center_z: 0.5,
+                half_extent: 2.0,
+                texture_width: 4.0,
+                texture_height: 4.0,
+            },
+            triangles: 1,
+            atlas_grid,
+            uv_cells,
+        }
+    }
+
+    #[test]
+    fn pack_wmesh_writes_valid_header_and_rejects_bad_inputs() {
+        let bytes = pack_wmesh(&triangle_mesh(1, None), 2.5, 1.0, 3.0).expect("valid wmesh");
+        assert_eq!(&bytes[0..4], &WMSH_MAGIC);
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), WMSH_VERSION);
+        assert_eq!(
+            u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+            3
+        );
+        assert_eq!(
+            u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+            3
+        );
+        assert_eq!(bytes.len(), WMSH_HEADER_SIZE + 3 * 28 + 3 * 2);
+
+        let multi = pack_wmesh(&triangle_mesh(2, Some(vec![0, 1, 3])), 2.5, 1.0, 3.0)
+            .expect("multi-cell wmesh");
+        let flags = u16::from_le_bytes([multi[6], multi[7]]);
+        assert_ne!(flags & WMSH_FLAG_ATLAS_CELL_UV, 0);
+
+        assert!(pack_wmesh(&triangle_mesh(0, None), 1.0, 1.0, 1.0).is_err());
+        assert!(pack_wmesh(&triangle_mesh(2, None), 1.0, 1.0, 1.0).is_err());
+        assert!(pack_wmesh(&triangle_mesh(2, Some(vec![0, 1, 4])), 1.0, 1.0, 1.0).is_err());
+    }
+
+    #[test]
+    fn encode_species_atlas_webp_resizes_and_rejects_zero_max_size() {
+        let atlas = RgbaImage::from_pixel(64, 32, Rgba([40, 160, 40, 255]));
+        let webp = encode_species_atlas_webp(&atlas, 16).expect("encode webp");
+        assert_eq!(&webp[0..4], b"RIFF");
+        assert_eq!(&webp[8..12], b"WEBP");
+        let decoded = image::load_from_memory(&webp).expect("decode webp");
+        assert_eq!((decoded.width(), decoded.height()), (16, 8));
+        assert!(encode_species_atlas_webp(&atlas, 0).is_err());
+    }
+}

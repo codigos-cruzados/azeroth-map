@@ -144,16 +144,22 @@ services:
         target: /traces
     restart: unless-stopped
 
-  # One-shot importer, started only by `mise run import` (profile "import").
+  # One-shot Rust importer (wowmap-import), started only by `mise run import` (profile "import").
   importer:
     profiles: ["import"]
-    build: ./importer
+    build:
+      context: .
+      dockerfile: crates/cli/Dockerfile
     environment:
       WOW_ROOT: /wow
       WOW_PRODUCT: wowf
       TILES_DIR: /tiles
       CACHE_DIR: /cache
+      NPCS3D_DIR: /npcs3d
       DATABASE_URL: postgres://${POSTGRES_USER:-wowmap}:${POSTGRES_PASSWORD:-wowmap-dev-only}@db:5432/${POSTGRES_DB:-wowmap}
+      ROUTE_CURATED_FILE: /data/routing/transports.json
+      NAV_BAKE_MEMORY_MB: ${NAV_BAKE_MEMORY_MB:-6144}
+      LOG_FORMAT: json
       # JSONL log for tools/log-viewer (mounted below).
       IMPORT_LOG_FILE: /logs/import.log
       # Development telemetry goes to the otel-collector service.
@@ -161,40 +167,6 @@ services:
       OTEL_TRACES_EXPORTER: otlp
       OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
-    volumes:
-      - type: bind
-        source: ./.me/logs
-        target: /logs
-      - type: bind
-        source: ${WOW_INSTALL:-G:/BattleNet/World of Warcraft}
-        target: /wow
-        read_only: true
-      - type: volume
-        source: wowmap-tiles
-        target: /tiles
-      - type: volume
-        source: wowmap-cache
-        target: /cache
-    depends_on:
-      api:
-        condition: service_healthy
-    command: ["terrain", "--all"]
-
-  # One-shot Rust importer (wowmap-import), started only by mise run import:rust (profile "import").
-  wowmap-import:
-    profiles: ["import"]
-    build:
-      context: .
-      dockerfile: crates/cli/Dockerfile
-    environment:
-      WOW_ROOT: /wow
-      TILES_DIR: /tiles
-      CACHE_DIR: /cache
-      ROUTE_CURATED_FILE: /data/routing/transports.json
-      NAV_BAKE_MEMORY_MB: ${NAV_BAKE_MEMORY_MB:-6144}
-      LOG_FORMAT: json
-      IMPORT_LOG_FILE: /logs/import-rust.log
-      OTEL_SERVICE_NAME: wowmap-import
     volumes:
       - type: bind
         source: ./.me/logs
@@ -213,6 +185,56 @@ services:
       - type: volume
         source: wowmap-cache
         target: /cache
+      - type: volume
+        source: wowmap-npcs3d
+        target: /npcs3d
+    depends_on:
+      api:
+        condition: service_healthy
+    command: ["terrain", "--all"]
+
+  # One-shot Rust importer (wowmap-import), started only by mise run import:rust (profile "import").
+  wowmap-import:
+    profiles: ["import"]
+    build:
+      context: .
+      dockerfile: crates/cli/Dockerfile
+    environment:
+      WOW_ROOT: /wow
+      WOW_PRODUCT: wowf
+      TILES_DIR: /tiles
+      CACHE_DIR: /cache
+      NPCS3D_DIR: /npcs3d
+      DATABASE_URL: postgres://${POSTGRES_USER:-wowmap}:${POSTGRES_PASSWORD:-wowmap-dev-only}@db:5432/${POSTGRES_DB:-wowmap}
+      ROUTE_CURATED_FILE: /data/routing/transports.json
+      NAV_BAKE_MEMORY_MB: ${NAV_BAKE_MEMORY_MB:-6144}
+      LOG_FORMAT: json
+      IMPORT_LOG_FILE: /logs/import-rust.log
+      OTEL_SERVICE_NAME: wowmap-import
+      OTEL_TRACES_EXPORTER: otlp
+      OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+    volumes:
+      - type: bind
+        source: ./.me/logs
+        target: /logs
+      - type: bind
+        source: ${WOW_INSTALL:-G:/BattleNet/World of Warcraft}
+        target: /wow
+        read_only: true
+      - type: bind
+        source: ./data/routing
+        target: /data/routing
+        read_only: true
+      - type: volume
+        source: wowmap-tiles
+        target: /tiles
+      - type: volume
+        source: wowmap-cache
+        target: /cache
+      - type: volume
+        source: wowmap-npcs3d
+        target: /npcs3d
     command: ["--help"]
 
 # The importer writes the tile volume; the web service mounts it read-only.
@@ -220,5 +242,6 @@ volumes:
   wowmap-pg:
   wowmap-tiles:
   wowmap-cache:
+  wowmap-npcs3d:
   wowmap-annotations:
   wowmap-caddy:
