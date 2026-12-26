@@ -1,5 +1,7 @@
 scripts:
   setup: |
+    mise trust
+    mise install
     mise exec -- pnpm install --frozen-lockfile
     mise exec -- node -e "['.me/logs','.me/traces','data/routing'].forEach(d=>require('node:fs').mkdirSync(d,{recursive:true}))"
 
