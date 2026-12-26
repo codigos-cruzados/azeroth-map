@@ -692,6 +692,21 @@ impl NavQuery<'_> {
         cost: &CostProfile,
         region: Option<&dyn RegionRule>,
     ) -> Result<PathOutcome, NavError> {
+        Ok(self.path_with_exhaustion(from, to, cost, region)?.0)
+    }
+
+    /// Runs [`Self::path`] and also reports whether Detour set `Status::OUT_OF_NODES` — even when
+    /// `PathOutcome::NeedAdts` is returned because `Status::UNLOADED_BORDER` was also set.
+    ///
+    /// # Errors
+    /// Same errors as [`Self::path`].
+    pub fn path_with_exhaustion(
+        &mut self,
+        from: &Snap,
+        to: &Snap,
+        cost: &CostProfile,
+        region: Option<&dyn RegionRule>,
+    ) -> Result<(PathOutcome, bool), NavError> {
         self.check_world(from.poly.world_id)?;
         self.check_world(to.poly.world_id)?;
         if from.island != to.island {
@@ -701,14 +716,17 @@ impl NavQuery<'_> {
                 indoor: from.indoor,
                 link_id: None,
             };
-            return Ok(PathOutcome::Incomplete {
-                corners: vec![corner],
-                corridor: Corridor {
-                    world_id: from.poly.world_id,
-                    polys: vec![from.poly.poly],
+            return Ok((
+                PathOutcome::Incomplete {
+                    corners: vec![corner],
+                    corridor: Corridor {
+                        world_id: from.poly.world_id,
+                        polys: vec![from.poly.poly],
+                    },
+                    out_of_nodes: false,
                 },
-                out_of_nodes: false,
-            });
+                false,
+            ));
         }
 
         let world = self.world;
@@ -727,11 +745,15 @@ impl NavQuery<'_> {
             )
             .map_err(|error| library_error("find_path_report", &error))?;
         let is_partial = status.has_detail(Status::PARTIAL_RESULT);
+        let out_of_nodes = status.has_detail(Status::OUT_OF_NODES);
         // A path that reached its end is answered as found even when the frontier touches an unloaded ADT: only a
         // partial search can still improve once the ADT is loaded.
         let faces_unloaded = status.has_detail(Status::UNLOADED_BORDER) && !frontier.is_empty();
         if is_partial && faces_unloaded {
-            return Ok(PathOutcome::NeedAdts(self.frontier_adts(&frontier)?));
+            return Ok((
+                PathOutcome::NeedAdts(self.frontier_adts(&frontier)?),
+                out_of_nodes,
+            ));
         }
 
         let vertices = self.vertices(&from.on_mesh, &to.on_mesh, &polys, !is_partial)?;
@@ -741,11 +763,14 @@ impl NavQuery<'_> {
             polys,
         };
         if is_partial {
-            return Ok(PathOutcome::Incomplete {
-                corners,
-                corridor,
-                out_of_nodes: status.has_detail(Status::OUT_OF_NODES),
-            });
+            return Ok((
+                PathOutcome::Incomplete {
+                    corners,
+                    corridor,
+                    out_of_nodes,
+                },
+                out_of_nodes,
+            ));
         }
         let cost = self.polyline_cost(&filter, &vertices.crossings, &corridor.polys)?;
         let length_yd = vertices
@@ -753,12 +778,15 @@ impl NavQuery<'_> {
             .windows(2)
             .map(|pair| distance(&pair[0].pos, &pair[1].pos))
             .sum();
-        Ok(PathOutcome::Complete {
-            corners,
-            corridor,
-            cost,
-            length_yd,
-        })
+        Ok((
+            PathOutcome::Complete {
+                corners,
+                corridor,
+                cost,
+                length_yd,
+            },
+            false,
+        ))
     }
 
     /// The ADTs of the tile columns on a search frontier, sorted and without repeats.
@@ -817,7 +845,12 @@ impl NavQuery<'_> {
     ) -> Result<PathVertices, NavError> {
         // A complete path always takes the second pass: its cost is summed over the portal crossings.
         let by_area = self.straight_path(start, end, corridor, STRAIGHTPATH_AREA_CROSSINGS)?;
-        let corners = locate_vertices(&by_area, corridor)?;
+        let corners = self.ensure_offmesh_vertices(
+            locate_vertices(&by_area, corridor)?,
+            corridor,
+            start,
+            end,
+        );
         let indoor = self.corridor_indoor(corridor)?;
         let has_change = indoor.windows(2).any(|pair| pair[0] != pair[1]);
         if !(wants_crossings || has_change) {
@@ -827,13 +860,107 @@ impl NavQuery<'_> {
             });
         }
         let every = self.straight_path(start, end, corridor, STRAIGHTPATH_ALL_CROSSINGS)?;
-        let crossings = locate_vertices(&every, corridor)?;
+        let crossings =
+            self.ensure_offmesh_vertices(locate_vertices(&every, corridor)?, corridor, start, end);
         let corners = if has_change {
             insert_indoor_changes(corners, &crossings, &indoor)
         } else {
             corners
         };
         Ok(PathVertices { corners, crossings })
+    }
+
+    /// Ensures every off-mesh connection polygon in `corridor` appears in `vertices` with both its
+    /// entry vertex (referencing the link polygon so `link_id` and link cost are preserved) and, when
+    /// another polygon follows, an exit vertex entering that polygon.
+    ///
+    /// Detour's `find_straight_path` skips the first portal when `start` sits within `0.001` yd of
+    /// the link endpoint and overwrites coincident vertices in `append_vertex`, which otherwise drops
+    /// `link_id` and treats vertical lifts as ground/steep walks.
+    fn ensure_offmesh_vertices(
+        &self,
+        mut vertices: Vec<Vertex>,
+        corridor: &[PolyRef],
+        start: &[f32; 3],
+        end: &[f32; 3],
+    ) -> Vec<Vertex> {
+        const EXIT_MATCH_YD: f32 = 0.05;
+        const START_COLLAPSE_YD: f32 = 0.002;
+        let navmesh = self.world.navmesh();
+
+        for (k, &r) in corridor.iter().enumerate() {
+            let Some(connection) = navmesh.off_mesh_connection_by_ref(r) else {
+                continue;
+            };
+            let end_a = [connection.pos[0], connection.pos[1], connection.pos[2]];
+            let end_b = [connection.pos[3], connection.pos[4], connection.pos[5]];
+            let prev_pos = vertices
+                .iter()
+                .rev()
+                .find(|v| v.order() < k)
+                .map_or(*start, |v| v.pos);
+            let next_pos = vertices
+                .iter()
+                .find(|v| v.order() > k)
+                .map_or(*end, |v| v.pos);
+            let a_then_b = distance(&prev_pos, &end_a) + distance(&end_b, &next_pos);
+            let b_then_a = distance(&prev_pos, &end_b) + distance(&end_a, &next_pos);
+            let (entry_pos, exit_pos) = if a_then_b <= b_then_a {
+                (end_a, end_b)
+            } else {
+                (end_b, end_a)
+            };
+
+            let (was_entry_missing, entry_idx) = if let Some(idx) = vertices
+                .iter()
+                .position(|v| v.corridor_index == k && !v.is_end)
+            {
+                (false, idx)
+            } else {
+                let ins = vertices
+                    .iter()
+                    .position(|v| v.order() > k)
+                    .unwrap_or(vertices.len());
+                let replaces_start = ins == 1
+                    && k > 0
+                    && vertices[0].corridor_index == k - 1
+                    && !vertices[0].is_end
+                    && distance(&vertices[0].pos, &entry_pos) <= START_COLLAPSE_YD;
+                let idx = if replaces_start {
+                    vertices[0].corridor_index = k;
+                    0
+                } else {
+                    vertices.insert(
+                        ins,
+                        Vertex {
+                            pos: entry_pos,
+                            corridor_index: k,
+                            is_end: false,
+                        },
+                    );
+                    ins
+                };
+                (true, idx)
+            };
+
+            if k + 1 < corridor.len() {
+                let next_v = vertices.get(entry_idx + 1);
+                let skipped_exit = next_v.is_some_and(|v| !v.is_end && v.corridor_index > k + 1);
+                let exit_present =
+                    next_v.is_some_and(|v| distance(&v.pos, &exit_pos) <= EXIT_MATCH_YD);
+                if (was_entry_missing || skipped_exit) && !exit_present {
+                    vertices.insert(
+                        entry_idx + 1,
+                        Vertex {
+                            pos: exit_pos,
+                            corridor_index: k + 1,
+                            is_end: false,
+                        },
+                    );
+                }
+            }
+        }
+        vertices
     }
 
     /// The indoor bit of every polygon of `corridor`; empty when the world bakes no indoor bits.

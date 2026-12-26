@@ -24,7 +24,7 @@ use crate::navoracle::NavOracles;
 use crate::oracle::{
     NavOracle, OracleError, OracleSet, SnapInput, SnapResult, SnappedPoint, WalkEdge, WalkOutcome,
 };
-use crate::plan::{PlanInputs, plan_request};
+use crate::plan::{PlanInputs, plan_request_with_stats};
 use crate::terminals::TerminalTable;
 use crate::tilecache::{AdtLoader, MapGeneration, MapSlot, RouterConfig, StageError, TileCache};
 
@@ -669,14 +669,14 @@ impl Router {
         }
     }
 
-    /// Plans one request (section 4.7).
+    /// Plans one request (section 4.7), returning [`PlanStats`] alongside the result or error.
     ///
     /// # Errors
-    /// [`PlanError`] carrying one of E1, E2, E8 to E13, E15, E16, E17.
-    pub fn plan(
+    /// Same [`PlanError`] codes as [`Self::plan`], paired with the [`PlanStats`] collected before failure.
+    pub fn plan_with_stats(
         &self,
         request: &RouterRouteRequestV1,
-    ) -> Result<(RouteResponseV1, PlanStats), PlanError> {
+    ) -> Result<(RouteResponseV1, PlanStats), Box<(PlanError, PlanStats)>> {
         let plan_start = self.clock.now_us();
         let req_id = &request.request_id;
         let deadline = Deadline::after(self.clock.as_ref(), PLAN_DEADLINE_MS);
@@ -689,21 +689,30 @@ impl Router {
         // a concurrent swap cannot mix generations inside this request.
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
         let Some(route_state) = state.route_state.clone() else {
-            return Err(PlanError::new(
-                ErrorCode::RouteDataUnavailable,
-                Some(req_id.clone()),
-                Vec::new(),
-            ));
+            return Err(Box::new((
+                PlanError::new(
+                    ErrorCode::RouteDataUnavailable,
+                    Some(req_id.clone()),
+                    Vec::new(),
+                ),
+                PlanStats::default(),
+            )));
         };
-        check_stop_statuses(&state.maps, &request.stops, req_id)?;
+        if let Err(err) = check_stop_statuses(&state.maps, &request.stops, req_id) {
+            return Err(Box::new((err, PlanStats::default())));
+        }
 
-        let cost = CostModel::new(
+        let Ok(cost) = CostModel::new(
             &profile,
             &options,
             &route_state.data.snapshot().constants,
             &route_state.usable_links,
-        )
-        .map_err(|_| PlanError::new(ErrorCode::InternalError, Some(req_id.clone()), Vec::new()))?;
+        ) else {
+            return Err(Box::new((
+                PlanError::new(ErrorCode::InternalError, Some(req_id.clone()), Vec::new()),
+                PlanStats::default(),
+            )));
+        };
 
         let mut nav_generations = BTreeMap::new();
         let mut oracles = NavOracles::new(&self.tile_cache, &cost, self.clock.as_ref(), deadline);
@@ -727,7 +736,21 @@ impl Router {
             deadline,
         };
 
-        let (mut response, mut plan_stats) = plan_request(&inputs, request, &mut oracles)?;
+        let (mut response, mut plan_stats) =
+            match plan_request_with_stats(&inputs, request, &mut oracles) {
+                Ok(pair) => pair,
+                Err(boxed) => {
+                    let (err, mut err_stats) = *boxed;
+                    let oracle_stats = oracles.stats();
+                    err_stats.searches_escalated = oracle_stats.searches_escalated;
+                    err_stats.chained_fallbacks = oracle_stats.chained_fallbacks;
+                    err_stats.adts_loaded = oracle_stats.adts_loaded;
+                    err_stats.adts_evicted = oracle_stats.adts_evicted;
+                    err_stats.snap_truncations = oracle_stats.snap_truncations;
+                    err_stats.queries_created = oracle_stats.queries_created;
+                    return Err(Box::new((err, err_stats)));
+                }
+            };
         let oracle_stats = oracles.stats();
         plan_stats.searches_escalated = oracle_stats.searches_escalated;
         plan_stats.chained_fallbacks = oracle_stats.chained_fallbacks;
@@ -742,6 +765,17 @@ impl Router {
         response.timing.total_ms = elapsed_ms(plan_start, plan_end);
 
         Ok((response, plan_stats))
+    }
+
+    /// Plans one validated C5 route request, discarding failure telemetry counters.
+    ///
+    /// # Errors
+    /// Same [`PlanError`] codes as [`Self::plan_with_stats`].
+    pub fn plan(
+        &self,
+        request: &RouterRouteRequestV1,
+    ) -> Result<(RouteResponseV1, PlanStats), PlanError> {
+        self.plan_with_stats(request).map_err(|boxed| boxed.0)
     }
 
     /// The health body (section 6.8) and its HTTP status (200 or 503).

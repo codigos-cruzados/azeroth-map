@@ -52,6 +52,23 @@ pub trait RoutePlanner: Send + Sync {
         request: &RouterRouteRequestV1,
     ) -> Result<(RouteResponseV1, PlanStats), PlanError>;
 
+    /// Plans a validated route request, returning collected [`PlanStats`] on errors too.
+    ///
+    /// # Arguments
+    ///
+    /// * `request` - Validated C5 route request.
+    ///
+    /// # Errors
+    ///
+    /// Returns `(PlanError, PlanStats)` on planning or readiness failures.
+    fn plan_with_stats(
+        &self,
+        request: &RouterRouteRequestV1,
+    ) -> Result<(RouteResponseV1, PlanStats), Box<(PlanError, PlanStats)>> {
+        self.plan(request)
+            .map_err(|err| Box::new((err, PlanStats::default())))
+    }
+
     /// Returns the current health HTTP status (`200` or `503`) and [`RouterHealthV1`] payload.
     fn health(&self) -> (u16, RouterHealthV1);
 }
@@ -62,6 +79,13 @@ impl RoutePlanner for Router {
         request: &RouterRouteRequestV1,
     ) -> Result<(RouteResponseV1, PlanStats), PlanError> {
         Router::plan(self, request)
+    }
+
+    fn plan_with_stats(
+        &self,
+        request: &RouterRouteRequestV1,
+    ) -> Result<(RouteResponseV1, PlanStats), Box<(PlanError, PlanStats)>> {
+        Router::plan_with_stats(self, request)
     }
 
     fn health(&self) -> (u16, RouterHealthV1) {
@@ -95,8 +119,14 @@ pub fn dispatch(
         method = req.method.as_str(),
         path = req.path.as_str(),
     );
+    let route_path = req.path.split('?').next().unwrap_or(&req.path);
+    let is_health_probe = req.method == "GET" && route_path == "/health";
     if !had_valid_traceparent {
-        tracing::warn!(event = "request.traceparent_missing");
+        if is_health_probe {
+            tracing::debug!(event = "request.traceparent_missing");
+        } else {
+            tracing::warn!(event = "request.traceparent_missing");
+        }
     }
 
     let response = match catch_unwind(AssertUnwindSafe(|| route_request(planner, &req))) {
@@ -155,13 +185,19 @@ fn handle_route(planner: &dyn RoutePlanner, body: &[u8]) -> HttpResponse {
         Ok(req) => req,
         Err(err) => {
             let req_id = err.body.request_id.as_deref().unwrap_or("");
-            log_route_plan_error(req_id, 0, elapsed_ms(started), &err.body.error);
+            log_route_plan_error(
+                req_id,
+                0,
+                elapsed_ms(started),
+                &PlanStats::default(),
+                &err.body.error,
+            );
             return error_response(&err);
         }
     };
 
     let stops = u32::try_from(request.stops.len()).unwrap_or(u32::MAX);
-    match planner.plan(&request) {
+    match planner.plan_with_stats(&request) {
         Ok((response, stats)) => {
             if stats.snap_truncations > 0 {
                 tracing::debug!(
@@ -191,11 +227,13 @@ fn handle_route(planner: &dyn RoutePlanner, body: &[u8]) -> HttpResponse {
             let body = serde_json::to_vec(&response).unwrap_or_else(|_| b"{}".to_vec());
             HttpResponse { status: 200, body }
         }
-        Err(err) => {
+        Err(boxed) => {
+            let (err, stats) = *boxed;
             log_route_plan_error(
                 request.request_id.as_str(),
                 stops,
                 elapsed_ms(started),
+                &stats,
                 &err.body.error,
             );
             error_response(&err)
@@ -203,26 +241,32 @@ fn handle_route(planner: &dyn RoutePlanner, body: &[u8]) -> HttpResponse {
     }
 }
 
-/// Emits `route.plan` for a non-200 route request with zeroed planner counters and the error code.
-fn log_route_plan_error(request_id: &str, stops: u32, duration_ms: f64, error: &str) {
+/// Emits `route.plan` for a non-200 route request with collected planner counters and the error code.
+fn log_route_plan_error(
+    request_id: &str,
+    stops: u32,
+    duration_ms: f64,
+    stats: &PlanStats,
+    error: &str,
+) {
     tracing::info!(
         event = "route.plan",
         request_id,
         stops,
         variants_returned = 0_u32,
-        edge_evals = 0_u32,
-        edges_deferred = 0_u32,
-        cache_hits = 0_u32,
-        searches_escalated = 0_u32,
-        chained_fallbacks = 0_u32,
-        adts_loaded = 0_u32,
-        adts_evicted = 0_u32,
-        snap_ms = 0.0_f64,
-        search_ms = 0.0_f64,
-        legs_ms = 0.0_f64,
+        edge_evals = stats.edge_evals,
+        edges_deferred = stats.edges_deferred,
+        cache_hits = stats.cache_hits,
+        searches_escalated = stats.searches_escalated,
+        chained_fallbacks = stats.chained_fallbacks,
+        adts_loaded = stats.adts_loaded,
+        adts_evicted = stats.adts_evicted,
+        snap_ms = stats.snap_ms,
+        search_ms = stats.search_ms,
+        legs_ms = stats.legs_ms,
         duration_ms,
-        snap_truncations = 0_u32,
-        queries_created = 0_u32,
+        snap_truncations = stats.snap_truncations,
+        queries_created = stats.queries_created,
         error,
     );
 }
@@ -558,7 +602,7 @@ mod tests {
             );
             assert_eq!(with_tp.status, 503);
 
-            let without_tp = dispatch(
+            let health_without_tp = dispatch(
                 router.as_ref(),
                 &handle,
                 HttpRequest {
@@ -568,7 +612,19 @@ mod tests {
                     body: Vec::new(),
                 },
             );
-            assert_eq!(without_tp.status, 503);
+            assert_eq!(health_without_tp.status, 503);
+
+            let route_without_tp = dispatch(
+                router.as_ref(),
+                &handle,
+                HttpRequest {
+                    method: "POST".to_owned(),
+                    path: "/v1/route".to_owned(),
+                    headers: Vec::new(),
+                    body: REQUEST_I1_FULL.as_bytes().to_vec(),
+                },
+            );
+            assert_eq!(route_without_tp.status, 503);
         });
 
         let events = captured_json(&buf);

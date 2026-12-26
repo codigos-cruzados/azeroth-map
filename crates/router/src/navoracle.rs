@@ -292,6 +292,29 @@ struct EndpointCacheKey {
     region: WhpaRegionKind,
 }
 
+/// Result of a bounded Detour portal query pass over one ADT or a 3x3 ADT neighborhood.
+struct PortalQueryResult {
+    links: Vec<EndpointPortalLink>,
+    saw_need_adts: bool,
+    saw_out_of_nodes: bool,
+    had_targets: bool,
+}
+
+/// Single-ADT portal lookup result plus cache keys and whether the lookup hit a cached empty entry.
+struct EndpointLinksResult {
+    links: Vec<EndpointPortalLink>,
+    cache_key: EndpointCacheKey,
+    slot_key: Option<SlotPortalCacheKey>,
+    cache_hit_empty: bool,
+}
+
+/// Outcome of expanding endpoint ADT(s) to their local 3x3 ADT neighborhood.
+struct NeighborhoodExpandOutcome {
+    overlapped: bool,
+    from_proven_empty: bool,
+    to_proven_empty: bool,
+}
+
 /// One waypoint along a deferred `WHPA` corridor plan awaiting Detour refinement.
 #[derive(Clone, Copy, Debug)]
 struct RefineWaypoint {
@@ -962,6 +985,124 @@ impl<'a> NavMeshOracle<'a> {
         }
     }
 
+    /// Stores portal links into both the per-scope and (when allowed) generation-scoped caches.
+    fn store_cached_links(
+        &mut self,
+        cache_key: EndpointCacheKey,
+        slot_key: Option<SlotPortalCacheKey>,
+        is_entry: bool,
+        links: &[EndpointPortalLink],
+        write_slot: bool,
+    ) {
+        if write_slot {
+            if let Some(sk) = slot_key {
+                let to_store: Vec<SlotPortalLink> = links
+                    .iter()
+                    .map(|l| SlotPortalLink {
+                        portal_id: l.portal_id,
+                        cost: l.cost,
+                        duration_s: l.duration_s,
+                        length_yd: l.length_yd,
+                    })
+                    .collect();
+                self.slot.store_portal_links(sk, to_store);
+            }
+        }
+        let cache_mut = if is_entry {
+            &mut self.whpa_entries
+        } else {
+            &mut self.whpa_exits
+        };
+        cache_mut.insert(cache_key, links.to_vec());
+    }
+
+    /// Looks up cached single-ADT portal links from the per-scope or generation-scoped cache.
+    fn lookup_cached_links(
+        &mut self,
+        cache_key: EndpointCacheKey,
+        slot_key: Option<SlotPortalCacheKey>,
+        is_entry: bool,
+    ) -> Option<EndpointLinksResult> {
+        let cache = if is_entry {
+            &self.whpa_entries
+        } else {
+            &self.whpa_exits
+        };
+        if let Some(cached) = cache.get(&cache_key) {
+            return Some(EndpointLinksResult {
+                cache_hit_empty: cached.is_empty(),
+                links: cached.clone(),
+                cache_key,
+                slot_key,
+            });
+        }
+        let sk = slot_key?;
+        let slot_cached = self.slot.cached_portal_links(&sk)?;
+        let links: Vec<EndpointPortalLink> = slot_cached
+            .into_iter()
+            .map(|l| EndpointPortalLink {
+                portal_id: l.portal_id,
+                cost: l.cost,
+                duration_s: l.duration_s,
+                length_yd: l.length_yd,
+            })
+            .collect();
+        self.store_cached_links(cache_key, slot_key, is_entry, &links, false);
+        Some(EndpointLinksResult {
+            cache_hit_empty: links.is_empty(),
+            links,
+            cache_key,
+            slot_key,
+        })
+    }
+
+    /// Persists an exhaustively proven empty portal link list into both the per-scope and
+    /// generation-scoped caches so repeated long queries against a sealed pocket fail fast.
+    fn store_empty_endpoint(&mut self, res: &EndpointLinksResult, is_entry: bool) {
+        self.store_cached_links(res.cache_key, res.slot_key, is_entry, &[], true);
+    }
+
+    /// Computes the per-scope and generation-scoped cache keys for one endpoint portal lookup.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "cache key builder taking endpoint snap, ADT, direction, profile and region"
+    )]
+    fn endpoint_cache_keys(
+        &self,
+        sp: &SnappedPoint,
+        snap: &Snap,
+        adt: AdtKey,
+        is_entry: bool,
+        cost: &CostProfile,
+        region: Option<&dyn RegionRule>,
+        region_kind: WhpaRegionKind,
+    ) -> (EndpointCacheKey, Option<SlotPortalCacheKey>) {
+        let cache_key = EndpointCacheKey {
+            handle: sp.handle,
+            point_bits: [
+                snap.point.x.to_bits(),
+                snap.point.y.to_bits(),
+                snap.point.z.to_bits(),
+            ],
+            adt,
+            cost_fp: cost.fingerprint(),
+            region: region_kind,
+        };
+        let slot_region_fp = match region {
+            None => Some(0_u64),
+            Some(rule) => rule.region_fingerprint(),
+        };
+        let slot_key = slot_region_fp.map(|region_fp| SlotPortalCacheKey {
+            point_bits: cache_key.point_bits,
+            adt,
+            is_entry,
+            cost_fp: cache_key.cost_fp,
+            remount_fp: self.model.remount_fingerprint(),
+            region_fp,
+        });
+        (cache_key, slot_key)
+    }
+
     /// Computes (or retrieves from the per-scope cache) single-ADT portal links between `endpoint`
     /// and every portal of `adt` sharing `endpoint.island`. Never loads neighboring ADTs.
     #[allow(
@@ -977,63 +1118,20 @@ impl<'a> NavMeshOracle<'a> {
         cost: &CostProfile,
         region: Option<&dyn RegionRule>,
         region_kind: WhpaRegionKind,
-    ) -> Result<Vec<EndpointPortalLink>, OracleError> {
-        let cache_key = EndpointCacheKey {
-            handle: sp.handle,
-            point_bits: [
-                snap.point.x.to_bits(),
-                snap.point.y.to_bits(),
-                snap.point.z.to_bits(),
-            ],
-            adt,
-            cost_fp: cost.fingerprint(),
-            region: region_kind,
-        };
-        let cache = if is_entry {
-            &self.whpa_entries
-        } else {
-            &self.whpa_exits
-        };
-        if let Some(cached) = cache.get(&cache_key) {
-            return Ok(cached.clone());
-        }
-
-        // Reuse cross-request generation-scoped portal links for region-free or fingerprinted region rules.
-        let slot_region_fp = match region {
-            None => Some(0_u64),
-            Some(rule) => rule.region_fingerprint(),
-        };
-        let slot_key = slot_region_fp.map(|region_fp| SlotPortalCacheKey {
-            point_bits: cache_key.point_bits,
-            adt,
-            is_entry,
-            cost_fp: cache_key.cost_fp,
-            remount_fp: self.model.remount_fingerprint(),
-            region_fp,
-        });
-        if let Some(sk) = slot_key {
-            if let Some(slot_cached) = self.slot.cached_portal_links(&sk) {
-                let links: Vec<EndpointPortalLink> = slot_cached
-                    .into_iter()
-                    .map(|l| EndpointPortalLink {
-                        portal_id: l.portal_id,
-                        cost: l.cost,
-                        duration_s: l.duration_s,
-                        length_yd: l.length_yd,
-                    })
-                    .collect();
-                let cache_mut = if is_entry {
-                    &mut self.whpa_entries
-                } else {
-                    &mut self.whpa_exits
-                };
-                cache_mut.insert(cache_key, links.clone());
-                return Ok(links);
-            }
+    ) -> Result<EndpointLinksResult, OracleError> {
+        let (cache_key, slot_key) =
+            self.endpoint_cache_keys(sp, snap, adt, is_entry, cost, region, region_kind);
+        if let Some(hit) = self.lookup_cached_links(cache_key, slot_key, is_entry) {
+            return Ok(hit);
         }
 
         let Some(whpa) = self.slot.whpa() else {
-            return Ok(Vec::new());
+            return Ok(EndpointLinksResult {
+                links: Vec::new(),
+                cache_key,
+                slot_key,
+                cache_hit_empty: false,
+            });
         };
         let portal_ids: Vec<u32> = whpa
             .adt_portals(adt)
@@ -1042,10 +1140,15 @@ impl<'a> NavMeshOracle<'a> {
             .filter(|&pid| whpa.portal(pid).is_some_and(|p| p.island == snap.island))
             .collect();
         if portal_ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok(EndpointLinksResult {
+                links: Vec::new(),
+                cache_key,
+                slot_key,
+                cache_hit_empty: false,
+            });
         }
 
-        let links = self.query_endpoint_portals(
+        let res = self.query_endpoint_portals(
             snap,
             adt,
             &portal_ids,
@@ -1054,51 +1157,39 @@ impl<'a> NavMeshOracle<'a> {
             region,
             self.small_pool,
         )?;
-        if let Some(sk) = slot_key {
-            let to_store: Vec<SlotPortalLink> = links
-                .iter()
-                .map(|l| SlotPortalLink {
-                    portal_id: l.portal_id,
-                    cost: l.cost,
-                    duration_s: l.duration_s,
-                    length_yd: l.length_yd,
-                })
-                .collect();
-            self.slot.store_portal_links(sk, to_store);
+        // Avoid caching empty or border-incomplete single-ADT results here; callers persist empty
+        // entries only after a 3x3 neighborhood check exhaustively proves the endpoint is sealed.
+        if !res.links.is_empty() && !res.saw_need_adts {
+            self.store_cached_links(cache_key, slot_key, is_entry, &res.links, true);
         }
-        let cache_mut = if is_entry {
-            &mut self.whpa_entries
-        } else {
-            &mut self.whpa_exits
-        };
-        cache_mut.insert(cache_key, links.clone());
-        Ok(links)
+        Ok(EndpointLinksResult {
+            links: res.links,
+            cache_key,
+            slot_key,
+            cache_hit_empty: false,
+        })
     }
 
-    /// Runs single-ADT Detour path queries between `endpoint` and each portal in `portal_ids`,
-    /// bounded strictly to `adt` via [`AdtBoundedRegion`] so warm-cache queries never spill into
-    /// neighboring ADTs. Escalates to `large_pool` only when `small_pool` yields zero links on a
-    /// dense city ADT.
+    /// Executes one bounded Detour pass from `endpoint` to (or from) each `(portal_id, owner_adt)`.
+    /// When `allowed_outside_filter` is `Some(allowed)`, `NeedAdts` naming only ADTs outside
+    /// `allowed` is treated as exhaustive (retried on `large_pool` first in case `OUT_OF_NODES` was
+    /// masked by `UNLOADED_BORDER`).
     #[allow(
         clippy::too_many_arguments,
-        reason = "internal single-ADT Detour portal query runner"
+        reason = "shared bounded Detour portal query loop for single-ADT and 3x3 lookups"
     )]
-    fn query_endpoint_portals(
+    fn run_portal_query_pass(
         &self,
+        whpa: &WhpaGraph,
         endpoint: &Snap,
-        adt: AdtKey,
-        portal_ids: &[u32],
+        targets: &[(u32, AdtKey)],
         is_entry: bool,
         cost: &CostProfile,
         region: Option<&dyn RegionRule>,
+        bounded_ref: &dyn RegionRule,
+        allowed_outside_filter: Option<&[AdtKey]>,
         pool_size: usize,
-    ) -> Result<Vec<EndpointPortalLink>, OracleError> {
-        self.check_deadline()?;
-        let Some(whpa) = self.slot.whpa() else {
-            return Ok(Vec::new());
-        };
-        let bounded = AdtBoundedRegion::new(adt, region);
-        let bounded_ref: &dyn RegionRule = &bounded;
+    ) -> Result<(PortalQueryResult, Vec<(u32, AdtKey)>), OracleError> {
         let world = self.slot.read_world();
         let mut query = world.query(pool_size)?;
         {
@@ -1106,14 +1197,16 @@ impl<'a> NavMeshOracle<'a> {
             scope.stats.queries_created = scope.stats.queries_created.saturating_add(1);
         }
 
-        let mut links = Vec::with_capacity(portal_ids.len());
-        let mut retry_large: Vec<u32> = Vec::new();
-
-        for &portal_id in portal_ids {
+        let mut links = Vec::with_capacity(targets.len());
+        let mut retry_large: Vec<(u32, AdtKey)> = Vec::new();
+        let mut saw_need_adts = false;
+        let mut saw_out_of_nodes = false;
+        for &(portal_id, owner_adt) in targets {
             let Some(portal) = whpa.portal(portal_id) else {
                 continue;
             };
-            let Some(portal_snap) = snap_portal_in_adt(&mut query, portal.pos, adt, cost, region)?
+            let Some(portal_snap) =
+                snap_portal_in_adt(&mut query, portal.pos, owner_adt, cost, region)?
             else {
                 continue;
             };
@@ -1125,7 +1218,9 @@ impl<'a> NavMeshOracle<'a> {
             } else {
                 (&portal_snap, endpoint)
             };
-            match query.path(start_s, end_s, cost, Some(bounded_ref))? {
+            let (outcome, hit_node_limit) =
+                query.path_with_exhaustion(start_s, end_s, cost, Some(bounded_ref))?;
+            match outcome {
                 PathOutcome::Complete {
                     corners,
                     cost: path_cost,
@@ -1145,37 +1240,328 @@ impl<'a> NavMeshOracle<'a> {
                 PathOutcome::Incomplete {
                     out_of_nodes: true, ..
                 } if pool_size < self.large_pool => {
-                    retry_large.push(portal_id);
+                    retry_large.push((portal_id, owner_adt));
                 }
-                PathOutcome::NeedAdts(_) | PathOutcome::Incomplete { .. } => {}
+                PathOutcome::Incomplete {
+                    out_of_nodes: true, ..
+                } => {
+                    saw_out_of_nodes = true;
+                }
+                PathOutcome::NeedAdts(missing) => {
+                    let only_outside = allowed_outside_filter
+                        .is_some_and(|allowed| missing.iter().all(|a| !allowed.contains(a)));
+                    if hit_node_limit {
+                        if pool_size < self.large_pool {
+                            retry_large.push((portal_id, owner_adt));
+                        } else {
+                            saw_out_of_nodes = true;
+                        }
+                    } else if !only_outside {
+                        saw_need_adts = true;
+                    }
+                }
+                PathOutcome::Incomplete { .. } => {}
             }
         }
-        drop(query);
-        drop(world);
+        Ok((
+            PortalQueryResult {
+                links,
+                saw_need_adts,
+                saw_out_of_nodes,
+                had_targets: !targets.is_empty(),
+            },
+            retry_large,
+        ))
+    }
 
+    /// Runs single-ADT Detour path queries between `endpoint` and each portal in `portal_ids`,
+    /// bounded strictly to `adt` via [`AdtBoundedRegion`] so warm-cache queries never spill into
+    /// neighboring ADTs. Escalates to `large_pool` when `small_pool` hits `out_of_nodes`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal single-ADT Detour portal query runner"
+    )]
+    fn query_endpoint_portals(
+        &self,
+        endpoint: &Snap,
+        adt: AdtKey,
+        portal_ids: &[u32],
+        is_entry: bool,
+        cost: &CostProfile,
+        region: Option<&dyn RegionRule>,
+        pool_size: usize,
+    ) -> Result<PortalQueryResult, OracleError> {
+        self.check_deadline()?;
+        let Some(whpa) = self.slot.whpa() else {
+            return Ok(PortalQueryResult {
+                links: Vec::new(),
+                saw_need_adts: false,
+                saw_out_of_nodes: false,
+                had_targets: false,
+            });
+        };
+        let targets: Vec<(u32, AdtKey)> = portal_ids.iter().map(|&pid| (pid, adt)).collect();
+        let bounded = AdtBoundedRegion::new(adt, region);
+        let (mut res, retry_large) = self.run_portal_query_pass(
+            whpa, endpoint, &targets, is_entry, cost, region, &bounded, None, pool_size,
+        )?;
         // Retry portals that exhausted small_pool inside this single ADT (still bounded to `adt` by
         // `AdtBoundedRegion` so warm-cache queries never spill across neighbors).
         if !retry_large.is_empty() && pool_size < self.large_pool {
-            let more = self.query_endpoint_portals(
+            let (more, _) = self.run_portal_query_pass(
+                whpa,
                 endpoint,
-                adt,
                 &retry_large,
                 is_entry,
                 cost,
                 region,
+                &bounded,
+                None,
                 self.large_pool,
             )?;
-            links.extend(more);
+            res.saw_need_adts |= more.saw_need_adts;
+            res.saw_out_of_nodes |= more.saw_out_of_nodes;
+            res.links.extend(more.links);
         }
-        Ok(links)
+        Ok(res)
+    }
+
+    /// Collects the baked 3x3 ADT neighborhood around `center` and returns `(neighborhood, missing)`.
+    fn collect_endpoint_neighborhood(&self, center: AdtKey) -> (Vec<AdtKey>, Vec<AdtKey>) {
+        let bounds = center.bounds();
+        let expanded = BakeBox {
+            min_x: bounds.min_x - 10.0,
+            min_y: bounds.min_y - 10.0,
+            max_x: bounds.max_x + 10.0,
+            max_y: bounds.max_y + 10.0,
+        };
+        let world = self.slot.read_world();
+        let nb = world.adts_in_box(&expanded);
+        let missing: Vec<AdtKey> = nb
+            .iter()
+            .copied()
+            .filter(|&adt| !world.is_resident(adt) && !self.slot.is_unloadable(adt))
+            .collect();
+        (nb, missing)
+    }
+
+    /// Queries outer boundary portals of a 3x3 ADT neighborhood bounded by [`CorridorAdtRegion`].
+    /// Used only when single-ADT portal lookup yields zero links or fails to connect in `WHPA`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "bounded 3x3 neighborhood portal query runner mirroring query_endpoint_portals"
+    )]
+    fn query_neighborhood_portals(
+        &self,
+        endpoint: &Snap,
+        neighborhood: &[AdtKey],
+        is_entry: bool,
+        cost: &CostProfile,
+        region: Option<&dyn RegionRule>,
+        pool_size: usize,
+        portal_filter: Option<&[(u32, AdtKey)]>,
+    ) -> Result<PortalQueryResult, OracleError> {
+        self.check_deadline()?;
+        let Some(whpa) = self.slot.whpa() else {
+            return Ok(PortalQueryResult {
+                links: Vec::new(),
+                saw_need_adts: false,
+                saw_out_of_nodes: false,
+                had_targets: false,
+            });
+        };
+        let owned_portals: Vec<(u32, AdtKey)>;
+        let targets: &[(u32, AdtKey)] = if let Some(filter) = portal_filter {
+            filter
+        } else {
+            owned_portals = neighborhood_outer_portals(whpa, neighborhood, endpoint.island);
+            &owned_portals
+        };
+        if targets.is_empty() {
+            return Ok(PortalQueryResult {
+                links: Vec::new(),
+                saw_need_adts: false,
+                saw_out_of_nodes: false,
+                had_targets: false,
+            });
+        }
+        let bounded = CorridorAdtRegion::new(neighborhood, region);
+        let (mut res, retry_large) = self.run_portal_query_pass(
+            whpa,
+            endpoint,
+            targets,
+            is_entry,
+            cost,
+            region,
+            &bounded,
+            Some(neighborhood),
+            pool_size,
+        )?;
+        if !retry_large.is_empty() && pool_size < self.large_pool {
+            let (more, _) = self.run_portal_query_pass(
+                whpa,
+                endpoint,
+                &retry_large,
+                is_entry,
+                cost,
+                region,
+                &bounded,
+                Some(neighborhood),
+                self.large_pool,
+            )?;
+            res.saw_need_adts |= more.saw_need_adts;
+            res.saw_out_of_nodes |= more.saw_out_of_nodes;
+            res.links.extend(more.links);
+        }
+        Ok(res)
+    }
+
+    /// Expands whichever of `from_adts`/`to_adts` still needs 3x3 neighborhood portal lookup.
+    /// Reports whether the expanded neighborhoods overlap and whether either endpoint is now
+    /// exhaustively proven sealed inside its 3x3 box.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "expands both endpoint ADT neighborhoods together while tracking overlap, sealed status and tiles_missing"
+    )]
+    fn expand_endpoints_neighborhood(
+        &self,
+        from_adt: AdtKey,
+        to_adt: AdtKey,
+        from_snap: &Snap,
+        to_snap: &Snap,
+        expand_from: bool,
+        expand_to: bool,
+        cost: &CostProfile,
+        region: Option<&dyn RegionRule>,
+        from_adts: &mut Vec<AdtKey>,
+        to_adts: &mut Vec<AdtKey>,
+        entries: &mut Vec<EndpointPortalLink>,
+        exits: &mut Vec<EndpointPortalLink>,
+        tiles_missing: &mut bool,
+    ) -> Result<NeighborhoodExpandOutcome, OracleError> {
+        let (cand_from, miss_from) = if expand_from {
+            self.collect_endpoint_neighborhood(from_adt)
+        } else {
+            (from_adts.clone(), Vec::new())
+        };
+        let (cand_to, miss_to) = if expand_to {
+            self.collect_endpoint_neighborhood(to_adt)
+        } else {
+            (to_adts.clone(), Vec::new())
+        };
+        if cand_from.iter().any(|a| cand_to.contains(a)) {
+            return Ok(NeighborhoodExpandOutcome {
+                overlapped: true,
+                from_proven_empty: false,
+                to_proven_empty: false,
+            });
+        }
+        let mut missing = miss_from;
+        for adt in miss_to {
+            if !missing.contains(&adt) {
+                missing.push(adt);
+            }
+        }
+        let mut nb_tiles_missing = false;
+        if !missing.is_empty() {
+            match self.load_adts(&missing, false) {
+                Ok(batch) => {
+                    nb_tiles_missing = batch.tiles_missing;
+                    *tiles_missing |= batch.tiles_missing;
+                }
+                Err(OracleError::DeadlinePassed) => return Err(OracleError::DeadlinePassed),
+                Err(_) => {
+                    nb_tiles_missing = true;
+                    *tiles_missing = true;
+                }
+            }
+        }
+        let mut from_proven_empty = false;
+        let mut to_proven_empty = false;
+        if expand_from {
+            let _ = self.pin_resident(&cand_from);
+            let res = self.query_neighborhood_portals(
+                from_snap,
+                &cand_from,
+                true,
+                cost,
+                region,
+                self.small_pool,
+                None,
+            )?;
+            from_proven_empty = res.links.is_empty()
+                && res.had_targets
+                && !res.saw_need_adts
+                && !res.saw_out_of_nodes
+                && !nb_tiles_missing;
+            *entries = res.links;
+            *from_adts = cand_from;
+        }
+        if expand_to {
+            let _ = self.pin_resident(&cand_to);
+            let res = self.query_neighborhood_portals(
+                to_snap,
+                &cand_to,
+                false,
+                cost,
+                region,
+                self.small_pool,
+                None,
+            )?;
+            to_proven_empty = res.links.is_empty()
+                && res.had_targets
+                && !res.saw_need_adts
+                && !res.saw_out_of_nodes
+                && !nb_tiles_missing;
+            *exits = res.links;
+            *to_adts = cand_to;
+        }
+        Ok(NeighborhoodExpandOutcome {
+            overlapped: false,
+            from_proven_empty,
+            to_proven_empty,
+        })
+    }
+
+    /// Runs one `WhpaGraph::search` pass over `entries` and `exits`, incrementing `whpa_searches`.
+    fn run_whpa_search(
+        &self,
+        entries: &[EndpointPortalLink],
+        exits: &[EndpointPortalLink],
+        goal: WorldPoint,
+        cost: &CostProfile,
+        area_rule: Option<&dyn WhpaAreaRule>,
+    ) -> Option<navmesh::WhpaPath> {
+        let whpa = self.slot.whpa()?;
+        let entry_links: Vec<PortalLink> = entries
+            .iter()
+            .map(|e| PortalLink {
+                portal_id: e.portal_id,
+                cost: e.cost,
+            })
+            .collect();
+        let exit_links: Vec<PortalLink> = exits
+            .iter()
+            .map(|e| PortalLink {
+                portal_id: e.portal_id,
+                cost: e.cost,
+            })
+            .collect();
+        {
+            let mut scope = self.scope.borrow_mut();
+            scope.stats.whpa_searches = scope.stats.whpa_searches.saturating_add(1);
+        }
+        whpa.search(&entry_links, &exit_links, goal, cost, area_rule)
     }
 
     /// Attempts to answer a long walk (`distance_2d > WHPA_DISTANCE_YD`) via the baked `WHPA` v1
-    /// graph without loading any intermediate corridor tiles. Returns `Ok(None)` when the caller
-    /// should fall back to flat Detour.
+    /// graph without loading any intermediate corridor tiles. When single-ADT portal lookup yields
+    /// no links (or `whpa.search` finds no path), expands the endpoint lookup to the local 3x3 ADT
+    /// neighborhood before falling back to flat Detour. Returns `Ok(None)` when the caller should
+    /// fall back to flat Detour.
     #[allow(
         clippy::too_many_lines,
-        reason = "cohesive WHPA macro walk pipeline: endpoint snaps, single-ADT portals, HPA* search and coarse edge assembly"
+        reason = "cohesive WHPA macro walk pipeline: endpoint snaps, single-ADT/3x3 portals, HPA* search and coarse edge assembly"
     )]
     fn try_walk_whpa(
         &mut self,
@@ -1202,11 +1588,16 @@ impl<'a> NavMeshOracle<'a> {
                 return Ok(None);
             };
             let world = self.slot.read_world();
-            let Some(f_adt) = pick_portal_adt(whpa, &world, from_snap.point, from_snap.island)
-            else {
-                return Ok(None);
-            };
-            let Some(t_adt) = pick_portal_adt(whpa, &world, to_snap.point, to_snap.island) else {
+            let f_adt =
+                pick_portal_adt(whpa, &world, from_snap.point, from_snap.island).or_else(|| {
+                    AdtKey::containing(f64::from(from_snap.point.x), f64::from(from_snap.point.y))
+                        .ok()
+                });
+            let t_adt =
+                pick_portal_adt(whpa, &world, to_snap.point, to_snap.island).or_else(|| {
+                    AdtKey::containing(f64::from(to_snap.point.x), f64::from(to_snap.point.y)).ok()
+                });
+            let (Some(f_adt), Some(t_adt)) = (f_adt, t_adt) else {
                 return Ok(None);
             };
             let mut missing = Vec::new();
@@ -1227,70 +1618,172 @@ impl<'a> NavMeshOracle<'a> {
         // Pin endpoint ADTs transiently during portal queries so neither evicts the other.
         let _ = self.pin_resident(&[from_adt, to_adt]);
 
-        let entries = self.endpoint_portal_links(
-            from,
-            &from_snap,
-            from_adt,
-            true,
-            cost,
-            region,
-            region_kind,
-        )?;
-        let exits =
-            self.endpoint_portal_links(to, &to_snap, to_adt, false, cost, region, region_kind)?;
+        let mut from_adts = vec![from_adt];
+        let mut to_adts = vec![to_adt];
+        // Probe both endpoint caches before executing any fresh Detour portal query so a known
+        // sealed destination/origin short-circuits without scanning the opposite endpoint's ADT.
+        let (from_scope_key, from_slot_key) =
+            self.endpoint_cache_keys(from, &from_snap, from_adt, true, cost, region, region_kind);
+        let (to_scope_key, to_slot_key) =
+            self.endpoint_cache_keys(to, &to_snap, to_adt, false, cost, region, region_kind);
+        let from_hit = self.lookup_cached_links(from_scope_key, from_slot_key, true);
+        let to_hit = self.lookup_cached_links(to_scope_key, to_slot_key, false);
+        if from_hit.as_ref().is_some_and(|h| h.cache_hit_empty)
+            || to_hit.as_ref().is_some_and(|h| h.cache_hit_empty)
+        {
+            let disjoint_3x3 =
+                from_adt.ax.abs_diff(to_adt.ax) > 2 || from_adt.ay.abs_diff(to_adt.ay) > 2;
+            return if disjoint_3x3 {
+                Ok(Some(WalkOutcome::Absent {
+                    closest: Some(from_snap.point),
+                }))
+            } else {
+                Ok(None)
+            };
+        }
+        let from_res = match from_hit {
+            Some(hit) => hit,
+            None => self.endpoint_portal_links(
+                from,
+                &from_snap,
+                from_adt,
+                true,
+                cost,
+                region,
+                region_kind,
+            )?,
+        };
+        let to_res = match to_hit {
+            Some(hit) => hit,
+            None => {
+                self.endpoint_portal_links(to, &to_snap, to_adt, false, cost, region, region_kind)?
+            }
+        };
+
+        let mut entries = from_res.links.clone();
+        let mut exits = to_res.links.clone();
+
+        // In Blocked mode, empty single-ADT portal links (when the endpoint ADT is in WHPA) mean
+        // danger seals the endpoint; return Absent without loading neighborhood ADTs.
+        if region_kind == WhpaRegionKind::Blocked && (entries.is_empty() || exits.is_empty()) {
+            return Ok(Some(WalkOutcome::Absent {
+                closest: Some(from_snap.point),
+            }));
+        }
+
+        // Expand any endpoint with zero single-ADT links to its local 3x3 ADT neighborhood.
+        let mut expanded_from = false;
+        let mut expanded_to = false;
         if entries.is_empty() || exits.is_empty() {
-            if region_kind == WhpaRegionKind::Blocked {
+            let need_from = entries.is_empty();
+            let need_to = exits.is_empty();
+            let expand = self.expand_endpoints_neighborhood(
+                from_adt,
+                to_adt,
+                &from_snap,
+                &to_snap,
+                need_from,
+                need_to,
+                cost,
+                region,
+                &mut from_adts,
+                &mut to_adts,
+                &mut entries,
+                &mut exits,
+                &mut tiles_missing,
+            )?;
+            if expand.overlapped {
+                return Ok(None);
+            }
+            if expand.from_proven_empty {
+                self.store_empty_endpoint(&from_res, true);
+            }
+            if expand.to_proven_empty {
+                self.store_empty_endpoint(&to_res, false);
+            }
+            if expand.from_proven_empty || expand.to_proven_empty {
                 return Ok(Some(WalkOutcome::Absent {
                     closest: Some(from_snap.point),
                 }));
             }
+            expanded_from = need_from;
+            expanded_to = need_to;
+        }
+
+        if entries.is_empty() || exits.is_empty() {
             return Ok(None);
         }
 
-        let entry_links: Vec<PortalLink> = entries
-            .iter()
-            .map(|e| PortalLink {
-                portal_id: e.portal_id,
-                cost: e.cost,
-            })
-            .collect();
-        let exit_links: Vec<PortalLink> = exits
-            .iter()
-            .map(|e| PortalLink {
-                portal_id: e.portal_id,
-                cost: e.cost,
-            })
-            .collect();
-
         let adapter = region.map(RegionAreaAdapter);
         let area_rule: Option<&dyn WhpaAreaRule> = adapter.as_ref().map(|a| a as &dyn WhpaAreaRule);
+        let mut whpa_path = self.run_whpa_search(&entries, &exits, to_snap.point, cost, area_rule);
+
+        // In Blocked mode, WHPA already covers every unblocked portal corridor; return Absent
+        // immediately rather than loading 3x3 neighborhood ADTs.
+        if whpa_path.is_none() && region_kind == WhpaRegionKind::Blocked {
+            return Ok(Some(WalkOutcome::Absent {
+                closest: Some(from_snap.point),
+            }));
+        }
+
+        // If single-ADT portals were disconnected inside WHPA, expand unexpanded endpoint(s) once
+        // to the local 3x3 ADT neighborhood and retry WHPA before falling back to flat Detour.
+        if whpa_path.is_none() && (!expanded_from || !expanded_to) {
+            let expand = self.expand_endpoints_neighborhood(
+                from_adt,
+                to_adt,
+                &from_snap,
+                &to_snap,
+                !expanded_from,
+                !expanded_to,
+                cost,
+                region,
+                &mut from_adts,
+                &mut to_adts,
+                &mut entries,
+                &mut exits,
+                &mut tiles_missing,
+            )?;
+            if expand.overlapped {
+                return Ok(None);
+            }
+            if expand.from_proven_empty {
+                self.store_empty_endpoint(&from_res, true);
+            }
+            if expand.to_proven_empty {
+                self.store_empty_endpoint(&to_res, false);
+            }
+            if expand.from_proven_empty || expand.to_proven_empty {
+                return Ok(Some(WalkOutcome::Absent {
+                    closest: Some(from_snap.point),
+                }));
+            }
+            if !entries.is_empty() && !exits.is_empty() {
+                whpa_path = self.run_whpa_search(&entries, &exits, to_snap.point, cost, area_rule);
+            }
+        }
+
+        let Some(whpa_path) = whpa_path else {
+            return if region_kind == WhpaRegionKind::Blocked {
+                Ok(Some(WalkOutcome::Absent {
+                    closest: Some(from_snap.point),
+                }))
+            } else {
+                Ok(None)
+            };
+        };
 
         let search_result = {
             let Some(whpa) = self.slot.whpa() else {
                 return Ok(None);
-            };
-            {
-                let mut scope = self.scope.borrow_mut();
-                scope.stats.whpa_searches = scope.stats.whpa_searches.saturating_add(1);
-            }
-            let Some(whpa_path) =
-                whpa.search(&entry_links, &exit_links, to_snap.point, cost, area_rule)
-            else {
-                return if region_kind == WhpaRegionKind::Blocked {
-                    Ok(Some(WalkOutcome::Absent {
-                        closest: Some(from_snap.point),
-                    }))
-                } else {
-                    Ok(None)
-                };
             };
             build_coarse_whpa_result(
                 whpa,
                 &whpa_path,
                 &from_snap,
                 &to_snap,
-                from_adt,
-                to_adt,
+                &from_adts,
+                &to_adts,
                 &entries,
                 &exits,
                 cost,
@@ -1654,9 +2147,38 @@ fn push_unique_adt(list: &mut Vec<AdtKey>, adt: AdtKey) {
     }
 }
 
+/// Collects outer boundary portals (and cross-ADT links) of `neighborhood` on `island`, paired
+/// with an owning ADT inside `neighborhood`.
+fn neighborhood_outer_portals(
+    whpa: &WhpaGraph,
+    neighborhood: &[AdtKey],
+    island: u32,
+) -> Vec<(u32, AdtKey)> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for &adt in neighborhood {
+        for &pid in whpa.adt_portals(adt) {
+            let Some(portal) = whpa.portal(pid) else {
+                continue;
+            };
+            if portal.island != island {
+                continue;
+            }
+            let is_cross_link = portal.adt_a == portal.adt_b;
+            let leaves_neighborhood =
+                !neighborhood.contains(&portal.adt_a) || !neighborhood.contains(&portal.adt_b);
+            if (is_cross_link || leaves_neighborhood) && seen.insert(pid) {
+                out.push((pid, adt));
+            }
+        }
+    }
+    out
+}
+
 /// Builds the coarse [`WalkEdge`] and deferred [`WhpaCorridorPlan`] from a [`navmesh::WhpaPath`].
 #[allow(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "pure builder assembling coarse walk edge and corridor plan from a WHPA path"
 )]
 fn build_coarse_whpa_result(
@@ -1664,8 +2186,8 @@ fn build_coarse_whpa_result(
     whpa_path: &navmesh::WhpaPath,
     from_snap: &Snap,
     to_snap: &Snap,
-    from_adt: AdtKey,
-    to_adt: AdtKey,
+    from_adts: &[AdtKey],
+    to_adts: &[AdtKey],
     entries: &[EndpointPortalLink],
     exits: &[EndpointPortalLink],
     cost: &CostProfile,
@@ -1673,6 +2195,8 @@ fn build_coarse_whpa_result(
     region_kind: WhpaRegionKind,
     tiles_missing: bool,
 ) -> Option<(WalkEdge, WhpaCorridorPlan)> {
+    let from_adt = *from_adts.first()?;
+    let to_adt = *to_adts.first()?;
     let first_step = whpa_path.steps.first()?;
     let last_step = whpa_path.steps.last()?;
     let chosen_entry = entries
@@ -1709,16 +2233,27 @@ fn build_coarse_whpa_result(
         is_endpoint: true,
     });
 
-    let mut corridor_adts = Vec::with_capacity(whpa_path.corridor_adts.len() + 2);
-    corridor_adts.push(from_adt);
+    let mut corridor_adts =
+        Vec::with_capacity(whpa_path.corridor_adts.len() + from_adts.len() + to_adts.len());
+    for &adt in from_adts {
+        push_unique_adt(&mut corridor_adts, adt);
+    }
     for &adt in &whpa_path.corridor_adts {
         push_unique_adt(&mut corridor_adts, adt);
     }
-    push_unique_adt(&mut corridor_adts, to_adt);
+    for &adt in to_adts {
+        push_unique_adt(&mut corridor_adts, adt);
+    }
 
     for step in &whpa_path.steps {
         let portal = whpa.portal(step.portal_id)?;
-        let enter_adt = step.via_adt.unwrap_or(from_adt);
+        let enter_adt = step.via_adt.unwrap_or_else(|| {
+            from_adts
+                .iter()
+                .copied()
+                .find(|&a| a == portal.adt_a || a == portal.adt_b)
+                .unwrap_or(from_adt)
+        });
         let portal_adt = portal_owner_adt(enter_adt, portal);
         push_unique_adt(&mut corridor_adts, portal_adt);
         if corners

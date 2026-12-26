@@ -21,7 +21,9 @@ use router::danger::MaskCache;
 use router::edgecache::EdgeCache;
 use router::model::{LegMode, ResolvedOptions, ResolvedProfile, VariantKind};
 use router::oracle::{Corner, SnapResult, WalkEdge, WalkOutcome};
-use router::plan::{PlanInputs, SNAP_RADIUS_YD, STUB_MIN_YD, plan_request};
+use router::plan::{
+    PlanInputs, SNAP_RADIUS_YD, STUB_MIN_YD, plan_request, plan_request_with_stats,
+};
 use router::terminals::TerminalTable;
 use serde_json::Value;
 use support::json::json_eq_f64;
@@ -1149,4 +1151,440 @@ fn paid_flight_fastest_still_runs_cheapest_and_ground_only() {
     assert_eq!(cheapest.summary.fare_copper, 0);
     assert!(cheapest.same_as.is_none());
     assert_eq!(ground.same_as, Some(VariantKind::Cheapest));
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "integration test covering z=None roof-snap recovery and alternative metadata"
+)]
+fn z_none_roof_snap_recovers_using_alternative_floor() {
+    let data = RouteDataBuilder::new().with_grid(MAP_A).build();
+    let mut req = base_request(vec![
+        StopInput {
+            map_id: MAP_A,
+            x: 100.0,
+            y: 200.0,
+            z: None,
+        },
+        StopInput {
+            map_id: MAP_A,
+            x: 200.0,
+            y: 200.0,
+            z: Some(0.0),
+        },
+    ]);
+    req.options = Some(RouteOptions {
+        variants: Some(vec![VariantKind::Fastest, VariantKind::GroundOnly]),
+        avoid_steep: Some(false),
+        use_hearthstone: Some(false),
+        densify_yd: Some(0.0),
+    });
+
+    let profile = ResolvedProfile::from_request(&req);
+    let options = ResolvedOptions::from_request(&req);
+    let cost =
+        CostModel::new(&profile, &options, &data.snapshot().constants, &[]).expect("cost model");
+
+    let roof = WorldPoint {
+        x: 101.0,
+        y: 200.0,
+        z: 60.0,
+    };
+    let floor = WorldPoint {
+        x: 100.0,
+        y: 200.0,
+        z: -50.0,
+    };
+    let dest = WorldPoint {
+        x: 200.0,
+        y: 200.0,
+        z: 0.0,
+    };
+
+    let mut oracle = FakeOracle::new(MAP_A);
+    // Initial z=None snap lands on the isolated roof dome with the lower walkable floor as alternative.
+    oracle.set_snap_override(
+        100.0,
+        200.0,
+        SnapResult::Snapped {
+            at: snapped(MAP_A, roof.x, roof.y, roof.z, 300),
+            moved_yd: 1.0,
+            level_guessed: true,
+            alternatives: vec![floor],
+            tiles_missing: false,
+        },
+    );
+    // Roof handle 300 is unreachable from dest 100; floor handle 301 is reachable.
+    oracle.set_snap_z_override(
+        100.0,
+        200.0,
+        -50.0,
+        SnapResult::Snapped {
+            at: snapped(MAP_A, floor.x, floor.y, floor.z, 301),
+            moved_yd: 0.0,
+            level_guessed: false,
+            alternatives: Vec::new(),
+            tiles_missing: false,
+        },
+    );
+    oracle.set_walk(
+        300,
+        100,
+        WalkOutcome::Absent {
+            closest: Some(roof),
+        },
+    );
+    oracle.set_walk(
+        301,
+        100,
+        WalkOutcome::Found(walk_edge_exact(&[floor, dest], &cost)),
+    );
+
+    let mut oracles = FakeOracleSet::default();
+    oracles.insert(oracle);
+
+    let clock = ManualClock::new(0);
+    let edge_cache = EdgeCache::new();
+    let masks = MaskCache::new();
+    let terminals = BTreeMap::new();
+    let nav_gens = default_nav_gens();
+    let excluded_elevators = BTreeSet::new();
+    let inputs = PlanInputs {
+        route: &data,
+        terminals: &terminals,
+        usable_links: &[],
+        nav_generations: &nav_gens,
+        maps_with_excluded_elevators: &excluded_elevators,
+        edge_cache: &edge_cache,
+        masks: &masks,
+        clock: &clock,
+        deadline: Deadline::after(&clock, 5_000),
+    };
+
+    let (resp, _) = plan_request(&inputs, &req, &mut oracles).expect("roof snap must recover");
+    assert!((resp.stops[0].snapped.z - (-50.0)).abs() < 1e-6);
+    assert!(resp.stops[0].level_guessed);
+    assert!(resp.stops[0].stub.is_none());
+    assert!(resp.stops[0].moved_yd.abs() < 1e-6);
+    assert_eq!(resp.stops[0].alternatives.len(), 1);
+    assert!((resp.stops[0].alternatives[0].z - 60.0).abs() < 1e-6);
+    assert!(resp.variants.iter().any(|v| v.kind == VariantKind::Fastest));
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    reason = "integration test using small synthetic grid coordinates to exercise displayed-precision safer demotion"
+)]
+fn safer_with_equal_materialized_danger_is_demoted_to_no_safer_route() {
+    let data = synthetic_grid_data();
+    let (hx, hy) = cell_center(0, 4);
+    let mut req = base_request(vec![
+        StopInput {
+            map_id: MAP_A,
+            x: hx,
+            y: hy,
+            z: Some(0.0),
+        },
+        StopInput {
+            map_id: MAP_A,
+            x: hx + 100.0,
+            y: hy,
+            z: Some(0.0),
+        },
+    ]);
+    req.options = Some(RouteOptions {
+        variants: Some(vec![
+            VariantKind::Fastest,
+            VariantKind::Safer,
+            VariantKind::Cheapest,
+            VariantKind::GroundOnly,
+        ]),
+        avoid_steep: Some(false),
+        use_hearthstone: Some(false),
+        densify_yd: Some(0.0),
+    });
+
+    let profile = ResolvedProfile::from_request(&req);
+    let options = ResolvedOptions::from_request(&req);
+    let cost =
+        CostModel::new(&profile, &options, &data.snapshot().constants, &[]).expect("cost model");
+
+    let start = WorldPoint {
+        x: hx as f32,
+        y: hy as f32,
+        z: 0.0,
+    };
+    let mid_fast = WorldPoint {
+        x: (hx + 50.0) as f32,
+        y: hy as f32,
+        z: 0.0,
+    };
+    let mid_safe = WorldPoint {
+        x: (hx + 50.0) as f32,
+        y: (hy + 0.01) as f32,
+        z: 0.0,
+    };
+    let end = WorldPoint {
+        x: (hx + 100.0) as f32,
+        y: hy as f32,
+        z: 0.0,
+    };
+
+    let mut oracle = FakeOracle::new(MAP_A);
+    // Fastest edge has raw danger ~14.29 s (rounds to 14.3 s); safer edge has raw danger ~14.26 s
+    // (passes select_variants strict check, then rounds to 14.3 s after materialization so
+    // demote_equal_danger_safer removes safer with no_safer_route).
+    let mut fast_edge = walk_edge_exact(&[start, mid_fast, end], &cost);
+    fast_edge.duration_s = 14.29;
+    let mut safe_edge = walk_edge_exact(&[start, mid_safe, end], &cost);
+    safe_edge.duration_s = 14.26;
+    oracle.set_walk(100, 101, WalkOutcome::Found(fast_edge));
+    oracle.set_walk_script(
+        100,
+        101,
+        RegionTag::Blocked,
+        WalkScript::Outcome(WalkOutcome::Found(safe_edge)),
+    );
+
+    let mut oracles = FakeOracleSet::default();
+    oracles.insert(oracle);
+
+    let clock = ManualClock::new(0);
+    let edge_cache = EdgeCache::new();
+    let masks = MaskCache::new();
+    let terminals = BTreeMap::new();
+    let nav_gens = default_nav_gens();
+    let excluded_elevators = BTreeSet::new();
+    let inputs = PlanInputs {
+        route: &data,
+        terminals: &terminals,
+        usable_links: &[],
+        nav_generations: &nav_gens,
+        maps_with_excluded_elevators: &excluded_elevators,
+        edge_cache: &edge_cache,
+        masks: &masks,
+        clock: &clock,
+        deadline: Deadline::after(&clock, 5_000),
+    };
+
+    let (resp, _) = plan_request(&inputs, &req, &mut oracles).expect("plan_request");
+    assert!(
+        resp.variants.iter().all(|v| v.kind != VariantKind::Safer),
+        "safer with equal materialized danger must be removed: {:?}",
+        resp.variants
+    );
+    assert!(
+        resp.unavailable
+            .iter()
+            .any(|u| u.kind == VariantKind::Safer && u.code == UnavailableCode::NoSaferRoute),
+        "expected safer:no_safer_route, got {:?}",
+        resp.unavailable
+    );
+    assert!(
+        resp.variants
+            .iter()
+            .all(|v| v.same_as != Some(VariantKind::Safer)),
+        "no remaining variant may reference removed safer: {:?}",
+        resp.variants
+    );
+}
+
+#[test]
+fn plan_request_with_stats_preserves_telemetry_on_unreachable_error() {
+    let data = RouteDataBuilder::new().with_grid(MAP_A).build();
+    let req = base_request(vec![
+        StopInput {
+            map_id: MAP_A,
+            x: 0.0,
+            y: 0.0,
+            z: Some(0.0),
+        },
+        StopInput {
+            map_id: MAP_A,
+            x: 100.0,
+            y: 0.0,
+            z: Some(0.0),
+        },
+    ]);
+    let clock = ManualClock::new(100);
+    let mut oracle = FakeOracle::new(MAP_A);
+    oracle.set_clock_step_ms(clock.clone(), 3);
+    oracle.set_walk(100, 101, WalkOutcome::Absent { closest: None });
+    let mut oracles = FakeOracleSet::default();
+    oracles.insert(oracle);
+    let edge_cache = EdgeCache::new();
+    let masks = MaskCache::new();
+    let terminals = BTreeMap::new();
+    let nav_gens = default_nav_gens();
+    let excluded_elevators = BTreeSet::new();
+    let inputs = PlanInputs {
+        route: &data,
+        terminals: &terminals,
+        usable_links: &[],
+        nav_generations: &nav_gens,
+        maps_with_excluded_elevators: &excluded_elevators,
+        edge_cache: &edge_cache,
+        masks: &masks,
+        clock: &clock,
+        deadline: Deadline::after(&clock, 5_000),
+    };
+
+    let boxed = plan_request_with_stats(&inputs, &req, &mut oracles)
+        .expect_err("unreachable route must return Err");
+    let (err, stats) = *boxed;
+    assert_eq!(err.status, 422);
+    assert_eq!(stats.edge_evals, 1);
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "integration test covering dual-stop z=None recovery and unrecoverable error fallback"
+)]
+fn z_none_pair_recovery_tries_both_endpoints_and_keeps_error_when_all_fail() {
+    let data = RouteDataBuilder::new().with_grid(MAP_A).build();
+    let mut req = base_request(vec![
+        StopInput {
+            map_id: MAP_A,
+            x: 100.0,
+            y: 200.0,
+            z: None,
+        },
+        StopInput {
+            map_id: MAP_A,
+            x: 200.0,
+            y: 200.0,
+            z: None,
+        },
+    ]);
+    req.options = Some(RouteOptions {
+        variants: Some(vec![VariantKind::Fastest]),
+        avoid_steep: Some(false),
+        use_hearthstone: Some(false),
+        densify_yd: Some(0.0),
+    });
+
+    let profile = ResolvedProfile::from_request(&req);
+    let options = ResolvedOptions::from_request(&req);
+    let cost =
+        CostModel::new(&profile, &options, &data.snapshot().constants, &[]).expect("cost model");
+
+    let a_hi = WorldPoint {
+        x: 100.0,
+        y: 200.0,
+        z: 60.0,
+    };
+    let a_lo = WorldPoint {
+        x: 100.0,
+        y: 200.0,
+        z: -50.0,
+    };
+    let b_hi = WorldPoint {
+        x: 200.0,
+        y: 200.0,
+        z: 60.0,
+    };
+    let b_lo = WorldPoint {
+        x: 200.0,
+        y: 200.0,
+        z: -50.0,
+    };
+
+    let make_oracle = |connect_pair: bool| {
+        let mut oracle = FakeOracle::new(MAP_A);
+        oracle.set_snap_override(
+            100.0,
+            200.0,
+            SnapResult::Snapped {
+                at: snapped(MAP_A, a_hi.x, a_hi.y, a_hi.z, 400),
+                moved_yd: 0.0,
+                level_guessed: true,
+                alternatives: vec![a_lo],
+                tiles_missing: false,
+            },
+        );
+        oracle.set_snap_z_override(
+            100.0,
+            200.0,
+            -50.0,
+            SnapResult::Snapped {
+                at: snapped(MAP_A, a_lo.x, a_lo.y, a_lo.z, 401),
+                moved_yd: 0.0,
+                level_guessed: false,
+                alternatives: Vec::new(),
+                tiles_missing: true,
+            },
+        );
+        oracle.set_snap_override(
+            200.0,
+            200.0,
+            SnapResult::Snapped {
+                at: snapped(MAP_A, b_hi.x, b_hi.y, b_hi.z, 410),
+                moved_yd: 0.0,
+                level_guessed: true,
+                alternatives: vec![b_lo],
+                tiles_missing: false,
+            },
+        );
+        oracle.set_snap_z_override(
+            200.0,
+            200.0,
+            -50.0,
+            SnapResult::Snapped {
+                at: snapped(MAP_A, b_lo.x, b_lo.y, b_lo.z, 411),
+                moved_yd: 0.0,
+                level_guessed: false,
+                alternatives: Vec::new(),
+                tiles_missing: false,
+            },
+        );
+        if connect_pair {
+            oracle.set_walk(
+                401,
+                411,
+                WalkOutcome::Found(walk_edge_exact(&[a_lo, b_lo], &cost)),
+            );
+        }
+        oracle
+    };
+
+    let clock = ManualClock::new(0);
+    let edge_cache = EdgeCache::new();
+    let masks = MaskCache::new();
+    let terminals = BTreeMap::new();
+    let nav_gens = default_nav_gens();
+    let excluded_elevators = BTreeSet::new();
+    let inputs = PlanInputs {
+        route: &data,
+        terminals: &terminals,
+        usable_links: &[],
+        nav_generations: &nav_gens,
+        maps_with_excluded_elevators: &excluded_elevators,
+        edge_cache: &edge_cache,
+        masks: &masks,
+        clock: &clock,
+        deadline: Deadline::after(&clock, 5_000),
+    };
+
+    let mut oracles_ok = FakeOracleSet::default();
+    oracles_ok.insert(make_oracle(true));
+    let (resp, _) = plan_request(&inputs, &req, &mut oracles_ok).expect("pair recovery succeeds");
+    assert!((resp.stops[0].snapped.z - (-50.0)).abs() < 1e-6);
+    assert!((resp.stops[1].snapped.z - (-50.0)).abs() < 1e-6);
+    assert!(
+        resp.warnings
+            .iter()
+            .any(|w| w.code == WarningCode::TilesMissing && w.map_id == Some(MAP_A))
+    );
+
+    let mut oracles_fail = FakeOracleSet::default();
+    oracles_fail.insert(make_oracle(false));
+    let boxed = plan_request_with_stats(&inputs, &req, &mut oracles_fail)
+        .expect_err("all pairs unreachable must return 422");
+    let (err, stats) = *boxed;
+    assert_eq!(err.status, 422);
+    assert!(stats.edge_evals >= 4);
 }

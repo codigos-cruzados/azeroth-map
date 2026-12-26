@@ -626,6 +626,7 @@ pub struct FakeOracle {
     pub map_id: u32,
     pub next_handle: u64,
     pub snap_overrides: Vec<((i64, i64), SnapResult)>,
+    pub snap_z_overrides: Vec<((i64, i64, i64), SnapResult)>,
     pub walks: HashMap<(u64, u64, RegionTag), WalkScript>,
     pub default_walk: WalkScript,
     pub walk_calls: u32,
@@ -643,6 +644,7 @@ impl FakeOracle {
             map_id,
             next_handle: 100,
             snap_overrides: Vec::new(),
+            snap_z_overrides: Vec::new(),
             walks: HashMap::new(),
             default_walk: WalkScript::Outcome(WalkOutcome::Absent { closest: None }),
             walk_calls: 0,
@@ -682,6 +684,16 @@ impl FakeOracle {
         self.snap_overrides.push((key, result));
     }
 
+    /// Overrides the snap result returned near `(x, y)` when `input.z` rounds to `z`.
+    pub fn set_snap_z_override(&mut self, x: f64, y: f64, z: f32, result: SnapResult) {
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "test coordinates are small finite integers"
+        )]
+        let key = (x.round() as i64, y.round() as i64, z.round() as i64);
+        self.snap_z_overrides.push((key, result));
+    }
+
     /// Advances `clock` by `step_ms` on every `walk` call.
     pub fn set_clock_step_ms(&mut self, clock: ManualClock, step_ms: u64) {
         self.clock_step = Some((clock, step_ms));
@@ -695,6 +707,18 @@ impl NavOracle for FakeOracle {
             reason = "test coordinates are small finite integers"
         )]
         let key = (input.x.round() as i64, input.y.round() as i64);
+        if let Some(z) = input.z {
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "test coordinates are small finite integers"
+            )]
+            let z_key = (key.0, key.1, z.round() as i64);
+            for (override_key, result) in &self.snap_z_overrides {
+                if *override_key == z_key {
+                    return Ok(result.clone());
+                }
+            }
+        }
         for (override_key, result) in &self.snap_overrides {
             if *override_key == key {
                 return Ok(result.clone());
