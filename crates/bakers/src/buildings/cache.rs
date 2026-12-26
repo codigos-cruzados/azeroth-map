@@ -130,3 +130,35 @@ impl<K: Hash + Eq + Clone, V> ByteCache<K, V> {
         self.used_bytes
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_cache_evicts_lru_keeps_newest_and_updates_in_place() {
+        let mut cache = ByteCache::new(10);
+        cache.insert("a", 1_u32, 6);
+        cache.insert("b", 2_u32, 4);
+        assert_eq!(cache.used_bytes(), 10);
+        assert!(cache.contains(&"a"));
+        assert_eq!(cache.get_mut(&"a").copied(), Some(1));
+        assert_eq!(cache.get_mut(&"missing"), None);
+
+        // Inserting "c" (size 4) evicts "b" (oldest after touching "a").
+        cache.insert("c", 3_u32, 4);
+        assert!(cache.contains(&"a"));
+        assert!(!cache.contains(&"b"));
+        assert!(cache.contains(&"c"));
+        assert_eq!(cache.used_bytes(), 10);
+
+        // Replacing "a" adjusts used_bytes; oversized single entry stays alone.
+        cache.insert("a", 10_u32, 2);
+        assert_eq!(cache.used_bytes(), 6);
+        cache.insert("huge", 99_u32, 50);
+        assert!(cache.contains(&"huge"));
+        assert!(!cache.contains(&"a"));
+        assert!(!cache.contains(&"c"));
+        assert_eq!(cache.used_bytes(), 50);
+    }
+}

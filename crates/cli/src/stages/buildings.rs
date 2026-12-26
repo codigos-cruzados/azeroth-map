@@ -1984,8 +1984,9 @@ fn update_buildings_index(
         "version".to_owned(),
         serde_json::Value::from(BUILDINGS_INDEX_VERSION),
     );
-    // `chunks` and `lod0` are derived from the tiles: the tiles of this run changed, so keep the index from advertising
-    // meshes baked from the previous geometry. The `buildings-chunks` and `buildings-lod0` stages republish them.
+    // `chunks` and legacy `lod0` entries are derived from the tiles: the tiles of this run changed, so keep the index
+    // from advertising meshes baked from the previous geometry. `buildings-chunks` republishes `chunks`; legacy `lod0`
+    // is simply dropped.
     let dropped: Vec<&str> = ["chunks", "lod0"]
         .into_iter()
         .filter(|key| root.remove(*key).is_some())

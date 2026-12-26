@@ -156,7 +156,7 @@ mod tests {
 
     use super::FsLoader;
     use crate::settings::{LogFormat, LogLevel};
-    use crate::telemetry::test_subscriber;
+    use crate::telemetry::with_test_subscriber;
     use crate::testkit::{TempDir, build_single_adt_world};
 
     fn captured_json(buf: &std::sync::Mutex<Vec<u8>>) -> Vec<Value> {
@@ -191,12 +191,12 @@ mod tests {
             bytes: u64::try_from(built.wnav_bytes.len()).expect("len"),
         };
 
-        let (sub, buf) = test_subscriber(LogLevel::Debug, LogFormat::Json, "wowmap-router");
-        let outcomes = tracing::subscriber::with_default(sub, || {
-            let parent = tracing::info_span!("route.request");
-            let _g = parent.enter();
-            loader.load(&world, &[adt_file])
-        });
+        let (outcomes, buf) =
+            with_test_subscriber(LogLevel::Debug, LogFormat::Json, "wowmap-router", || {
+                let parent = tracing::info_span!("route.request");
+                let _g = parent.enter();
+                loader.load(&world, &[adt_file])
+            });
 
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0].0, adt);
@@ -226,12 +226,12 @@ mod tests {
             bytes: u64::try_from(built.wnav_bytes.len()).expect("len"),
         };
 
-        let (sub, buf) = test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router");
-        let (first, second) = tracing::subscriber::with_default(sub, || {
-            let a = loader.load(&world, std::slice::from_ref(&adt_file));
-            let b = loader.load(&world, std::slice::from_ref(&adt_file));
-            (a, b)
-        });
+        let ((first, second), buf) =
+            with_test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router", || {
+                let a = loader.load(&world, std::slice::from_ref(&adt_file));
+                let b = loader.load(&world, std::slice::from_ref(&adt_file));
+                (a, b)
+            });
 
         match &first[0].1 {
             Err(LoadError::Read(kind)) => {
@@ -279,8 +279,10 @@ mod tests {
             bytes: u64::try_from(corrupted.len()).expect("len"),
         };
 
-        let (sub, buf) = test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router");
-        let outcomes = tracing::subscriber::with_default(sub, || loader.load(&world, &[adt_file]));
+        let (outcomes, buf) =
+            with_test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router", || {
+                loader.load(&world, &[adt_file])
+            });
 
         assert!(
             matches!(

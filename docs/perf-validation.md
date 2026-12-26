@@ -11,12 +11,12 @@ Reference machine: AMD Radeon RX 7900 XTX, Windows 11, Chromium with WebGPU. Vie
 | Q1  | TypeScript strict compiles                        | `mise run check`       | 0 errors             | Pass (0 errors, `packages/engine` typecheck + `apps/web` svelte-check)                   |
 | Q2  | ESLint: jsdoc, boundaries                         | `mise run check`       | 0 errors             | Pending                                                                                  |
 | Q3  | WGSL compiles                                     | `mise run build`       | 0 errors             | Pass (0 errors, `pnpm -r build` + live WebGPU bench, 0 uncaptured GPU errors)            |
-| Q4  | Rust clippy pedantic, fmt, missing_docs           | `mise run check`       | 0 warnings           | Pending                                                                                  |
+| Q4  | Rust clippy pedantic, fmt, missing_docs           | `mise run check`       | 0 warnings           | Pass (0 warnings, `mise run rust:check`)                                                 |
 | Q5  | Bundle budget                                     | `mise run bundle-size` | shell <= 150 KB gzip | Pass (121.1 KB / 150.0 KB gzip, `node scripts/bundle-size.mjs --dist apps/web/dist`)     |
 | Q6  | Vitest suite                                      | `mise run test`        | all pass             | Pass (154/154 tests across 27 files: 134 engine + 20 web)                                |
-| Q7  | Cargo tests with golden files                     | `mise run test`        | all pass             | Pass (19/19 tests in `bakers`, `cargo test --workspace`)                                 |
+| Q7  | Cargo tests with golden files                     | `mise run test`        | all pass             | Pass (`wowread` 360/360, `bakers` 373/373, `routerd` 41/41 x10, `cargo test --workspace`) |
 | Q8  | Coverage, pure TS                                 | vitest coverage        | >= 90% lines         | Pending                                                                 |
-| Q9  | Coverage, `wowread` and `bakers`                  | `cargo llvm-cov`       | >= 90% lines         | Pending                                                                 |
+| Q9  | Coverage, `wowread` and `bakers`                  | `cargo llvm-cov`       | >= 90% lines         | Pass (`wowread` 98.03%, `bakers` 95.04% lines; enforced in `mise run coverage`)          |
 | Q10 | Every layer has a contract test                   | test list per layer    | 100% of layers       | Pending                                                                 |
 | Q11 | Headless WebGPU tests run or report a logged skip | `mise run test`        | no silent pass       | Pending                                                                 |
 | Q12 | Changed pure module has tests in the same change  | review of the diff     | yes                  | Pending                                                                 |

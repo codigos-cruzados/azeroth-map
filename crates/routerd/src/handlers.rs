@@ -304,7 +304,7 @@ mod tests {
     use super::{HttpRequest, RoutePlanner, dispatch};
     use crate::loader::FsLoader;
     use crate::settings::{LogFormat, LogLevel};
-    use crate::telemetry::test_subscriber;
+    use crate::telemetry::with_test_subscriber;
     use crate::testkit::{TempDir, TestClock};
     use crate::watch::{Watcher, WatcherHandle};
 
@@ -530,32 +530,30 @@ mod tests {
             should_panic: AtomicBool::new(true),
             inner: router,
         };
-        let (sub, buf) = test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router");
-
-        let (first, second) = tracing::subscriber::with_default(sub, || {
-            tracing::callsite::rebuild_interest_cache();
-            let r1 = dispatch(
-                &planner,
-                &handle,
-                HttpRequest {
-                    method: "POST".to_owned(),
-                    path: "/v1/route".to_owned(),
-                    headers: Vec::new(),
-                    body: REQUEST_I1_FULL.as_bytes().to_vec(),
-                },
-            );
-            let r2 = dispatch(
-                &planner,
-                &handle,
-                HttpRequest {
-                    method: "GET".to_owned(),
-                    path: "/health".to_owned(),
-                    headers: Vec::new(),
-                    body: Vec::new(),
-                },
-            );
-            (r1, r2)
-        });
+        let ((first, second), buf) =
+            with_test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router", || {
+                let r1 = dispatch(
+                    &planner,
+                    &handle,
+                    HttpRequest {
+                        method: "POST".to_owned(),
+                        path: "/v1/route".to_owned(),
+                        headers: Vec::new(),
+                        body: REQUEST_I1_FULL.as_bytes().to_vec(),
+                    },
+                );
+                let r2 = dispatch(
+                    &planner,
+                    &handle,
+                    HttpRequest {
+                        method: "GET".to_owned(),
+                        path: "/health".to_owned(),
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                    },
+                );
+                (r1, r2)
+            });
 
         assert_eq!(first.status, ErrorCode::InternalError.status());
         let err = decode_error(&first.body);
@@ -583,49 +581,47 @@ mod tests {
     fn valid_traceparent_continues_trace_id_and_missing_logs_warning() {
         let (_nav, _route, router, handle) = build_empty_router_and_handle();
         let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
-        let (sub, buf) = test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router");
+        let ((), buf) =
+            with_test_subscriber(LogLevel::Info, LogFormat::Json, "wowmap-router", || {
+                let with_tp = dispatch(
+                    router.as_ref(),
+                    &handle,
+                    HttpRequest {
+                        method: "POST".to_owned(),
+                        path: "/v1/route".to_owned(),
+                        headers: vec![(
+                            "traceparent".to_owned(),
+                            format!("00-{trace_id}-00f067aa0ba902b7-01"),
+                        )],
+                        body: REQUEST_I1_FULL.as_bytes().to_vec(),
+                    },
+                );
+                assert_eq!(with_tp.status, 503);
 
-        tracing::subscriber::with_default(sub, || {
-            tracing::callsite::rebuild_interest_cache();
-            let with_tp = dispatch(
-                router.as_ref(),
-                &handle,
-                HttpRequest {
-                    method: "POST".to_owned(),
-                    path: "/v1/route".to_owned(),
-                    headers: vec![(
-                        "traceparent".to_owned(),
-                        format!("00-{trace_id}-00f067aa0ba902b7-01"),
-                    )],
-                    body: REQUEST_I1_FULL.as_bytes().to_vec(),
-                },
-            );
-            assert_eq!(with_tp.status, 503);
+                let health_without_tp = dispatch(
+                    router.as_ref(),
+                    &handle,
+                    HttpRequest {
+                        method: "GET".to_owned(),
+                        path: "/health".to_owned(),
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                    },
+                );
+                assert_eq!(health_without_tp.status, 503);
 
-            let health_without_tp = dispatch(
-                router.as_ref(),
-                &handle,
-                HttpRequest {
-                    method: "GET".to_owned(),
-                    path: "/health".to_owned(),
-                    headers: Vec::new(),
-                    body: Vec::new(),
-                },
-            );
-            assert_eq!(health_without_tp.status, 503);
-
-            let route_without_tp = dispatch(
-                router.as_ref(),
-                &handle,
-                HttpRequest {
-                    method: "POST".to_owned(),
-                    path: "/v1/route".to_owned(),
-                    headers: Vec::new(),
-                    body: REQUEST_I1_FULL.as_bytes().to_vec(),
-                },
-            );
-            assert_eq!(route_without_tp.status, 503);
-        });
+                let route_without_tp = dispatch(
+                    router.as_ref(),
+                    &handle,
+                    HttpRequest {
+                        method: "POST".to_owned(),
+                        path: "/v1/route".to_owned(),
+                        headers: Vec::new(),
+                        body: REQUEST_I1_FULL.as_bytes().to_vec(),
+                    },
+                );
+                assert_eq!(route_without_tp.status, 503);
+            });
 
         let events = captured_json(&buf);
         let route_plan = events
@@ -725,21 +721,19 @@ mod tests {
             response: expected_response.clone(),
             stats,
         };
-        let (sub, buf) = test_subscriber(LogLevel::Debug, LogFormat::Json, "wowmap-router");
-
-        let resp = tracing::subscriber::with_default(sub, || {
-            tracing::callsite::rebuild_interest_cache();
-            dispatch(
-                &planner,
-                &handle,
-                HttpRequest {
-                    method: "POST".to_owned(),
-                    path: "/v1/route".to_owned(),
-                    headers: Vec::new(),
-                    body: REQUEST_I1_FULL.as_bytes().to_vec(),
-                },
-            )
-        });
+        let (resp, buf) =
+            with_test_subscriber(LogLevel::Debug, LogFormat::Json, "wowmap-router", || {
+                dispatch(
+                    &planner,
+                    &handle,
+                    HttpRequest {
+                        method: "POST".to_owned(),
+                        path: "/v1/route".to_owned(),
+                        headers: Vec::new(),
+                        body: REQUEST_I1_FULL.as_bytes().to_vec(),
+                    },
+                )
+            });
 
         assert_eq!(resp.status, 200);
         let decoded: RouteResponseV1 =

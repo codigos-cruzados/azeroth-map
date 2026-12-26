@@ -206,3 +206,68 @@ fn decode_entry(record: &[u8]) -> Option<ArchiveLocation> {
 pub fn key_from_slice(key: &[u8]) -> Option<Key> {
     key.try_into().ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::KEY_LEN;
+
+    #[test]
+    fn parse_index_file_name_and_header_validation_cover_errors() {
+        assert_eq!(parse_index_file_name("0a00000001.idx"), Some((0x0A, 1)));
+        assert_eq!(parse_index_file_name("short.idx"), None);
+        assert_eq!(parse_index_file_name("0000000001.bin"), None);
+        assert_eq!(parse_index_file_name("zz00000001.idx"), None);
+
+        assert!(parse_index_file(&[0u8; 4], 0).is_err());
+
+        let mut bad_ver = vec![0u8; HEADER_LEN];
+        bad_ver[8..10].copy_from_slice(&6u16.to_le_bytes());
+        assert!(parse_index_file(&bad_ver, 0).is_err());
+
+        let mut bad_bucket = vec![0u8; HEADER_LEN];
+        bad_bucket[8..10].copy_from_slice(&INDEX_VERSION.to_le_bytes());
+        bad_bucket[10] = 2;
+        assert!(parse_index_file(&bad_bucket, 1).is_err());
+
+        let mut bad_spec = vec![0u8; HEADER_LEN];
+        bad_spec[8..10].copy_from_slice(&INDEX_VERSION.to_le_bytes());
+        bad_spec[12..16].copy_from_slice(&[1, 2, 3, 4]);
+        assert!(parse_index_file(&bad_spec, 0).is_err());
+
+        let mut bad_size = vec![0u8; HEADER_LEN];
+        bad_size[8..10].copy_from_slice(&INDEX_VERSION.to_le_bytes());
+        bad_size[12..16].copy_from_slice(&ENTRY_SPEC);
+        bad_size[0x20..0x24].copy_from_slice(&5u32.to_le_bytes());
+        assert!(parse_index_file(&bad_size, 0).is_err());
+
+        let mut file = vec![0u8; HEADER_LEN + ENTRY_LEN];
+        file[8..10].copy_from_slice(&INDEX_VERSION.to_le_bytes());
+        file[10] = 0x05;
+        file[12..16].copy_from_slice(&ENTRY_SPEC);
+        file[0x20..0x24].copy_from_slice(&u32::try_from(ENTRY_LEN).expect("u32").to_le_bytes());
+        file[HEADER_LEN..HEADER_LEN + KEY_PREFIX_LEN].copy_from_slice(&[0x05; KEY_PREFIX_LEN]);
+        let combined = (2u64 << OFFSET_BITS) | 0x007b_u64;
+        for i in 0..OFFSET_LEN {
+            file[HEADER_LEN + KEY_PREFIX_LEN + i] =
+                ((combined >> ((OFFSET_LEN - 1 - i) * 8)) & 0xFF) as u8;
+        }
+        file[HEADER_LEN + 14..HEADER_LEN + 18].copy_from_slice(&42u32.to_le_bytes());
+
+        let entries = parse_index_file(&file, 0x05).expect("valid index");
+        let idx = LocalIndex::new(vec![entries]);
+        assert_eq!(idx.bucket_count(), 1);
+        assert_eq!(
+            idx.find(&[0x05; KEY_LEN]),
+            Some(ArchiveLocation {
+                archive: 2,
+                offset: 123,
+                size: 42,
+            })
+        );
+        assert_eq!(idx.find(&[0x01; KEY_LEN]), None);
+        assert_eq!(idx.find(&[0x05; 4]), None);
+        assert!(key_from_slice(&[0u8; KEY_LEN]).is_some());
+        assert!(key_from_slice(&[0u8; 4]).is_none());
+    }
+}

@@ -1112,4 +1112,155 @@ mod tests {
         assert_eq!(&rgba[0..4], &[200, 100, 50, 255]);
         assert_eq!(&rgba[4..8], &[200, 100, 50, 0]);
     }
+
+    fn iff_chunk(id: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&[id[3], id[2], id[1], id[0]]);
+        out.extend_from_slice(&u32::try_from(payload.len()).expect("u32").to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn synthetic_tex0_and_root(
+        hole_chunk0: bool,
+        z_chunk0: f32,
+        chunk0_mccv: Option<[u8; 4]>,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let mut mcly = Vec::new();
+        mcly.extend_from_slice(&0u32.to_le_bytes());
+        mcly.extend_from_slice(&0u32.to_le_bytes());
+        mcly.extend_from_slice(&0u32.to_le_bytes());
+        mcly.extend_from_slice(&0u32.to_le_bytes());
+        mcly.extend_from_slice(&1u32.to_le_bytes());
+        mcly.extend_from_slice(&0x100u32.to_le_bytes());
+        mcly.extend_from_slice(&0u32.to_le_bytes());
+        mcly.extend_from_slice(&0u32.to_le_bytes());
+        let mut c0 = iff_chunk(*b"MCLY", &mcly);
+        c0.extend_from_slice(&iff_chunk(*b"MCAL", &vec![128u8; CHUNK_PX * CHUNK_PX]));
+
+        let mut tex0 = iff_chunk(*b"MDID", &[1, 0, 0, 0, 2, 0, 0, 0]);
+        for _ in 0..CHUNK_COUNT - 1 {
+            tex0.extend_from_slice(&iff_chunk(*b"MCNK", &c0));
+        }
+        tex0.extend_from_slice(&iff_chunk(*b"MCNK", &[]));
+
+        let mut root = Vec::new();
+        for idx in 0..CHUNK_COUNT {
+            let mut hdr = vec![0u8; 128];
+            let z = if idx == 0 { z_chunk0 } else { 20.0 };
+            hdr[0x70..0x74].copy_from_slice(&z.to_le_bytes());
+            if idx == 0 && hole_chunk0 {
+                hdr[0x3C..0x3E].copy_from_slice(&1u16.to_le_bytes());
+            }
+            if idx == 0
+                && let Some(color) = chunk0_mccv
+            {
+                let mut mccv = Vec::with_capacity(145 * 4);
+                for _ in 0..145 {
+                    mccv.extend_from_slice(&color);
+                }
+                hdr.extend_from_slice(&iff_chunk(*b"MCCV", &mccv));
+            }
+            root.extend_from_slice(&iff_chunk(*b"MCNK", &hdr));
+        }
+        (tex0, root)
+    }
+
+    #[test]
+    fn compose_adt_bakes_hd_masks_holes_heights_voids_and_falls_back() {
+        let mut cache = TextureCache::new(TEXTURE_BYTES * 4);
+        cache.insert_blp(1, &synthetic_argb_blp([0, 0, 200, 255]));
+        cache.insert_blp(2, &synthetic_argb_blp([200, 0, 0, 255]));
+        let (hole_tex0, hole_root) = synthetic_tex0_and_root(true, 20.0, None);
+        let hole_only = compose_adt(&AdtInputs {
+            tex0: Some(&hole_tex0),
+            root: Some(&hole_root),
+            cache: &cache,
+            fallback_minimap: None,
+            min_terrain_z: None,
+            mccv_void_fade: None,
+            liquid_cells: None,
+            liquid_depths: None,
+        })
+        .expect("compose hole only");
+        assert!(hole_only.notices.is_empty());
+        assert_eq!(hole_only.quadrants[0].dimensions(), (512, 512));
+        // Hole bit 0 clears (0, 0) while leaving chunk-0 interior and chunk-1 opaque; chunk 255 exercises fade_void_black.
+        assert_eq!(hole_only.quadrants[0].get_pixel(0, 0).0[3], 0);
+        assert_eq!(hole_only.quadrants[0].get_pixel(32, 32).0[3], 255);
+        assert_eq!(hole_only.quadrants[0].get_pixel(96, 32).0[3], 255);
+        assert_eq!(hole_only.quadrants[3].get_pixel(511, 511).0[3], 0);
+
+        let (height_tex0, height_root) = synthetic_tex0_and_root(false, -5.0, None);
+        let height_only = compose_adt(&AdtInputs {
+            tex0: Some(&height_tex0),
+            root: Some(&height_root),
+            cache: &cache,
+            fallback_minimap: None,
+            min_terrain_z: Some(0.0),
+            mccv_void_fade: None,
+            liquid_cells: None,
+            liquid_depths: None,
+        })
+        .expect("compose height only");
+        assert!(height_only.notices.is_empty());
+        assert_eq!(height_only.quadrants[0].get_pixel(32, 32).0[3], 0);
+        assert_eq!(height_only.quadrants[0].get_pixel(96, 32).0[3], 255);
+
+        let (mccv_tex0, mccv_root) = synthetic_tex0_and_root(false, 20.0, Some([40, 40, 40, 255]));
+        let mccv_only = compose_adt(&AdtInputs {
+            tex0: Some(&mccv_tex0),
+            root: Some(&mccv_root),
+            cache: &cache,
+            fallback_minimap: None,
+            min_terrain_z: None,
+            mccv_void_fade: Some((0.2, 0.6)),
+            liquid_cells: None,
+            liquid_depths: None,
+        })
+        .expect("compose mccv only");
+        assert!(mccv_only.notices.is_empty());
+        let mccv_alpha = mccv_only.quadrants[0].get_pixel(32, 32).0[3];
+        assert!(mccv_alpha > 0 && mccv_alpha < 120);
+        assert_eq!(mccv_only.quadrants[0].get_pixel(96, 32).0[3], 255);
+
+        // Missing HD files fall back to minimap; missing both errors.
+        let mini = synthetic_argb_blp([40, 80, 120, 255]);
+        let fallback = compose_adt(&AdtInputs {
+            tex0: Some(b"bad"),
+            root: Some(b"bad"),
+            cache: &cache,
+            fallback_minimap: Some(&mini),
+            min_terrain_z: Some(0.0),
+            mccv_void_fade: None,
+            liquid_cells: None,
+            liquid_depths: None,
+        })
+        .expect("fallback");
+        assert_eq!(fallback.notices.len(), 3);
+        assert!(
+            compose_adt(&AdtInputs {
+                tex0: None,
+                root: None,
+                cache: &cache,
+                fallback_minimap: None,
+                min_terrain_z: None,
+                mccv_void_fade: None,
+                liquid_cells: None,
+                liquid_depths: None,
+            })
+            .is_err()
+        );
+
+        let blur = gaussian_blur_l8(&[0, 255, 0, 255], 2, 2, 1.0, 3);
+        assert_eq!(blur.len(), 4);
+        assert_eq!(blur[0], blur[2]);
+        assert_eq!(blur[1], blur[3]);
+        assert!(blur[0] > 0 && blur[0] < blur[1] && blur[1] < 255);
+        assert!((i32::from(blur[0]) + i32::from(blur[1]) - 255).abs() <= 1);
+        assert_eq!(
+            gaussian_blur_l8(&[1, 2, 3, 4], 2, 2, 0.0, 3),
+            vec![1, 2, 3, 4]
+        );
+    }
 }

@@ -778,4 +778,89 @@ mod tests {
         assert_eq!(entry.faction.as_deref(), Some("neutral"));
         assert_eq!(entry.to_x, -300.0);
     }
+
+    #[test]
+    fn flight_transport_and_service_points_project_dedup_and_filter() {
+        let flights_lua = r#"
+nodes = {
+  [1] = { "Stormwind", 0, -8840.5, 490.25, 1, "Hunter" },
+  [2] = { "Orgrimmar", 1, 1676.0, -4315.0, 2 },
+  [3] = { "Neutral", 0, -8000.0, 400.0, 3 },
+  [4] = { "Skipped", 999, 0.0, 0.0, 1 },
+}
+"#;
+        let flights = parse_flight_data_lua(flights_lua);
+        assert_eq!(flights.len(), 3);
+        assert_eq!(flights[0].icon, "flight_alliance");
+        assert_eq!(flights[0].sublabel.as_deref(), Some("Hunter only"));
+        assert_eq!(flights[1].icon, "flight_horde");
+        assert_eq!(flights[2].icon, "flight_neutral");
+
+        let transports_lua = r#"
+transports = {
+  { "boat", "Ratchet - Booty Bay", 1, 100.0, 200.0, 0, -300.0, 400.0, faction = "Neutral" },
+  { "boat", "Ratchet - Booty Bay", 1, 100.0, 200.0, 0, -300.0, 400.0 },
+  { "zeppelin", "Org - UC", 1, 10.0, 20.0, 0, 30.0, 40.0 },
+  { "portal", "Unknown", 1, 10.0, 20.0, 0, 30.0, 40.0 },
+  { "boat", "OtherMap", 999, 10.0, 20.0, 0, 30.0, 40.0 },
+}
+"#;
+        let transports = parse_places_transports_lua(transports_lua);
+        assert_eq!(transports.len(), 2);
+        assert_eq!(transports[0].icon, "boat");
+        assert_eq!(transports[1].icon, "zeppelin");
+
+        let resolver = load_zone_resolver(
+            "ZoneDB.private.areaIdToUiMapId = [[ return { [12] = 1429 } ]]",
+            "ZoneDB.private.subZoneToParentZone = [[ return { [13] = 12, [14] = 15, [15] = 14 } ]]",
+        );
+        assert_eq!(resolver.resolve_uimap_id(13), Some(1429));
+        assert_eq!(resolver.resolve_uimap_id(14), None);
+
+        let mut assignments = BTreeMap::new();
+        assignments.insert(
+            1429,
+            UiMapAssignmentRow {
+                id: 1,
+                ui_map_id: 1429,
+                order_index: 0,
+                map_id: 0,
+                area_id: 12,
+                ui_min: [0.0, 0.0],
+                ui_max: [1.0, 1.0],
+                region: [-10000.0, -2000.0, 0.0, -8000.0, 0.0, 0.0],
+            },
+        );
+        let npcs = vec![
+            NpcRecord {
+                id: 50,
+                name: "Bob".to_owned(),
+                subname: Some("Innkeeper".to_owned()),
+                faction: "alliance",
+                category: "service",
+                service_kind: Some("innkeeper"),
+                rank: 0,
+                npc_flags: 128,
+            },
+            NpcRecord {
+                id: 51,
+                name: "Guard".to_owned(),
+                subname: None,
+                faction: "alliance",
+                category: "normal",
+                service_kind: None,
+                rank: 0,
+                npc_flags: 0,
+            },
+        ];
+        let mut spawns = SpawnsByNpc::new();
+        spawns.insert(
+            50,
+            vec![(13, vec![(50.0, 50.0), (50.01, 50.01), (150.0, 50.0)])],
+        );
+        let services = build_service_points(&npcs, &spawns, &resolver, &assignments);
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].icon, "innkeeper");
+        assert_eq!(services[0].npc_id, Some(50));
+    }
 }

@@ -438,5 +438,56 @@ mod tests {
         assert!(decode_blp(&short).is_err());
         let jpeg = blp_header(ENCODING_JPEG, 0, 2, 2, header_len_u32);
         assert!(decode_blp(&jpeg).is_err());
+        let mut bad_enc = blp_header(99, 0, 1, 1, header_len_u32);
+        bad_enc.extend_from_slice(&[0; 16]);
+        assert!(decode_blp(&bad_enc).is_err());
+    }
+
+    #[test]
+    fn decode_blp_decodes_dxt1_dxt3_and_dxt5_blocks() {
+        let header_len_u32 = u32::try_from(HEADER_LEN).expect("header fits u32");
+        let mut dxt1_hdr = blp_header(ENCODING_DXT, 1, 2, 2, header_len_u32);
+        dxt1_hdr[10] = DXT_ALPHA_DXT1;
+        // color0 (0x0000) <= color1 (0xF800 red) enables punch-through index 3 = transparent black.
+        dxt1_hdr.extend_from_slice(&[0x00, 0x00, 0x00, 0xF8, 0x0D, 0x00, 0x00, 0x00]);
+        let dxt1 = decode_blp(&dxt1_hdr).expect("dxt1");
+        assert_eq!((dxt1.width, dxt1.height), (2, 2));
+        assert_eq!(&dxt1.pixels[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&dxt1.pixels[4..8], &[0, 0, 0, 0]);
+
+        let mut dxt3_hdr = blp_header(ENCODING_DXT, 4, 4, 4, header_len_u32);
+        dxt3_hdr[10] = DXT_ALPHA_DXT3;
+        dxt3_hdr.extend_from_slice(&[0xF0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        dxt3_hdr.extend_from_slice(&[0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        let dxt3 = decode_blp(&dxt3_hdr).expect("dxt3");
+        assert_eq!(dxt3.pixels[3], 0);
+        assert_eq!(dxt3.pixels[7], 255);
+
+        let mut dxt5_hdr = blp_header(ENCODING_DXT, 8, 4, 4, header_len_u32);
+        dxt5_hdr[10] = DXT_ALPHA_DXT5;
+        // a0 = 200 > a1 = 60 -> 8-entry ramp; indices 0, 1, 2...
+        dxt5_hdr.extend_from_slice(&[200, 60, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        dxt5_hdr.extend_from_slice(&[0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        let dxt5 = decode_blp(&dxt5_hdr).expect("dxt5");
+        assert_eq!(dxt5.pixels[3], 200);
+        assert_eq!(dxt5.pixels[7], 60);
+
+        let mut dxt5_alt = blp_header(ENCODING_DXT, 8, 4, 4, header_len_u32);
+        dxt5_alt[10] = DXT_ALPHA_DXT5;
+        // a0 = 40 <= a1 = 200 -> 6-entry ramp plus 0 (index 6) and 255 (index 7).
+        dxt5_alt.extend_from_slice(&[40, 200, 0x3E, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        dxt5_alt.extend_from_slice(&[0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00]);
+        let dxt5_b = decode_blp(&dxt5_alt).expect("dxt5 alt");
+        assert_eq!(dxt5_b.pixels[3], 0);
+        assert_eq!(dxt5_b.pixels[7], 255);
+
+        let mut bad_dxt = blp_header(ENCODING_DXT, 8, 4, 4, header_len_u32);
+        bad_dxt[10] = 99;
+        assert!(decode_blp(&bad_dxt).is_err());
+
+        let mip0 = u32::try_from(HEADER_LEN + PALETTE_LEN).expect("u32");
+        let mut bad_pal = blp_header(ENCODING_PALETTE, 4, 1, 1, mip0);
+        bad_pal.extend_from_slice(&vec![0u8; PALETTE_LEN + 2]);
+        assert!(decode_blp(&bad_pal).is_err());
     }
 }

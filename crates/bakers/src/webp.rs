@@ -61,3 +61,20 @@ pub fn decode_rgba(bytes: &[u8]) -> Result<RgbaImage, EncodeError> {
     let decoded = image::load_from_memory_with_format(bytes, image::ImageFormat::WebP)?;
     Ok(decoded.into_rgba8())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webp_roundtrips_and_validates_buffer_length() {
+        let rgba = vec![
+            100u8, 150, 200, 255, 50, 75, 100, 255, 0, 0, 0, 255, 255, 255, 255, 255,
+        ];
+        let encoded = encode_lossy(&rgba, 2, 2, WEBP_QUALITY).expect("encode");
+        let decoded = decode_rgba(&encoded).expect("decode");
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert!(encode_lossy(&rgba, 4, 4, WEBP_QUALITY).is_err());
+        assert!(decode_rgba(b"not webp").is_err());
+    }
+}

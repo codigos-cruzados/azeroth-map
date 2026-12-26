@@ -190,3 +190,53 @@ impl EncodingFile {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoding_parse_rejects_bad_headers_and_lookup_handles_missing_and_overflow() {
+        assert!(EncodingFile::parse(b"XX".to_vec()).is_err());
+
+        let mut bad_ver = vec![0u8; HEADER_LEN];
+        bad_ver[..2].copy_from_slice(b"EN");
+        bad_ver[2] = 2;
+        assert!(EncodingFile::parse(bad_ver).is_err());
+
+        let mut bad_keys = vec![0u8; HEADER_LEN];
+        bad_keys[..2].copy_from_slice(b"EN");
+        bad_keys[2] = 1;
+        bad_keys[3] = 8;
+        assert!(EncodingFile::parse(bad_keys).is_err());
+
+        let mut truncated = vec![0u8; HEADER_LEN];
+        truncated[..2].copy_from_slice(b"EN");
+        truncated[2] = 1;
+        truncated[3] = 16;
+        truncated[4] = 16;
+        truncated[5..7].copy_from_slice(&1u16.to_be_bytes());
+        truncated[9..13].copy_from_slice(&1u32.to_be_bytes());
+        assert!(EncodingFile::parse(truncated).is_err());
+
+        let mut page = vec![0u8; 1024];
+        let ckey = [0x10u8; KEY_LEN];
+        let ekey = [0x20u8; KEY_LEN];
+        page[0] = 1;
+        page[6..22].copy_from_slice(&ckey);
+        page[22..38].copy_from_slice(&ekey);
+        let mut raw = vec![0u8; HEADER_LEN];
+        raw[..2].copy_from_slice(b"EN");
+        raw[2] = 1;
+        raw[3] = 16;
+        raw[4] = 16;
+        raw[5..7].copy_from_slice(&1u16.to_be_bytes());
+        raw[9..13].copy_from_slice(&1u32.to_be_bytes());
+        raw.extend_from_slice(&ckey);
+        raw.extend_from_slice(&[0u8; 16]);
+        raw.extend_from_slice(&page);
+        let parsed = EncodingFile::parse(raw).expect("valid encoding");
+        assert_eq!(parsed.lookup(&ckey).expect("lookup"), Some(ekey));
+        assert_eq!(parsed.lookup(&[0x01u8; KEY_LEN]).expect("before"), None);
+    }
+}

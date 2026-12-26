@@ -136,3 +136,26 @@ pub fn downsample_2x2(
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terrain_rgb_encode_decode_clamps_and_roundtrips() {
+        let zero = encode_value(0.0);
+        assert!((decode_value(zero) - 0.0).abs() < 0.05);
+        assert_eq!(encode_value(-99_999.0), 0);
+        assert_eq!(encode_value(99_999_999.0), MAX_VALUE);
+
+        let rgb = encode_rgb(&[0.0, 100.0]);
+        assert_eq!(rgb.len(), 6);
+        let png = encode_png(&[0.0, 10.0, 20.0, 30.0], 2, 2).expect("png");
+        assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
+        assert!(encode_png(&[0.0], 2, 2).is_err());
+
+        let down = downsample_2x2(&[1.0, 3.0, 5.0, 7.0], 2, 2).expect("down");
+        assert_eq!(down, vec![4.0]);
+        assert!(downsample_2x2(&[1.0; 9], 3, 3).is_err());
+    }
+}

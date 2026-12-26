@@ -587,4 +587,131 @@ mod tests {
             CborValue::Float(1.0)
         );
     }
+
+    #[test]
+    fn decode_cbor_covers_major_types_lengths_and_deduplicates_keys() {
+        assert_eq!(decode_cbor(&[23]).expect("u5"), CborValue::Int(23));
+        assert_eq!(decode_cbor(&[24, 42]).expect("u8"), CborValue::Int(42));
+        assert_eq!(
+            decode_cbor(&[25, 0x01, 0x00]).expect("u16"),
+            CborValue::Int(256)
+        );
+        assert_eq!(
+            decode_cbor(&[26, 0, 1, 0, 0]).expect("u32"),
+            CborValue::Int(65_536)
+        );
+        assert_eq!(
+            decode_cbor(&[27, 0, 0, 0, 0, 0, 0, 0, 7]).expect("u64"),
+            CborValue::Int(7)
+        );
+        assert_eq!(decode_cbor(&[0x20]).expect("neg"), CborValue::Int(-1));
+        assert_eq!(
+            decode_cbor(&[0x45, b'h', b'i']).expect("clamped bytes"),
+            CborValue::Bytes(b"hi".to_vec())
+        );
+        assert_eq!(
+            decode_cbor(&[0x65, b'o', b'k']).expect("clamped text"),
+            CborValue::Text("ok".to_owned())
+        );
+        assert_eq!(decode_cbor(&[0xF4]).expect("false"), CborValue::Bool(false));
+        assert_eq!(decode_cbor(&[0xF5]).expect("true"), CborValue::Bool(true));
+        assert_eq!(decode_cbor(&[0xF6]).expect("null"), CborValue::Null);
+        assert_eq!(decode_cbor(&[0xF7]).expect("undefined"), CborValue::Null);
+
+        // Map key deduplication follows Python equality: int 1 == bool True == float 1.0.
+        let map_bytes = [0xA3, 1, 10, 0xF5, 20, 0xF9, 0x3C, 0x00, 0x18, 30];
+        assert_eq!(
+            decode_cbor(&map_bytes).expect("dedup map"),
+            CborValue::Map(vec![(CborValue::Int(1), CborValue::Int(30))])
+        );
+        let nested = [0x82, 0xA1, 0x61, b'a', 0xF6, 0x41, b'z'];
+        assert_eq!(
+            decode_cbor(&nested).expect("nested"),
+            CborValue::Array(vec![
+                CborValue::Map(vec![(CborValue::Text("a".to_owned()), CborValue::Null)]),
+                CborValue::Bytes(b"z".to_vec()),
+            ])
+        );
+    }
+
+    #[test]
+    fn decode_cbor_rejects_invalid_inputs_and_excessive_depth() {
+        assert!(decode_cbor(&[]).is_err());
+        assert!(decode_cbor(&[0x62, 0xFF, 0xFF]).is_err());
+        assert!(decode_cbor(&[0xA1, 0x80, 0x01]).is_err());
+        assert!(decode_cbor(&[0xA1, 0xA0, 0x01]).is_err());
+        assert!(decode_cbor(&[0xC0, 0x01]).is_err());
+        assert!(decode_cbor(&[0xF8]).is_err());
+        assert!(decode_cbor(&[0x1C]).is_err());
+        assert!(decode_cbor(&[0x18]).is_err());
+        let deep = vec![0x81; MAX_DEPTH + 2];
+        let handle = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || decode_cbor(&deep))
+            .expect("spawn depth thread");
+        assert!(handle.join().expect("join").is_err());
+    }
+
+    #[test]
+    fn python_truthy_str_and_repr_helpers_match_rules() {
+        assert!(!CborValue::Int(0).is_truthy());
+        assert!(CborValue::Int(1).is_truthy());
+        assert!(!CborValue::Bytes(vec![]).is_truthy());
+        assert!(!CborValue::Text(String::new()).is_truthy());
+        assert!(!CborValue::Array(vec![]).is_truthy());
+        assert!(!CborValue::Map(vec![]).is_truthy());
+        assert!(!CborValue::Float(0.0).is_truthy());
+        assert!(CborValue::Float(f64::NAN).is_truthy());
+        assert!(!CborValue::Bool(false).is_truthy());
+        assert!(!CborValue::Null.is_truthy());
+
+        assert_eq!(CborValue::Text("raw".to_owned()).py_str(), "raw");
+        assert_eq!(CborValue::Bool(true).py_str(), "True");
+        assert_eq!(CborValue::Bool(false).py_str(), "False");
+        assert_eq!(CborValue::Null.py_str(), "None");
+        assert_eq!(
+            CborValue::Text("a'b\t\n\r\\\x01\u{0085}\u{0100}".to_owned()).py_repr(),
+            "\"a'b\\t\\n\\r\\\\\\x01\\x85\u{0100}\""
+        );
+        assert_eq!(
+            CborValue::Bytes(b"x'y\t\n\r\\\xff".to_vec()).py_repr(),
+            "b\"x'y\\t\\n\\r\\\\\\xff\""
+        );
+        assert_eq!(CborValue::Float(f64::NAN).py_repr(), "nan");
+        assert_eq!(CborValue::Float(f64::INFINITY).py_repr(), "inf");
+        assert_eq!(CborValue::Float(f64::NEG_INFINITY).py_repr(), "-inf");
+        assert_eq!(CborValue::Float(-0.0).py_repr(), "-0.0");
+        assert_eq!(CborValue::Float(0.0).py_repr(), "0.0");
+        assert_eq!(CborValue::Float(1e-6).py_repr(), "1e-06");
+        assert_eq!(CborValue::Float(0.0012).py_repr(), "0.0012");
+        assert_eq!(CborValue::Float(1200.0).py_repr(), "1200.0");
+        assert_eq!(CborValue::Float(1.5).py_repr(), "1.5");
+        assert_eq!(CborValue::Float(1e16).py_repr(), "1e+16");
+        assert_eq!(
+            CborValue::Map(vec![(
+                CborValue::Int(1),
+                CborValue::Array(vec![CborValue::Int(2)])
+            )])
+            .py_repr(),
+            "{1: [2]}"
+        );
+        assert!(py_key_equal(&CborValue::Float(1.0), &CborValue::Bool(true)));
+        assert!(!py_key_equal(&CborValue::Float(1.5), &CborValue::Int(1)));
+        assert!(!py_key_equal(&CborValue::Null, &CborValue::Bool(false)));
+        assert!(py_key_equal(
+            &CborValue::Bytes(vec![1]),
+            &CborValue::Bytes(vec![1])
+        ));
+        assert!(py_key_equal(
+            &CborValue::Text("a".to_owned()),
+            &CborValue::Text("a".to_owned())
+        ));
+        assert!(py_key_equal(&CborValue::Null, &CborValue::Null));
+        assert_eq!(CborValue::Bytes(vec![]).type_name(), "bytes");
+        assert_eq!(CborValue::Text(String::new()).type_name(), "str");
+        assert_eq!(CborValue::Int(0).type_name(), "int");
+        assert_eq!(CborValue::Float(0.0).type_name(), "float");
+        assert_eq!(CborValue::Bool(false).type_name(), "bool");
+        assert_eq!(CborValue::Null.type_name(), "NoneType");
+    }
 }
