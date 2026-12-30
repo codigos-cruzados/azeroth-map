@@ -1,10 +1,10 @@
 <script lang="ts">
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
-  import { Badge } from "$lib/components/ui/badge/index.js";
   import type { RouteMode, RouteStyle } from "$lib/engine-bridge";
   import type { RouteMessageKey } from "$lib/route/route-i18n.svelte";
   import type { StepSegmentGroup, StepView } from "$lib/route/route-view";
+  import type { UiMode } from "$lib/state/map-state.svelte";
   import WarningBadges from "./WarningBadges.svelte";
 
   let {
@@ -12,6 +12,7 @@
     styles,
     hoveredLeg,
     selectedLeg,
+    uiMode = "power",
     tr,
     innkeeperName: _innkeeperName = () => null,
     onHoverLeg,
@@ -25,6 +26,8 @@
     hoveredLeg: number | null;
     /** Active selected leg index (`store.selectedLeg`), or `null`. */
     selectedLeg: number | null;
+    /** Active interface mode (`"simple"` hides snap offsets and estimated markers). */
+    uiMode?: UiMode;
     /** Route catalogue translation function. */
     tr: (key: RouteMessageKey, params?: Readonly<Record<string, string | number>>) => string;
     /** Optional innkeeper display name resolver for hearthstone steps. */
@@ -36,6 +39,7 @@
   } = $props();
 
   let expandedSteps = $state<ReadonlySet<number>>(new Set());
+  const isPower = $derived(uiMode === "power");
 
   /**
    * Look up the swatch colour for a leg mode, falling back to neutral slate for unknown modes or before engine ready.
@@ -64,6 +68,44 @@
   }
 
   /**
+   * Build the quiet dot-separated metadata string for a step row (distance, fare, optional Power markers).
+   *
+   * @param step - Step view model.
+   * @returns Metadata line text (empty string when none).
+   */
+  function stepMetaLine(step: StepView): string {
+    const parts: string[] = [];
+    if (step.distanceText !== null) {
+      parts.push(step.distanceText);
+    }
+    if (step.fareText !== null) {
+      parts.push(step.fareText);
+    }
+    if (isPower) {
+      if (step.movedBadge !== null) {
+        parts.push(tr(step.movedBadge.key, step.movedBadge.params));
+      }
+      if (step.isEstimated) {
+        parts.push(tr("route.badge.estimated"));
+      }
+      if (step.hearthstoneGuessed) {
+        parts.push(tr("route.hearthstone.levelGuessed"));
+        if (step.hearthstoneAlternativesCount > 0) {
+          parts.push(
+            tr(
+              step.hearthstoneAlternativesCount === 1
+                ? "route.hearthstone.alternatives.one"
+                : "route.hearthstone.alternatives",
+              { count: step.hearthstoneAlternativesCount },
+            ),
+          );
+        }
+      }
+    }
+    return parts.join(" · ");
+  }
+
+  /**
    * Toggle the expanded state of one step row.
    *
    * @param legIndex - Zero-based leg index.
@@ -80,28 +122,29 @@
 </script>
 
 {#if groups.length > 0}
-  <section class="flex flex-col gap-3">
+  <section class="flex flex-col gap-3" data-testid="step-list">
     {#each groups as group (group.segment)}
       <div class="flex flex-col gap-1.5">
-        <h3 class="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
+        <h3 class="text-[10.5px] font-semibold tracking-wider text-muted-foreground uppercase">
           {tr(group.header.key, group.header.params)}
         </h3>
-        <ol class="flex flex-col gap-1">
+        <ol class="flex flex-col gap-1.5">
           {#each group.steps as step (step.legIndex)}
             {@const isHovered = hoveredLeg === step.legIndex}
             {@const isSelected = selectedLeg === step.legIndex}
             {@const isExpanded = expandedSteps.has(step.legIndex)}
             {@const expandable = hasExpandableDetails(step)}
+            {@const metaLine = stepMetaLine(step)}
             <li
               data-route-step={step.legIndex}
               data-route-mode={step.mode}
               data-hovered={isHovered ? "true" : undefined}
               data-selected={isSelected ? "true" : undefined}
-              class="flex flex-col gap-1 rounded-md border px-2 py-1.5 text-xs transition-colors {isSelected
-                ? 'border-primary bg-primary/10'
+              class="flex flex-col gap-1 rounded-md border px-2.5 py-2 text-xs transition-colors {isSelected
+                ? 'border-primary bg-primary/14'
                 : isHovered
-                  ? 'border-border bg-accent/60'
-                  : 'border-border/70 bg-background/60'}"
+                  ? 'border-primary/45 bg-accent/60'
+                  : 'border-border/70 bg-surface-inset'}"
               onmouseenter={() => onHoverLeg(step.legIndex)}
               onmouseleave={() => onHoverLeg(null)}
             >
@@ -118,76 +161,46 @@
 
                 <div class="min-w-0 flex-1">
                   <div class="flex items-baseline justify-between gap-2">
-                    <span class="font-medium text-foreground">{tr(step.modeKey)}</span>
-                    <span class="shrink-0 font-mono text-[11px] text-muted-foreground">{step.durationText}</span>
+                    <span class="font-semibold text-foreground">{tr(step.modeKey)}</span>
+                    <span class="tabular shrink-0 font-mono text-[11px] text-muted-foreground">
+                      {step.durationText}
+                    </span>
                   </div>
-                  <p class="text-[11px] text-muted-foreground">
+                  <p class="mt-0.5 text-[11.5px] text-muted-foreground">
                     {tr(step.stepText.key, step.stepText.params)}
                   </p>
-                  {#if step.distanceText !== null || step.fareText !== null}
-                    <div class="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-                      {#if step.distanceText !== null}
-                        <span>{step.distanceText}</span>
-                      {/if}
-                      {#if step.fareText !== null}
-                        <span>{step.fareText}</span>
-                      {/if}
-                    </div>
-                  {/if}
                 </div>
               </button>
 
-              {#if step.movedBadge !== null || step.isEstimated || step.hearthstoneGuessed || step.warnings.length > 0 || expandable}
-                <div class="flex flex-wrap items-center gap-1 pl-4">
-                  {#if step.movedBadge !== null}
-                    <Badge variant="outline" class="px-1.5 py-0 text-[10px]">
-                      {tr(step.movedBadge.key, step.movedBadge.params)}
-                    </Badge>
-                  {/if}
-                  {#if step.isEstimated}
-                    <Badge variant="outline" class="px-1.5 py-0 text-[10px]">
-                      {tr("route.badge.estimated")}
-                    </Badge>
-                  {/if}
-                  {#if step.hearthstoneGuessed}
-                    <Badge variant="secondary" class="px-1.5 py-0 text-[10px]">
-                      {tr("route.hearthstone.levelGuessed")}
-                    </Badge>
-                    {#if step.hearthstoneAlternativesCount > 0}
-                      <span class="text-[10px] text-muted-foreground">
-                        {tr(
-                          step.hearthstoneAlternativesCount === 1
-                            ? "route.hearthstone.alternatives.one"
-                            : "route.hearthstone.alternatives",
-                          { count: step.hearthstoneAlternativesCount },
-                        )}
-                      </span>
+              {#if metaLine || step.warnings.length > 0 || expandable}
+                <div class="flex items-center justify-between gap-2 pl-[18px] text-[11px] text-muted-foreground">
+                  <span class="tabular min-w-0 truncate">{metaLine}</span>
+                  <span class="flex shrink-0 items-center gap-1.5">
+                    {#if step.warnings.length > 0}
+                      <WarningBadges messages={step.warnings} {tr} />
                     {/if}
-                  {/if}
-                  {#if step.warnings.length > 0}
-                    <WarningBadges messages={step.warnings} {tr} />
-                  {/if}
-                  {#if expandable}
-                    <button
-                      type="button"
-                      class="ml-auto inline-flex items-center gap-0.5 text-[11px] text-muted-foreground hover:text-foreground"
-                      aria-expanded={isExpanded}
-                      onclick={() => toggleExpanded(step.legIndex)}
-                    >
-                      {#if isExpanded}
-                        <ChevronDown class="size-3" aria-hidden="true" />
-                        <span>{tr("route.step.collapse")}</span>
-                      {:else}
-                        <ChevronRight class="size-3" aria-hidden="true" />
-                        <span>{tr("route.step.expand")}</span>
-                      {/if}
-                    </button>
-                  {/if}
+                    {#if expandable}
+                      <button
+                        type="button"
+                        class="inline-flex items-center gap-0.5 text-[11px] text-muted-foreground hover:text-foreground"
+                        aria-expanded={isExpanded}
+                        onclick={() => toggleExpanded(step.legIndex)}
+                      >
+                        {#if isExpanded}
+                          <ChevronDown class="size-3" aria-hidden="true" />
+                          <span>{tr("route.step.collapse")}</span>
+                        {:else}
+                          <ChevronRight class="size-3" aria-hidden="true" />
+                          <span>{tr("route.step.expand")}</span>
+                        {/if}
+                      </button>
+                    {/if}
+                  </span>
                 </div>
               {/if}
 
               {#if isExpanded && expandable}
-                <div class="flex flex-col gap-1 border-t border-border/50 pt-1.5 pl-4">
+                <div class="flex flex-col gap-1 border-t border-border/50 pt-1.5 pl-[18px]">
                   {#if step.flightNodes.length > 2}
                     <p class="text-[11px] text-muted-foreground">{step.flightNodes.join(" -> ")}</p>
                   {/if}

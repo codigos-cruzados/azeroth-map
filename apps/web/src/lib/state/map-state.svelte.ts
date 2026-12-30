@@ -8,6 +8,9 @@ import type { ViewKey } from "../world-view";
 /** localStorage key of the options the person changed. */
 const OPTIONS_STORAGE_KEY = "wowmap.options";
 
+/** Interface complexity mode controlling progressive disclosure of technical and GIS/dev controls. */
+export type UiMode = "simple" | "power";
+
 /** Persisted boolean option keys stored in `localStorage`. */
 export type PersistedBooleanOptionKey =
   | "water"
@@ -55,6 +58,8 @@ export interface MapOptions {
   loadingChunks: boolean;
   /** Reduced-motion override. `null` follows the system preference (spec U7). */
   reducedMotion: boolean | null;
+  /** Interface mode: `"simple"` for quick lookup and A-to-B routing, `"power"` for full controls and diagnostics. */
+  uiMode: UiMode;
 }
 
 /** Target currently shown in the click-to-inspect card. */
@@ -102,6 +107,7 @@ export function defaultOptions(): MapOptions {
     fps: false,
     loadingChunks: false,
     reducedMotion: null,
+    uiMode: "simple",
   };
 }
 
@@ -128,6 +134,8 @@ export function readOptions(): MapOptions {
       return typeof value === "boolean" ? value : defaults[key];
     };
     const reduced = stored.reducedMotion;
+    const storedMode = stored.uiMode;
+    const uiMode: UiMode = storedMode === "power" || storedMode === "simple" ? storedMode : defaults.uiMode;
     return {
       water: flag("water"),
       waterAnimation: flag("waterAnimation"),
@@ -142,6 +150,7 @@ export function readOptions(): MapOptions {
       fps: flag("fps"),
       loadingChunks: defaults.loadingChunks,
       reducedMotion: typeof reduced === "boolean" ? reduced : null,
+      uiMode,
     };
   } catch (error) {
     log.warn("could not read the stored options", { err: error });
@@ -169,6 +178,7 @@ export function writeOptions(options: MapOptions): void {
     walkability: options.walkability,
     fps: options.fps,
     reducedMotion: options.reducedMotion,
+    uiMode: options.uiMode,
   };
   try {
     localStorage.setItem(OPTIONS_STORAGE_KEY, JSON.stringify(persisted));

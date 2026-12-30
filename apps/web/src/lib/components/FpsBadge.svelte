@@ -4,7 +4,18 @@
   import { t } from "$lib/i18n/i18n.svelte";
   import { cn } from "$lib/utils.js";
 
-  let { fps, counters = {} }: { fps: number | null; counters?: Readonly<Record<string, number>> } = $props();
+  let {
+    fps,
+    counters = {},
+    shifted = false,
+  }: {
+    /** Measured frames per second, or `null` before the first sample. */
+    fps: number | null;
+    /** Engine diagnostic counters exposed as `data-*` attributes on the root node. */
+    counters?: Readonly<Record<string, number>>;
+    /** Shift right of the floating left Route panel so badges never collide. */
+    shifted?: boolean;
+  } = $props();
 
   /**
    * Colour class of the FPS value: green at 55 and above, amber at 30 and above, red below.
@@ -28,13 +39,16 @@
 
 <!-- Read from the engine statistics every second. No frame callback of the UI is used (spec A4). -->
 <div
-  class="pointer-events-none absolute bottom-3 left-3 z-10"
+  class={cn(
+    "pointer-events-none absolute bottom-3 z-[18] transition-[left] duration-[var(--motion-duration-base)] ease-[var(--motion-ease-standard)]",
+    shifted ? "left-[400px]" : "left-3",
+  )}
   role="status"
   aria-live="off"
   aria-label={t("map.fps.aria")}
   {...toCounterAttributes(counters)}
 >
-  <Badge variant="outline" class="tabular bg-surface-glass px-2.5 py-1 font-mono text-sm backdrop-blur-sm">
+  <Badge variant="outline" class="tabular rounded-full bg-surface-hud px-2.5 py-1 font-mono text-xs">
     <span class={cn("font-semibold", toneClass(fps))}>{fps === null ? "--" : Math.round(fps)}</span>
     <span class="text-muted-foreground">{t("fps.unit")}</span>
   </Badge>

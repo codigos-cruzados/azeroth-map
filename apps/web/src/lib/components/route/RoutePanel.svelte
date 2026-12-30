@@ -96,8 +96,10 @@
     {tr}
     {ctx}
     locale={i18n.locale}
+    uiMode={ui.options.uiMode}
     hoveredRouteLeg={ui.hoveredRouteLeg}
     innkeeperName={(npcId) => profiles?.innkeeperName(npcId) ?? null}
+    onSwitchToPower={() => ui.setOption("uiMode", "power")}
     onClose={() => onOpenChange(false)}
   />
 {/if}
