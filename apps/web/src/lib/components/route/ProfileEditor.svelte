@@ -45,10 +45,13 @@
     }
   }}
 >
-  <Dialog.Content class="flex max-h-[85vh] max-w-lg flex-col gap-0 overflow-hidden p-0">
-    <Dialog.Header class="shrink-0 px-6 pt-6 pb-3">
-      <Dialog.Title>
-        {editingId === null ? tr("route.profile.create") : tr("route.profile.edit")}
+  <Dialog.Content
+    data-testid="profile-editor"
+    class="flex h-[540px] max-h-[86vh] max-w-[560px] flex-col gap-0 overflow-hidden p-0"
+  >
+    <Dialog.Header class="shrink-0 px-5 pt-4 pb-2">
+      <Dialog.Title class="text-[15px]">
+        {editingId === null ? tr("route.profile.create") : tr("route.profile.editTitle")}
       </Dialog.Title>
     </Dialog.Header>
 

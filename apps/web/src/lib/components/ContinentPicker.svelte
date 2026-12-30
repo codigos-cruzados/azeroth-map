@@ -37,12 +37,13 @@
 </script>
 
 {#if loading}
-  <Skeleton class="h-8 w-72 rounded-md" />
+  <Skeleton class="h-[38px] w-72 rounded-[10px]" />
 {:else}
   <div
     role="group"
+    data-testid="continent-picker"
     aria-label={t("view.picker")}
-    class="flex flex-wrap items-center justify-center gap-0.5 rounded-lg border border-border bg-secondary p-0.5"
+    class="inline-flex h-[38px] flex-wrap items-center justify-center gap-0.5 rounded-[10px] border border-border bg-surface-hud p-1 shadow-[var(--shadow-hud)]"
   >
     {#each views as key (key)}
       <Button
@@ -50,7 +51,10 @@
         size="sm"
         aria-pressed={selected === key}
         data-state={selected === key ? "on" : "off"}
-        class={cn("text-muted-foreground", selected === key && "bg-accent text-foreground")}
+        class={cn(
+          "h-7 px-2.5 text-[12.5px] text-muted-foreground",
+          selected === key && "bg-accent font-semibold text-foreground",
+        )}
         onclick={() => onSelect(key)}
       >
         {labelOf(key)}

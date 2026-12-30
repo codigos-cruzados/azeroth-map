@@ -479,7 +479,7 @@
         toast.error(t("toast.error.maps"));
       });
     /**
-     * Open the search panel on `Ctrl+K` / `Cmd+K`.
+     * Open the search panel on `Ctrl+K` / `Cmd+K` and toggle Simple/Power mode on `Shift+P`.
      *
      * @param event - Window keydown event.
      */
@@ -487,6 +487,20 @@
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         void openSearch();
+        return;
+      }
+      const activeTag = document.activeElement?.tagName ?? "";
+      const isTyping = activeTag === "INPUT" || activeTag === "TEXTAREA" || activeTag === "SELECT";
+      if (
+        event.shiftKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !isTyping &&
+        event.key.toLowerCase() === "p"
+      ) {
+        event.preventDefault();
+        ui.setOption("uiMode", ui.options.uiMode === "power" ? "simple" : "power");
       }
     }
 
@@ -510,13 +524,13 @@
     const reduced = untrack(() => ui.reducedMotion);
     const initialVisibility = untrack(() => ({
       water: ui.options.water,
-      waterAnimated: ui.options.waterAnimation && !reduced,
+      waterAnimated: ui.options.water && ui.options.waterAnimation && !reduced,
       buildings: ui.options.buildings,
-      walkability: ui.options.walkability,
+      walkability: ui.options.uiMode === "power" && ui.options.walkability,
       icons: ui.options.services || ui.options.flights || ui.options.transport,
       labels: ui.options.labels,
-      grid: ui.options.grid,
-      loadingChunks: ui.options.loadingChunks,
+      grid: ui.options.uiMode === "power" && ui.options.grid,
+      loadingChunks: ui.options.uiMode === "power" && ui.options.loadingChunks,
     }));
     bridge
       .attach(canvas, { baseUrl: "", version }, reduced, initialVisibility, debugFlags)
@@ -843,15 +857,16 @@
     }
     const options = ui.options;
     const reduced = ui.reducedMotion;
+    const powerMode = options.uiMode === "power";
     bridge.setLayerVisible("water", options.water);
-    bridge.setWaterAnimated(options.waterAnimation && !reduced);
+    bridge.setWaterAnimated(options.water && options.waterAnimation && !reduced);
     bridge.setLayerVisible("buildings", options.buildings);
-    bridge.setLayerVisible("walkability", options.walkability);
+    bridge.setLayerVisible("walkability", powerMode && options.walkability);
     bridge.setLayerVisible("foliage", options.trees);
     bridge.setLayerVisible("icons", options.services || options.flights || options.transport);
     bridge.setLayerVisible("labels", options.labels);
-    bridge.setLayerVisible("grid", options.grid);
-    bridge.setLayerVisible("loading-chunks", options.loadingChunks);
+    bridge.setLayerVisible("grid", powerMode && options.grid);
+    bridge.setLayerVisible("loading-chunks", powerMode && options.loadingChunks);
   });
 
   // Reduced motion reaches the engine clock (spec A2).
@@ -884,6 +899,17 @@
     }
   });
 
+  /**
+   * Toggle the Route planner panel open or closed.
+   */
+  function toggleRoute(): void {
+    if (ui.routeOpen) {
+      ui.routeOpen = false;
+      return;
+    }
+    void openRoute();
+  }
+
   // The CSS splash stays until the shell has a verdict: a map that runs, a message, or no WebGPU.
   $effect(() => {
     const settled = load.kind !== "loading" && (load.kind !== "ready" || ui.enginePhase !== "starting");
@@ -900,17 +926,6 @@
         <UnsupportedScreen />
       </main>
     {:else}
-      <TopBar
-        {views}
-        selected={ui.view}
-        loading={load.kind === "loading"}
-        bind:tilted={ui.tilted}
-        onSelect={selectView}
-        onOpenRoute={openRoute}
-        onOpenSearch={openSearch}
-        onOpenOptions={openOptions}
-      />
-
       <main class="relative flex min-h-0 flex-1 flex-col">
         {#if load.kind === "loading"}
           <div class="m-auto text-muted-foreground" role="status">{t("status.loading")}</div>
@@ -924,8 +939,8 @@
             class="absolute inset-0 block size-full {ui.routePick !== null ? 'cursor-crosshair' : ''}"
             aria-label={t("map.canvas.aria")}
           ></canvas>
-          {#if ui.options.fps}
-            <FpsBadge fps={ui.stats?.fps ?? null} counters={ui.stats?.counters ?? {}} />
+          {#if ui.options.uiMode === "power" && ui.options.fps}
+            <FpsBadge fps={ui.stats?.fps ?? null} counters={ui.stats?.counters ?? {}} shifted={ui.routeOpen} />
           {/if}
           {#if ui.inspected !== null}
             <InspectCard
@@ -933,16 +948,34 @@
               onClose={closeInspect}
               onAddToRoute={onAddPinToRoute}
               routeStopsFull={ui.routeStopCount >= MAX_ROUTE_STOPS}
+              routeStopCount={ui.routeStopCount}
+              uiMode={ui.options.uiMode}
+              onSwitchToPower={() => ui.setOption("uiMode", "power")}
             />
           {/if}
           <LoadingPill visible={ui.loading} />
           <MapControls
             bearingDeg={ui.camera?.bearingDeg ?? 0}
+            bind:tilted={ui.tilted}
             onZoomIn={() => zoomBy(1)}
             onZoomOut={() => zoomBy(-1)}
             onResetNorth={resetNorth}
           />
         {/if}
+
+        <TopBar
+          {views}
+          selected={ui.view}
+          loading={load.kind === "loading"}
+          routeOpen={ui.routeOpen}
+          uiMode={ui.options.uiMode}
+          onSelect={selectView}
+          onToggleRoute={toggleRoute}
+          onOpenSearch={openSearch}
+          onOpenOptions={openOptions}
+          onUiModeChange={(mode) => ui.setOption("uiMode", mode)}
+        />
+
         {#if RoutePanel && ui.routeOpen}
           <RoutePanel
             {ui}

@@ -23,10 +23,18 @@
   --accent-foreground: #e6edf5;
   --destructive: #ff8a80;
   --destructive-foreground: #2a0b08;
-  --border: #243140;
-  --input: #243140;
+  --border: #243344;
+  --input: #263648;
   --ring: #5fa8ff;
   --surface-glass: rgb(17 24 33 / 0.82);
+  --surface-hud: rgb(14 20 29 / 0.92);
+  --surface-panel: rgb(15 22 31 / 0.94);
+  --surface-inset: rgb(10 15 22 / 0.72);
+  --power-accent: rgb(183 140 255 / 0.22);
+  --power-foreground: #e6d6ff;
+  --faction-horde: #e5534b;
+  --faction-alliance: #4b94ff;
+  --faction-neutral: #dfb042;
   --gold: #f5c542;
   --good: #8ce99a;
   --warn: #f5b942;
@@ -53,6 +61,14 @@
   --color-input: var(--input);
   --color-ring: var(--ring);
   --color-surface-glass: var(--surface-glass);
+  --color-surface-hud: var(--surface-hud);
+  --color-surface-panel: var(--surface-panel);
+  --color-surface-inset: var(--surface-inset);
+  --color-power-accent: var(--power-accent);
+  --color-power-foreground: var(--power-foreground);
+  --color-faction-horde: var(--faction-horde);
+  --color-faction-alliance: var(--faction-alliance);
+  --color-faction-neutral: var(--faction-neutral);
   --color-gold: var(--gold);
   --color-good: var(--good);
   --color-warn: var(--warn);
@@ -66,6 +82,7 @@
   --radius-lg: 8px;
   --radius-xl: 12px;
 
+  --shadow-hud: 0 8px 24px rgb(0 0 0 / 0.42);
   --shadow-panel: 0 12px 32px rgb(0 0 0 / 0.45);
   --shadow-pill: 0 4px 14px rgb(0 0 0 / 0.45);
 

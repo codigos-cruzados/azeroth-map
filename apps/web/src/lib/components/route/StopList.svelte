@@ -5,15 +5,16 @@
   import Crosshair from "@lucide/svelte/icons/crosshair";
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import X from "@lucide/svelte/icons/x";
-  import { Badge } from "$lib/components/ui/badge/index.js";
   import { Button } from "$lib/components/ui/button/index.js";
   import type { RouteMessageKey } from "$lib/route/route-i18n.svelte";
   import { MAX_ROUTE_STOPS } from "$lib/route/route-persistence";
   import type { StopRowView } from "$lib/route/route-view";
+  import type { UiMode } from "$lib/state/map-state.svelte";
 
   let {
     rows,
     pickMode,
+    uiMode = "power",
     tr,
     onTogglePickMode,
     onRemove,
@@ -26,6 +27,8 @@
     rows: readonly StopRowView[];
     /** Whether map click pick mode is currently active. */
     pickMode: boolean;
+    /** Active interface mode (`"simple"` hides snap offsets, floor Z-override, and 2-stop reorder arrows). */
+    uiMode?: UiMode;
     /** Route catalogue translation function. */
     tr: (key: RouteMessageKey, params?: Readonly<Record<string, string | number>>) => string;
     /** Toggle map pick mode on or off. */
@@ -43,6 +46,8 @@
   } = $props();
 
   const atLimit = $derived(rows.length >= MAX_ROUTE_STOPS);
+  const isPower = $derived(uiMode === "power");
+  const showReorderArrows = $derived(isPower || rows.length >= 3);
 
   /**
    * Format snapped coordinates as a compact tooltip string.
@@ -76,11 +81,12 @@
   }
 </script>
 
-<section class="flex flex-col gap-2">
-  <div class="flex flex-wrap items-center gap-1.5">
+<section class="flex flex-col gap-1.5" data-testid="stop-list-section">
+  <div class="flex items-center justify-between gap-1.5">
     <Button
       variant={pickMode && !atLimit ? "default" : "secondary"}
       size="sm"
+      class="h-7 px-2.5 text-xs"
       disabled={atLimit}
       title={atLimit ? tr("route.stops.limit") : undefined}
       onclick={() => onTogglePickMode(!pickMode)}
@@ -89,48 +95,59 @@
       <span>{atLimit ? tr("route.stops.limit") : tr("route.stops.addOnMap")}</span>
     </Button>
 
-    <Button
-      variant="ghost"
-      size="sm"
-      disabled={rows.length < 2}
-      aria-label={tr("route.stops.reverse")}
-      onclick={onReverse}
-    >
-      <ArrowUpDown class="size-3.5" aria-hidden="true" />
-      <span>{tr("route.stops.reverse")}</span>
-    </Button>
+    <div class="flex items-center gap-0.5">
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        class="size-7"
+        disabled={rows.length < 2}
+        aria-label={tr("route.stops.reverse")}
+        title={tr("route.stops.reverse")}
+        onclick={onReverse}
+      >
+        <ArrowUpDown class="size-3.5" aria-hidden="true" />
+      </Button>
 
-    <Button
-      variant="ghost"
-      size="sm"
-      disabled={rows.length === 0}
-      aria-label={tr("route.stops.clear")}
-      onclick={onClear}
-    >
-      <Trash2 class="size-3.5" aria-hidden="true" />
-      <span>{tr("route.stops.clear")}</span>
-    </Button>
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        class="size-7"
+        disabled={rows.length === 0}
+        aria-label={tr("route.stops.clear")}
+        title={tr("route.stops.clear")}
+        onclick={onClear}
+      >
+        <Trash2 class="size-3.5" aria-hidden="true" />
+      </Button>
+    </div>
   </div>
 
   {#if pickMode && !atLimit}
-    <p class="rounded-md bg-accent/60 px-2 py-1 text-xs text-accent-foreground" role="status">
+    <p class="rounded-md border border-primary/45 bg-accent/60 px-2 py-1 text-xs text-accent-foreground" role="status">
       {tr("route.stops.pickActive")}
     </p>
   {/if}
 
   {#if rows.length > 0}
-    <ol class="flex flex-col gap-1.5">
-      {#each rows as row (row.id)}
+    <ol class="flex flex-col gap-1">
+      {#each rows as row, index (row.id)}
         <li
           data-route-stop={row.index}
           data-route-stop-error={row.hasError ? "true" : undefined}
-          class="flex flex-col gap-1.5 rounded-md border px-2 py-1.5 text-xs {row.hasError
+          class="relative flex flex-col gap-1 rounded-md border px-2 py-1 text-xs {row.hasError
             ? 'border-destructive bg-destructive/10'
-            : 'border-border bg-background/60'}"
+            : 'border-border/70 bg-surface-inset'}"
         >
+          {#if index < rows.length - 1}
+            <span
+              class="pointer-events-none absolute top-[24px] bottom-[-8px] left-[17px] w-px bg-primary/35"
+              aria-hidden="true"
+            ></span>
+          {/if}
+
           <div class="flex items-center gap-1.5">
             <span
-              class="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-primary text-[11px] font-semibold text-primary-foreground"
+              class="z-1 inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-primary text-[10.5px] font-bold text-primary-foreground"
             >
               {row.letter}
             </span>
@@ -139,26 +156,28 @@
             </span>
 
             <div class="flex shrink-0 items-center gap-0.5">
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                class="size-6"
-                disabled={!row.canMoveUp}
-                aria-label={tr("route.stops.moveUp")}
-                onclick={() => onMove(row.id, row.index - 1)}
-              >
-                <ArrowUp class="size-3" aria-hidden="true" />
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                class="size-6"
-                disabled={!row.canMoveDown}
-                aria-label={tr("route.stops.moveDown")}
-                onclick={() => onMove(row.id, row.index + 1)}
-              >
-                <ArrowDown class="size-3" aria-hidden="true" />
-              </Button>
+              {#if showReorderArrows}
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  class="size-6"
+                  disabled={!row.canMoveUp}
+                  aria-label={tr("route.stops.moveUp")}
+                  onclick={() => onMove(row.id, row.index - 1)}
+                >
+                  <ArrowUp class="size-3.5" aria-hidden="true" />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  class="size-6"
+                  disabled={!row.canMoveDown}
+                  aria-label={tr("route.stops.moveDown")}
+                  onclick={() => onMove(row.id, row.index + 1)}
+                >
+                  <ArrowDown class="size-3.5" aria-hidden="true" />
+                </Button>
+              {/if}
               <Button
                 variant="ghost"
                 size="icon-sm"
@@ -166,27 +185,25 @@
                 aria-label={tr("route.stops.remove")}
                 onclick={() => onRemove(row.id)}
               >
-                <X class="size-3" aria-hidden="true" />
+                <X class="size-3.5" aria-hidden="true" />
               </Button>
             </div>
           </div>
 
-          {#if row.movedBadge !== null || row.levelGuessed || row.floorChoices.length > 0}
-            <div class="flex flex-wrap items-center gap-1.5 pl-6">
+          {#if isPower && (row.movedBadge !== null || row.levelGuessed || row.floorChoices.length > 0)}
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-1 pl-6 text-[11px] text-muted-foreground">
               {#if row.movedBadge !== null}
-                <Badge variant="outline" class="px-1.5 py-0 text-[10px]">
-                  {tr(row.movedBadge.key, row.movedBadge.params)}
-                </Badge>
+                <span class="tabular">{tr(row.movedBadge.key, row.movedBadge.params)}</span>
               {/if}
               {#if row.levelGuessed}
-                <Badge variant="secondary" class="px-1.5 py-0 text-[10px]">
-                  {tr("route.stops.levelGuessed")}
-                </Badge>
+                <span>{tr("route.stops.levelGuessed")}</span>
               {/if}
               {#if row.floorChoices.length > 0}
-                <label class="flex items-center gap-1 text-[11px] text-muted-foreground">
+                <label class="ml-auto flex items-center gap-1 text-[11px] text-muted-foreground">
                   <span>{tr("route.stops.floor")}</span>
                   <select
+                    id="route-stop-floor-{row.index}"
+                    name="stop-floor-{row.index}"
                     aria-label={tr("route.stops.floor")}
                     class="h-6 rounded border border-input bg-background px-1.5 text-[11px] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     value={row.selectedZ === null ? String(row.floorChoices[0]?.z ?? "auto") : String(row.selectedZ)}
